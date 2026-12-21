@@ -34,10 +34,20 @@ import {
   workLogEntryIsToolLike,
 } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
+import { useClientSettings } from "../../hooks/useSettings";
+import { humanizeToolActivity } from "../../lib/commandHumanizer";
+import { TranslatedReasoningContent } from "./thoughtTranslation/TranslatedReasoningContent";
+import {
+  HumanizedStepIcon,
+  HumanizedStepInlineLabel,
+  HumanizedStepTrailingBadges,
+} from "./HumanizedStepCard";
 import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { workGroupImageGallery } from "./markdownImageGallery";
 import { McpSignInAction } from "./McpSignInAction";
+import { useMcpServerIcon } from "./McpServerIconsContext";
+import { McpSignInCard } from "./McpSignInCard";
 import * as DateTime from "effect/DateTime";
 import { ChevronRightIcon, CircleAlertIcon, XIcon, RotateCcwIcon } from "lucide-react";
 import { Button, InlineButton } from "../ui/button";
@@ -194,7 +204,7 @@ const toolCallExpandedBodyClassName =
 
 const stopRowToggle = (e: { stopPropagation: () => void }) => e.stopPropagation();
 
-export function ReasoningTraceContent({ entries }: { entries: ReadonlyArray<TimelineWorkEntry> }) {
+function PlainReasoningTraceContent({ entries }: { entries: ReadonlyArray<TimelineWorkEntry> }) {
   const ctx = use(TimelineRowCtx);
   const { isWorking, latestRunId } = use(TimelineRowActivityCtx);
   const isStreaming = (entry: TimelineWorkEntry) =>
@@ -218,6 +228,16 @@ export function ReasoningTraceContent({ entries }: { entries: ReadonlyArray<Time
       ))}
     </WorkLogDetails>
   );
+}
+
+export function ReasoningTraceContent({ entries }: { entries: ReadonlyArray<TimelineWorkEntry> }) {
+  const thoughtTranslationEnabled = useClientSettings(
+    (settings) => settings.thoughtTranslationEnabled,
+  );
+  if (thoughtTranslationEnabled) {
+    return <TranslatedReasoningContent entries={entries} />;
+  }
+  return <PlainReasoningTraceContent entries={entries} />;
 }
 
 type WorkEntryRowProps = {
@@ -284,6 +304,7 @@ export function ViewedImagesTimelineRow({
 function WorkEntryLogRow(props: WorkEntryRowProps) {
   const { workEntry, workspaceRoot, displayLabel } = props;
   const ctx = use(TimelineRowCtx);
+  const serverIcon = useMcpServerIcon(workEntry.toolSource?.key);
   const gt = useGT();
   const m = useMessages();
   const { threadRef, onImageExpand, timestampFormat } = ctx;
@@ -336,6 +357,23 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       ? ctx.pendingApprovals.get(failureItem.requestId)
       : undefined;
   if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
+  const notice = workEntry.structuredPayload;
+  // The sign-in that finishes a server an agent added for the user; other notices stay rows.
+  if (
+    notice?.type === "system_notice" &&
+    notice.mcpSignIn?.requested === true &&
+    notice.providerThreadId !== null
+  ) {
+    return (
+      <McpSignInCard
+        environmentId={ctx.activeThreadEnvironmentId}
+        threadId={notice.threadId}
+        providerThreadId={notice.providerThreadId}
+        server={notice.mcpSignIn.server}
+        noticeAt={DateTime.toEpochMillis(notice.updatedAt)}
+      />
+    );
+  }
   if (failureItem?.type === "error" && failureItem.status === "failed") {
     const warning = failureItem.failure.class === "usage_limit";
     const resetAt = failureItem.failure.resetAt;
@@ -415,7 +453,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const entryToolIcon =
     showWarningIndicator || showDestructiveRowStyle
       ? undefined
-      : (workEntry.toolIcon ?? workEntry.toolSource?.icon);
+      : (workEntry.toolIcon ?? workEntry.toolSource?.icon ?? serverIcon);
   const isReasoning = workEntry.itemType === "reasoning";
   const questionHeading = workEntry.questionAnswer
     ? getQuestionTextPreview(workEntry.questionAnswer)
@@ -528,7 +566,33 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         ? "text-secondary-label"
         : "text-foreground/80";
   const threadLabel = isReasoning ? null : threadReadLabel(previewText, workEntry, threadTarget, m);
-  const accessiblePreview = [threadLabel?.text ?? previewText, answerPreview]
+  const isCommandStep =
+    workEntry.projectedItem?.item.type !== "approval_request" &&
+    (workEntry.itemType === "command_execution" ||
+      Boolean(workEntryRawCommand(workEntry) || workEntry.command?.trim()));
+  const humanizedStep =
+    !isReasoning &&
+    !workEntry.questionAnswer &&
+    noticeMessage === null &&
+    threadLabel === null &&
+    !showWarningIndicator &&
+    !showDestructiveRowStyle &&
+    isCommandStep
+      ? humanizeToolActivity(workEntry, { workspaceRoot, resolve: m })
+      : null;
+  const humanizedAccessibleBase = humanizedStep
+    ? humanizedStep.rawCommand &&
+      !humanizedStep.title.includes(humanizedStep.rawCommand) &&
+      !(humanizedStep.subtitle?.includes(humanizedStep.rawCommand) ?? false)
+      ? `${humanizedStep.title} (${humanizedStep.rawCommand})`
+      : humanizedStep.subtitle && !humanizedStep.title.includes(humanizedStep.subtitle)
+        ? `${humanizedStep.title} ${humanizedStep.subtitle}`
+        : humanizedStep.title
+    : null;
+  const accessiblePreview = [
+    humanizedAccessibleBase ?? threadLabel?.text ?? previewText,
+    answerPreview,
+  ]
     .filter(Boolean)
     .join(": ");
   const accessibleDisplayText = showFailedIndicator
@@ -562,70 +626,79 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           role={showFailedIndicator ? "img" : undefined}
           aria-label={showFailedIndicator ? gt("Tool call failed") : undefined}
         >
-          <ToolActivityIconView
-            icon={entryToolIcon}
-            fallbackName={entryIconName}
-            className="block size-4 shrink-0 stroke-2"
-            muted
-          />
+          {humanizedStep && !entryToolIcon ? (
+            <HumanizedStepIcon iconKey={humanizedStep.iconKey} className="size-4" />
+          ) : (
+            <ToolActivityIconView
+              icon={entryToolIcon}
+              fallbackName={entryIconName}
+              className="block size-4 shrink-0 stroke-2"
+              muted
+            />
+          )}
         </span>
       }
       label={
-        <div className="min-w-0 flex-1 overflow-hidden">
-          <p className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
-            <span
-              ref={labelRef}
-              className={cn(
-                answerPreview || mcpSignIn ? "min-w-0" : "min-w-0 flex-1",
-                "truncate",
-                headingClass,
-              )}
-            >
-              {isReasoning && !expanded ? (
-                <ChatMarkdown
-                  inline
-                  text={(workEntry.detail ?? previewText).slice(
-                    0,
-                    THOUGHT_PREVIEW_SOURCE_MAX_LENGTH,
-                  )}
-                  cwd={ctx.markdownCwd}
-                  parseRawHtml={false}
-                  extensions={
-                    workEntry.toolLifecycleStatus === "inProgress"
-                      ? thoughtPreviewMarkdown(gt("Thinking"))
-                      : thoughtPreviewMarkdown(gt("Thought"))
-                  }
-                />
-              ) : threadLabel ? (
-                <ThreadReadLabel
-                  label={threadLabel}
-                  environmentId={ctx.activeThreadEnvironmentId}
-                  linked
-                />
-              ) : (
-                previewText
-              )}
-            </span>
-            {answerPreview ? (
+        humanizedStep ? (
+          <HumanizedStepInlineLabel step={humanizedStep} headingClassName={headingClass} />
+        ) : (
+          <div className="min-w-0 flex-1 overflow-hidden">
+            <p className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
               <span
+                ref={labelRef}
                 className={cn(
-                  "min-w-0 truncate",
-                  !expanded &&
-                    workEntry.questionAnswer &&
-                    hasQuestionAnswer(workEntry.questionAnswer)
-                    ? "text-foreground"
-                    : "text-muted-foreground",
+                  answerPreview || mcpSignIn ? "min-w-0" : "min-w-0 flex-1",
+                  "truncate",
+                  headingClass,
                 )}
               >
-                {answerPreview}
+                {isReasoning && !expanded ? (
+                  <ChatMarkdown
+                    inline
+                    text={(workEntry.detail ?? previewText).slice(
+                      0,
+                      THOUGHT_PREVIEW_SOURCE_MAX_LENGTH,
+                    )}
+                    cwd={ctx.markdownCwd}
+                    parseRawHtml={false}
+                    extensions={
+                      workEntry.toolLifecycleStatus === "inProgress"
+                        ? thoughtPreviewMarkdown(gt("Thinking"))
+                        : thoughtPreviewMarkdown(gt("Thought"))
+                    }
+                  />
+                ) : threadLabel ? (
+                  <ThreadReadLabel
+                    label={threadLabel}
+                    environmentId={ctx.activeThreadEnvironmentId}
+                    linked
+                  />
+                ) : (
+                  previewText
+                )}
               </span>
-            ) : null}
-            {mcpSignIn}
-          </p>
-        </div>
+              {answerPreview ? (
+                <span
+                  className={cn(
+                    "min-w-0 truncate",
+                    !expanded &&
+                      workEntry.questionAnswer &&
+                      hasQuestionAnswer(workEntry.questionAnswer)
+                      ? "text-foreground"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  {answerPreview}
+                </span>
+              ) : null}
+              {mcpSignIn}
+            </p>
+          </div>
+        )
       }
       trailing={
         <>
+          {humanizedStep ? <HumanizedStepTrailingBadges step={humanizedStep} /> : null}
           {/* First, so revealing it takes label space instead of moving the controls. Notices
               skip it, so hovering never changes what fits or moves Sign in. */}
           {noticeMessage === null ? (

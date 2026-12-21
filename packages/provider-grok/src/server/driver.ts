@@ -20,6 +20,7 @@ import {
   enrichGrokSnapshot,
 } from "./status.ts";
 import { grokUsageReader } from "./usage.ts";
+import { needsUsageAccessLimits } from "@t3tools/provider-core/server/usageLimits";
 import { readGrokAccount } from "./usageLimits.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import {
@@ -154,6 +155,8 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
     accentColor,
     environment,
     enabled,
+    usageAccess = Effect.succeed(false),
+    usageAccessGeneration = Effect.succeed(0),
     config,
   }) {
     const random = yield* SecureRandom.SecureRandom;
@@ -215,14 +218,26 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
             snapshot.installed &&
             snapshot.auth.status === "authenticated"
           ),
+        // readGrokAccount opens Grok's auth.json, so it waits for usage access.
         (snapshot) =>
-          readGrokAccount(processEnv).pipe(
-            Effect.map(({ email, usageLimits }) => ({
+          Effect.gen(function* () {
+            const genAtStart = yield* usageAccessGeneration;
+            const allowedAtStart = yield* usageAccess;
+            if (!allowedAtStart) {
+              return { ...snapshot, usageLimits: yield* needsUsageAccessLimits };
+            }
+            const account = yield* readGrokAccount(processEnv);
+            const allowedAtEnd = yield* usageAccess;
+            const genAtEnd = yield* usageAccessGeneration;
+            if (!allowedAtEnd || genAtEnd !== genAtStart) {
+              return { ...snapshot, usageLimits: yield* needsUsageAccessLimits };
+            }
+            return {
               ...snapshot,
-              auth: email ? { ...snapshot.auth, email } : snapshot.auth,
-              usageLimits,
-            })),
-          ),
+              auth: account.email ? { ...snapshot.auth, email: account.email } : snapshot.auth,
+              usageLimits: account.usageLimits,
+            };
+          }),
       ),
       Effect.map(stampIdentity),
       Effect.provideService(HttpClient.HttpClient, httpClient),
@@ -244,6 +259,10 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
       initialSnapshot: (settings) =>
         buildInitialGrokProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider,
+      usageAccess,
+      usageAccessGeneration,
+      usageAccessPolicy: "needsUsageAccess",
+      clearAuthEmailOnUsageRevoke: true,
       enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
           Effect.flatMap((maintenanceCapabilities) =>

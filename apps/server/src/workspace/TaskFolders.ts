@@ -11,6 +11,7 @@ import {
   type VcsCreateWorktreeResult,
   T3_PROJECT_FILE_NAME,
 } from "@t3tools/contracts";
+import { isSameOrInsideProjectPath, isWslSharePath } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { flattenTemporaryWorktreeBranchName, isTemporaryWorktreeBranch } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -155,15 +156,19 @@ export class TaskFolders extends Context.Service<
       readonly inspect?: (
         checkout: TaskFolderCheckout,
       ) => Effect.Effect<{ readonly keep: string | null; readonly force: boolean }>;
+      readonly beforeDelete?: (
+        targets: ReadonlyArray<string>,
+      ) => Effect.Effect<string | null, TaskFolderError>;
     }) => Effect.Effect<TaskFolderRemoval, TaskFolderError>;
     /**
-     * Removes the task folder `path` is the root or the project folder of, for good. False when
-     * it is neither, and a failure naming what could not be removed.
+     * Removes the worktree at `path` for good, or the whole task folder when `path` is its root
+     * or project folder. Refuses while a registered project's folder lies inside what would go.
      */
-    readonly removeIfTaskFolder: (input: {
+    readonly removeWorktree: (input: {
+      readonly cwd: string;
       readonly path: string;
       readonly force: boolean;
-    }) => Effect.Effect<boolean, TaskFolderError>;
+    }) => Effect.Effect<void, TaskFolderError | GitCommandError>;
     /** Renames the branch in every checkout to one name free in all of them. */
     readonly renameBranch: (input: {
       readonly root: string;
@@ -710,10 +715,19 @@ const make = Effect.gen(function* () {
     keepBranchIn: ReadonlySet<string> = new Set(),
     /** False when the folder never got as far as its layout command: nothing to tear down. */
     laidOut = true,
+    /** Checked right before each irreversible removal step; non-null keeps the path. */
+    beforeDelete?: (
+      targets: ReadonlyArray<string>,
+    ) => Effect.Effect<string | null, TaskFolderError>,
   ) {
     const removed: string[] = [];
     const kept: Array<{ path: string; reason: string }> = [];
     let remaining = taskFolder.repositories;
+    const remainingScope = () => [
+      taskFolder.root,
+      taskFolder.projectPath,
+      ...remaining.map((repository) => repository.worktreePath),
+    ];
     const verdicts = new Map<string, { readonly keep: string | null; readonly force: boolean }>();
     const verdict = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
       const known = verdicts.get(checkout.worktreePath);
@@ -729,6 +743,13 @@ const make = Effect.gen(function* () {
     // every checkout may go: the command cannot be told which ones to keep.
     const layout = laidOut ? yield* worktreeLayout(taskFolder.projectRoot) : null;
     if (layout?.remove !== undefined) {
+      if (beforeDelete !== undefined) {
+        const occupiedBeforeInspect = yield* beforeDelete(remainingScope());
+        if (occupiedBeforeInspect !== null) {
+          kept.push({ path: taskFolder.root, reason: occupiedBeforeInspect });
+          return { removed, kept } satisfies TaskFolderRemoval;
+        }
+      }
       const checkouts = [
         ...taskFolder.repositories,
         ...(taskFolder.projectIsWorktree
@@ -743,6 +764,13 @@ const make = Effect.gen(function* () {
         break;
       }
       if (allGo) {
+        if (beforeDelete !== undefined) {
+          const occupiedBeforeLayout = yield* beforeDelete(remainingScope());
+          if (occupiedBeforeLayout !== null) {
+            kept.push({ path: taskFolder.root, reason: occupiedBeforeLayout });
+            return { removed, kept } satisfies TaskFolderRemoval;
+          }
+        }
         yield* runLayoutCommand(
           "remove",
           layout.remove,
@@ -753,6 +781,13 @@ const make = Effect.gen(function* () {
         ).pipe(Effect.ignoreCause({ log: true }));
         // The command took its time: what it left is looked at again before it is removed.
         verdicts.clear();
+        if (beforeDelete !== undefined) {
+          const occupiedAfterLayout = yield* beforeDelete(remainingScope());
+          if (occupiedAfterLayout !== null) {
+            kept.push({ path: taskFolder.root, reason: occupiedAfterLayout });
+            return { removed, kept } satisfies TaskFolderRemoval;
+          }
+        }
       }
     }
     const removeOne = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
@@ -762,10 +797,24 @@ const make = Effect.gen(function* () {
           .pipe(Effect.ignoreCause({ log: true }));
         return true;
       }
+      if (beforeDelete !== undefined) {
+        const occupiedBeforeInspect = yield* beforeDelete([checkout.worktreePath]);
+        if (occupiedBeforeInspect !== null) {
+          kept.push({ path: checkout.worktreePath, reason: occupiedBeforeInspect });
+          return false;
+        }
+      }
       const { keep, force } = yield* verdict(checkout);
       if (keep !== null) {
         kept.push({ path: checkout.worktreePath, reason: keep });
         return false;
+      }
+      if (beforeDelete !== undefined) {
+        const occupied = yield* beforeDelete([checkout.worktreePath]);
+        if (occupied !== null) {
+          kept.push({ path: checkout.worktreePath, reason: occupied });
+          return false;
+        }
       }
       return yield* removeCheckout(
         checkout,
@@ -812,34 +861,72 @@ const make = Effect.gen(function* () {
         });
       }
     } else if (!projectHoldsKept) {
-      // A folder that stays keeps its links: restoring relinks only a folder that is gone.
-      projectGone = yield* holdsOnlyLinks(projectPath).pipe(
-        Effect.flatMap((onlyLinks) =>
-          onlyLinks ? removeLinks(projectPath) : Effect.succeed(false),
-        ),
-        Effect.orElseSucceed(() => false),
-      );
-      if (!projectGone && input.force && input.inspect === undefined) {
-        // Forced: what is left are files the thread wrote beside the links.
-        projectGone = yield* fileSystem.remove(projectPath, { recursive: true, force: true }).pipe(
-          Effect.as(true),
+      const projectOccupied =
+        beforeDelete === undefined ? null : yield* beforeDelete([projectPath]);
+      if (projectOccupied !== null) {
+        kept.push({ path: projectPath, reason: projectOccupied });
+      } else {
+        // A folder that stays keeps its links: restoring relinks only a folder that is gone.
+        projectGone = yield* holdsOnlyLinks(projectPath).pipe(
+          Effect.flatMap((onlyLinks) =>
+            onlyLinks ? removeLinks(projectPath) : Effect.succeed(false),
+          ),
           Effect.orElseSucceed(() => false),
         );
+        if (!projectGone && input.force && input.inspect === undefined) {
+          const projectOccupiedBeforeForce =
+            beforeDelete === undefined ? null : yield* beforeDelete([projectPath]);
+          if (projectOccupiedBeforeForce !== null) {
+            kept.push({ path: projectPath, reason: projectOccupiedBeforeForce });
+          } else {
+            // Forced: what is left are files the thread wrote beside the links.
+            projectGone = yield* fileSystem
+              .remove(projectPath, { recursive: true, force: true })
+              .pipe(
+                Effect.as(true),
+                Effect.orElseSucceed(() => false),
+              );
+            if (projectGone) removed.push(projectPath);
+            else
+              kept.push({ path: projectPath, reason: "has files that exist only in this folder" });
+          }
+        } else if (projectGone) {
+          removed.push(projectPath);
+        } else {
+          kept.push({ path: projectPath, reason: "has files that exist only in this folder" });
+        }
       }
-      if (projectGone) removed.push(projectPath);
-      else kept.push({ path: projectPath, reason: "has files that exist only in this folder" });
     }
     if (kept.length === 0) {
-      let rootGone = yield* removeLinks(taskFolder.root).pipe(Effect.orElseSucceed(() => false));
-      if (!rootGone && input.force && input.inspect === undefined) {
-        rootGone = yield* fileSystem.remove(taskFolder.root, { recursive: true, force: true }).pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
-        );
+      const rootOccupied =
+        beforeDelete === undefined ? null : yield* beforeDelete([taskFolder.root]);
+      if (rootOccupied !== null) {
+        kept.push({ path: taskFolder.root, reason: rootOccupied });
+      } else {
+        let rootGone = yield* removeLinks(taskFolder.root).pipe(Effect.orElseSucceed(() => false));
+        if (!rootGone && input.force && input.inspect === undefined) {
+          const rootOccupiedBeforeForce =
+            beforeDelete === undefined ? null : yield* beforeDelete([taskFolder.root]);
+          if (rootOccupiedBeforeForce !== null) {
+            kept.push({ path: taskFolder.root, reason: rootOccupiedBeforeForce });
+          } else {
+            rootGone = yield* fileSystem
+              .remove(taskFolder.root, { recursive: true, force: true })
+              .pipe(
+                Effect.as(true),
+                Effect.orElseSucceed(() => false),
+              );
+            if (!rootGone) {
+              kept.push({
+                path: taskFolder.root,
+                reason: "has files that exist only in this folder",
+              });
+            } else if (input.forget) yield* store.remove(taskFolder.root);
+          }
+        } else if (!rootGone) {
+          kept.push({ path: taskFolder.root, reason: "has files that exist only in this folder" });
+        } else if (input.forget) yield* store.remove(taskFolder.root);
       }
-      if (!rootGone) {
-        kept.push({ path: taskFolder.root, reason: "has files that exist only in this folder" });
-      } else if (input.forget) yield* store.remove(taskFolder.root);
     }
     return { removed, kept } satisfies TaskFolderRemoval;
   });
@@ -1308,24 +1395,122 @@ const make = Effect.gen(function* () {
   const remove: TaskFolders["Service"]["remove"] = Effect.fnUntraced(function* (input) {
     const taskFolder = yield* store.findContaining(input.root);
     if (taskFolder === null || taskFolder.root !== input.root) return { removed: [], kept: [] };
-    return yield* removeLocked(taskFolder, input);
+    return yield* removeLocked(taskFolder, input, new Set(), true, input.beforeDelete);
   });
 
-  const removeIfTaskFolder: TaskFolders["Service"]["removeIfTaskFolder"] = Effect.fn(
-    "TaskFolders.removeIfTaskFolder",
-  )(function* (input) {
-    const taskFolder = yield* store.findContaining(input.path);
-    const target = path.resolve(input.path);
-    if (taskFolder === null || (target !== taskFolder.root && target !== taskFolder.projectPath))
-      return false;
-    const { kept } = yield* removeLocked(taskFolder, { force: input.force, forget: true });
-    if (kept.length > 0) {
-      return yield* new TaskFolderError({
-        operation: "remove",
-        detail: `Kept ${kept.map((entry) => `${entry.path} (${entry.reason})`).join(", ")}.`,
-      });
+  // Touching a WSL share from Windows goes through WSL, so those paths stay as written.
+  // When the path does not exist yet, resolve its nearest existing ancestor so paths under a
+  // symlink or Windows junction still match their real target.
+  const resolveRealPath = Effect.fnUntraced(function* (value: string) {
+    const resolved = path.resolve(value);
+    if (isWslSharePath(value)) return resolved;
+    let probe = resolved;
+    const suffix: string[] = [];
+    while (true) {
+      const real = yield* fileSystem.realPath(probe).pipe(Effect.option);
+      if (Option.isSome(real)) {
+        return suffix.length === 0 ? real.value : path.join(real.value, ...suffix.toReversed());
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) return resolved;
+      suffix.push(path.basename(probe));
+      probe = parent;
     }
-    return true;
+  });
+
+  const withRealPath = (value: string) => {
+    const resolved = path.resolve(value);
+    return resolveRealPath(resolved).pipe(
+      Effect.map((real) => (real === resolved ? [resolved] : [resolved, real])),
+    );
+  };
+
+  const findOccupyingUsage = Effect.fn("TaskFolders.findOccupyingUsage")(function* (
+    targets: ReadonlyArray<string>,
+  ): Effect.fn.Return<string | null, TaskFolderError> {
+    const removedPaths = (yield* Effect.forEach(targets, withRealPath)).flat();
+    const shells = yield* projects
+      .listShells()
+      .pipe(Effect.mapError(fail("remove", "Could not check which projects use the worktree")));
+    for (const project of shells) {
+      const projectPaths = yield* withRealPath(project.workspaceRoot);
+      const inside = removedPaths.some((removedPath) =>
+        projectPaths.some((projectPath) => isSameOrInsideProjectPath(removedPath, projectPath)),
+      );
+      if (inside) {
+        return `The worktree is still used by the project "${project.title}".`;
+      }
+    }
+    const threadWorktrees = yield* projections
+      .getThreadWorktreePaths({ includeArchived: true })
+      .pipe(Effect.mapError(fail("remove", "Could not check which threads use the worktree")));
+    for (const entry of threadWorktrees) {
+      const threadPaths = yield* withRealPath(entry.worktreePath);
+      const inside = removedPaths.some((removedPath) =>
+        threadPaths.some((threadPath) => isSameOrInsideProjectPath(removedPath, threadPath)),
+      );
+      if (inside) {
+        return `The worktree is still used by thread "${entry.threadId}".`;
+      }
+    }
+    return null;
+  });
+
+  const removeWorktree: TaskFolders["Service"]["removeWorktree"] = Effect.fn(
+    "TaskFolders.removeWorktree",
+  )(function* (input) {
+    const target = path.resolve(input.cwd, input.path);
+    const found = yield* store.findContaining(target);
+    const initialTaskFolder =
+      found !== null && (target === found.root || target === found.projectPath) ? found : null;
+    if (initialTaskFolder === null) {
+      return yield* withWorkspaceLease(
+        target,
+        Effect.gen(function* () {
+          const occupied = yield* findOccupyingUsage([target]);
+          if (occupied !== null) {
+            return yield* new TaskFolderError({ operation: "remove", detail: occupied });
+          }
+          return yield* git.removeWorktree({
+            cwd: input.cwd,
+            path: input.path,
+            force: input.force,
+          });
+        }),
+      );
+    }
+    return yield* locked(
+      initialTaskFolder,
+      Effect.gen(function* () {
+        // Re-read under the lease: another operation may have changed the task folder's repos.
+        const refreshed = yield* store.findContaining(initialTaskFolder.root);
+        const taskFolder =
+          refreshed !== null && refreshed.root === initialTaskFolder.root
+            ? refreshed
+            : initialTaskFolder;
+        const occupied = yield* findOccupyingUsage([
+          taskFolder.root,
+          taskFolder.projectPath,
+          ...taskFolder.repositories.map((entry) => entry.worktreePath),
+        ]);
+        if (occupied !== null) {
+          return yield* new TaskFolderError({ operation: "remove", detail: occupied });
+        }
+        const { kept } = yield* removeLocked(
+          taskFolder,
+          { force: input.force, forget: true },
+          new Set(),
+          true,
+          findOccupyingUsage,
+        );
+        if (kept.length > 0) {
+          return yield* new TaskFolderError({
+            operation: "remove",
+            detail: `Kept ${kept.map((entry) => `${entry.path} (${entry.reason})`).join(", ")}.`,
+          });
+        }
+      }),
+    );
   });
 
   const renameBranch: TaskFolders["Service"]["renameBranch"] = Effect.fn(
@@ -1445,7 +1630,7 @@ const make = Effect.gen(function* () {
     addRepository,
     find: store.findContaining,
     remove,
-    removeIfTaskFolder,
+    removeWorktree,
     renameBranch,
     restore,
   });

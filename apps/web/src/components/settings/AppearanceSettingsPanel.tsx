@@ -14,6 +14,7 @@ import {
   MIN_GLASS_OPACITY,
   MIN_PANEL_ANIMATION_DURATION_MS,
 } from "@t3tools/contracts/settings";
+import { setProjectRailEnabled, useProjectRailEnabled } from "../sidebar/projectRailPreference";
 import {
   resolveSidebarStageBackdropVariant,
   type SidebarStageBackdropVariant,
@@ -37,6 +38,8 @@ import { AdvancedSettings } from "./AdvancedSettings";
 import { PanelAnimationsPreview } from "./PanelAnimationsPreview";
 import { TypographySection } from "./TypographySettings";
 import { ThreadDetailsItemsRow } from "./ThreadDetailsItemsRow";
+import { SidebarRowLayoutRow } from "./SidebarRowLayoutRow";
+import { ThoughtTranslationSettings } from "./ThoughtTranslationSettings";
 
 const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, string> = {
   artwork: msg("Artwork"),
@@ -103,6 +106,7 @@ export function AppearanceSettingsPanel() {
   const [isImportThemeOpen, setIsImportThemeOpen] = useState(false);
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
+  const projectRailEnabled = useProjectRailEnabled();
   const environmentStageLabel = useEnvironmentStageLabel();
   const environmentStageVariant = resolveSidebarStageBackdropVariant(environmentStageLabel);
   const environmentIdentificationOptionList =
@@ -263,6 +267,30 @@ export function AppearanceSettingsPanel() {
         />
 
         <SettingsRow
+          {...searchableSetting("shared-panel-width")}
+          description={gt(
+            "Use one right panel width in every thread. When off, each thread keeps its own width.",
+          )}
+          resetAction={
+            settings.sharedPanelWidth !== DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth ? (
+              <SettingResetButton
+                ariaLabel={gt("Reset shared panel width to default")}
+                onClick={() =>
+                  updateSettings({ sharedPanelWidth: DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.sharedPanelWidth}
+              onCheckedChange={(checked) => updateSettings({ sharedPanelWidth: Boolean(checked) })}
+              aria-label={gt("Use the same right panel width in every thread")}
+            />
+          }
+        />
+
+        <SettingsRow
           {...searchableSetting("chat-width")}
           description={gt("Set how wide messages and the composer can grow on large screens.")}
           resetAction={
@@ -295,6 +323,7 @@ export function AppearanceSettingsPanel() {
           }
         />
         <ThreadDetailsItemsRow />
+        <SidebarRowLayoutRow />
         <SettingsRow
           {...searchableSetting("effort-display")}
           description={gt(
@@ -332,6 +361,20 @@ export function AppearanceSettingsPanel() {
                 </SelectPopup>
               </Select>
             </div>
+          }
+        />
+        <SettingsRow
+          id="setting-project-rail"
+          title={gt("Leftmost project rail")}
+          description={gt(
+            "Pin a compact vertical project switcher rail along the far-left edge on desktop (Alt+0 for all projects, Alt+1–9 to switch projects, Alt+G for group chat).",
+          )}
+          control={
+            <Switch
+              checked={projectRailEnabled}
+              onCheckedChange={(checked) => setProjectRailEnabled(Boolean(checked))}
+              aria-label={gt("Leftmost project rail")}
+            />
           }
         />
         <SettingsRow
@@ -494,6 +537,8 @@ export function AppearanceSettingsPanel() {
           />
         </AdvancedSettings>
       </SettingsSection>
+
+      <ThoughtTranslationSettings />
 
       <TypographySection />
     </SettingsPageContainer>

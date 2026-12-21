@@ -1,5 +1,4 @@
-import { pasteTextToFocusComposer, shouldRedirectInputToComposer } from "./composerFocusRedirect";
-import { readPastedComposerContext } from "../composerInlineTokenPaste";
+import { shouldPasteToFocusComposer, shouldRedirectInputToComposer } from "./composerFocusRedirect";
 import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
 import { useEffect, useRef } from "react";
 import { isMacPlatform } from "../../lib/utils";
@@ -32,16 +31,11 @@ export function usePasteToFocusComposer(
       if (isCommandPaletteOpen() || isInSideChatPane(event.target)) return;
       if (getTerminalFocusOwner() !== null) return;
       if (composerRef.current?.isModelPickerOpen()) return;
-      const text = pasteTextToFocusComposer(event);
       const clipboardData = event.clipboardData;
-      if (text === null || clipboardData === null) return;
+      if (clipboardData === null || !shouldPasteToFocusComposer(event)) return;
       const bypassAutoAttachment = Date.now() <= pasteAsTextShortcutUntilRef.current;
       pasteAsTextShortcutUntilRef.current = 0;
-      if (
-        ((readPastedComposerContext(clipboardData)?.records.length ?? 0) === 0 &&
-          composerRef.current?.pasteTextAtEnd(text, { bypassAutoAttachment })) ||
-        composerRef.current?.insertTextAtEnd(text, { clipboardData })
-      ) {
+      if (composerRef.current?.pasteClipboardAtEnd(clipboardData, { bypassAutoAttachment })) {
         event.preventDefault();
         event.stopPropagation();
       }

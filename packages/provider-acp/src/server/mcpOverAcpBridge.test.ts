@@ -24,6 +24,7 @@ describe("AcpMcpOverAcpBridge", () => {
       const bridge = yield* makeAcpMcpOverAcpBridge({
         endpoint: "http://127.0.0.1:1/mcp",
         authorization: "Bearer bridge-test",
+        toolExposure: "compact",
         allocateConnectionId: Effect.succeed("connection-1"),
         fetchImplementation: async (_url, init) => {
           const method = init?.method ?? "GET";
@@ -101,6 +102,9 @@ describe("AcpMcpOverAcpBridge", () => {
       expect(requests[1]?.headers.get("mcp-protocol-version")).toBe("2025-06-18");
       expect(requests.at(-1)?.method).toBe("DELETE");
       expect(requests.at(-1)?.headers.get("mcp-session-id")).toBe("session-42");
+      expect(requests.map(({ headers }) => headers.get("t3-tool-exposure"))).toEqual(
+        requests.map(() => "compact"),
+      );
     }),
   );
 

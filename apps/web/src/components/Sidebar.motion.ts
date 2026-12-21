@@ -22,12 +22,52 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
   const entering = new Map<HTMLElement, { animation: Animation; travel: number }>();
   const exiting = new Map<HTMLElement, Animation>();
   let released: Map<HTMLElement, number> | null = null;
+  const view = parent.ownerDocument.defaultView;
+  let baselineFrame: number | undefined;
+  let onBaseline: ((rows: ReadonlyMap<HTMLElement, RowPosition>) => void) | undefined;
   const scroller = parent.closest<HTMLElement>('[data-slot="scroll-area-viewport"]');
   let scrollTop = scroller?.scrollTop ?? 0;
   const trackScroll = () => {
     scrollTop = scroller?.scrollTop ?? 0;
+    capturePendingBaseline();
   };
   scroller?.addEventListener("scroll", trackScroll, { passive: true });
+  parent.addEventListener("pointerdown", capturePendingBaseline, { capture: true });
+
+  function readRows() {
+    const rows = new Map<HTMLElement, RowPosition>();
+    for (const node of parent.children) {
+      if (
+        !(node instanceof HTMLElement) ||
+        exiting.has(node) ||
+        node.hasAttribute("data-sidebar-virtual-row")
+      )
+        continue;
+      rows.set(node, {
+        top: node.offsetTop,
+        left: node.offsetLeft,
+        width: node.offsetWidth,
+        height: node.offsetHeight,
+      });
+    }
+    return rows;
+  }
+
+  function cancelPendingBaseline() {
+    if (baselineFrame !== undefined) view?.cancelAnimationFrame(baselineFrame);
+    baselineFrame = undefined;
+    onBaseline = undefined;
+  }
+
+  function capturePendingBaseline() {
+    if (baselineFrame === undefined) return;
+    const captured = onBaseline;
+    cancelPendingBaseline();
+    if (disposed || parent.getClientRects().length === 0) return;
+    positions = readRows();
+    scrollTop = scroller?.scrollTop ?? 0;
+    captured?.(positions);
+  }
 
   const remainingOffset = (node: HTMLElement) => {
     const current = running.get(node);
@@ -59,6 +99,7 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
       }
     }
     clone.setAttribute("aria-hidden", "true");
+    clone.setAttribute("data-sidebar-motion-clone", "");
     clone.inert = true;
     Object.assign(clone.style, {
       position: "absolute",
@@ -99,6 +140,7 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
     running.delete(node);
   };
   const suspend = () => {
+    cancelPendingBaseline();
     for (const node of running.keys()) cancel(node);
     clearFades();
     positions = null;
@@ -124,27 +166,27 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
   };
 
   return {
-    update(animate: boolean) {
+    rebaseWindow(onCapture: (rows: ReadonlyMap<HTMLElement, RowPosition>) => void) {
+      if (disposed || positions === null || baselineFrame !== undefined) return;
+      positions = readRows();
+      onCapture(positions);
+    },
+    update(animate: boolean, onCapture?: (rows: ReadonlyMap<HTMLElement, RowPosition>) => void) {
       if (disposed) return;
+      if (!animate) {
+        suspend();
+        onBaseline = onCapture;
+        baselineFrame = view?.requestAnimationFrame(capturePendingBaseline);
+        return;
+      }
+      if (baselineFrame !== undefined) return;
       // A hidden list (the closed narrow sheet stays mounted) reports zero
       // offsets, which would make the first pass after it opens animate every row.
       if (parent.getClientRects().length === 0) {
         suspend();
         return;
       }
-      const next = new Map(
-        Array.from(parent.children)
-          .filter((node): node is HTMLElement => node instanceof HTMLElement && !exiting.has(node))
-          .map((node) => [
-            node,
-            {
-              top: node.offsetTop,
-              left: node.offsetLeft,
-              width: node.offsetWidth,
-              height: node.offsetHeight,
-            },
-          ]),
-      );
+      const next = readRows();
       let fadeCount = 0;
       if (positions !== null) {
         for (const [node, position] of positions) {
@@ -155,10 +197,7 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
         }
       }
       const shouldAnimate =
-        animate &&
-        positions !== null &&
-        !reducedMotion?.matches &&
-        fadeCount <= MAX_FADED_ROWS_PER_UPDATE;
+        positions !== null && !reducedMotion?.matches && fadeCount <= MAX_FADED_ROWS_PER_UPDATE;
       // A removal near the bottom shrinks the list and the browser clamps scrollTop, moving
       // every row on screen; offsets include that shift so those rows slide instead of jump.
       let shift = 0;
@@ -254,7 +293,12 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
       const origin = parent.getBoundingClientRect().top;
       released = new Map(
         Array.from(parent.children)
-          .filter((node): node is HTMLElement => node instanceof HTMLElement && !exiting.has(node))
+          .filter(
+            (node): node is HTMLElement =>
+              node instanceof HTMLElement &&
+              !exiting.has(node) &&
+              !node.hasAttribute("data-sidebar-virtual-row"),
+          )
           .map((node) => [node, node.getBoundingClientRect().top - origin]),
       );
     },
@@ -262,6 +306,7 @@ export function createSidebarListMotion(parent: HTMLUListElement) {
     dispose() {
       suspend();
       scroller?.removeEventListener("scroll", trackScroll);
+      parent.removeEventListener("pointerdown", capturePendingBaseline, { capture: true });
       disposed = true;
     },
   };

@@ -844,7 +844,7 @@ describe("serverSettings helpers", () => {
       automaticGitFetchInterval: Duration.seconds(15),
     });
     const next = applyServerSettingsPatch(custom, {
-      automaticGitFetchInterval: Duration.seconds(30),
+      automaticGitFetchInterval: Duration.minutes(5),
     });
 
     expect(next.backgroundActivity).toEqual({
@@ -853,7 +853,36 @@ describe("serverSettings helpers", () => {
       overrides: {},
     });
     expect(next.backgroundActivityProfile).toBe("balanced");
-    expect(Duration.toMillis(next.automaticGitFetchInterval)).toBe(30_000);
+    expect(Duration.toMillis(next.automaticGitFetchInterval)).toBe(300_000);
+  });
+
+  it("uses a five-minute balanced fetch interval while preserving other presets and overrides", () => {
+    const interval = (settings: typeof DEFAULT_SERVER_SETTINGS) =>
+      Duration.toMillis(
+        resolveServerBackgroundActivitySettings(settings).automaticGitFetchInterval,
+      );
+    expect(interval(DEFAULT_SERVER_SETTINGS)).toBe(300_000);
+    expect(
+      interval(
+        applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+          backgroundActivityProfile: "performance",
+        }),
+      ),
+    ).toBe(15_000);
+    expect(
+      interval(
+        applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+          backgroundActivityProfile: "battery-saver",
+        }),
+      ),
+    ).toBe(0);
+    expect(
+      interval(
+        applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+          automaticGitFetchInterval: Duration.seconds(30),
+        }),
+      ),
+    ).toBe(30_000);
   });
 
   it("replaces the complete background override record", () => {
@@ -1093,5 +1122,146 @@ describe("resolveSpeechPostProcessingModelSelection", () => {
       applyServerSettingsPatch(pinned, { speechPostProcessingModelSelection: null })
         .speechPostProcessingModelSelection,
     ).toBeNull();
+  });
+});
+
+describe("codexBoostMode patch normalization", () => {
+  it("replaces codexBoostMode cleanly, preserves remembered tier, and clears autoDisableAt when omitted or disabled", () => {
+    expect(DEFAULT_SERVER_SETTINGS.codexBoostMode).toEqual({
+      enabled: false,
+      tier: "ultrafast",
+      autoDisableAt: null,
+    });
+    const scheduled = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      codexBoostMode: {
+        enabled: true,
+        autoDisableAt: " 2026-12-01T15:00:00.000Z ",
+      },
+    });
+    expect(scheduled.codexBoostMode).toEqual({
+      enabled: true,
+      tier: "ultrafast",
+      autoDisableAt: "2026-12-01T15:00:00.000Z",
+    });
+
+    // Tier-only patch while enabled switches tier and preserves the scheduled autoDisableAt.
+    const switchedToFast = applyServerSettingsPatch(scheduled, {
+      codexBoostMode: { tier: "fast" },
+    });
+    expect(switchedToFast.codexBoostMode).toEqual({
+      enabled: true,
+      tier: "fast",
+      autoDisableAt: "2026-12-01T15:00:00.000Z",
+    });
+
+    // Omitting autoDisableAt while explicitly enabling clears any stale timestamp while keeping remembered tier.
+    const manual = applyServerSettingsPatch(switchedToFast, {
+      codexBoostMode: { enabled: true },
+    });
+    expect(manual.codexBoostMode).toEqual({
+      enabled: true,
+      tier: "fast",
+      autoDisableAt: null,
+    });
+
+    // Disabling always clears autoDisableAt even if a timestamp was sent, and remembers last tier.
+    const disabled = applyServerSettingsPatch(switchedToFast, {
+      codexBoostMode: {
+        enabled: false,
+        autoDisableAt: "2026-12-01T16:00:00.000Z",
+      },
+    });
+    expect(disabled.codexBoostMode).toEqual({
+      enabled: false,
+      tier: "fast",
+      autoDisableAt: null,
+    });
+
+    // Tier-only patch while disabled updates the remembered tier without enabling Boost.
+    const disabledUltrafast = applyServerSettingsPatch(disabled, {
+      codexBoostMode: { tier: "ultrafast" },
+    });
+    expect(disabledUltrafast.codexBoostMode).toEqual({
+      enabled: false,
+      tier: "ultrafast",
+      autoDisableAt: null,
+    });
+
+    // Explicit blank or unparseable autoDisableAt strings fail closed while preserving the tier.
+    for (const malformed of ["", "   ", "not-a-timestamp"]) {
+      const failedClosed = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+        codexBoostMode: {
+          enabled: true,
+          tier: "fast",
+          autoDisableAt: malformed,
+        },
+      });
+      expect(failedClosed.codexBoostMode).toEqual({
+        enabled: false,
+        tier: "fast",
+        autoDisableAt: null,
+      });
+    }
+  });
+
+  it("applies autoLightenLongThreads and autoLightenItemThreshold patches cleanly", () => {
+    expect(DEFAULT_SERVER_SETTINGS.autoLightenLongThreads).toBe(true);
+    expect(DEFAULT_SERVER_SETTINGS.autoLightenItemThreshold).toBe(3_000);
+
+    const disabled = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      autoLightenLongThreads: false,
+    });
+    expect(disabled.autoLightenLongThreads).toBe(false);
+    expect(disabled.autoLightenItemThreshold).toBe(3_000);
+
+    const raised = applyServerSettingsPatch(disabled, {
+      autoLightenLongThreads: true,
+      autoLightenItemThreshold: 5_000,
+    });
+    expect(raised.autoLightenLongThreads).toBe(true);
+    expect(raised.autoLightenItemThreshold).toBe(5_000);
+  });
+
+  it("applies relayForceHttp2 patches cleanly while defaulting to false", () => {
+    expect(DEFAULT_SERVER_SETTINGS.relayForceHttp2).toBe(false);
+    const enabled = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, { relayForceHttp2: true });
+    expect(enabled.relayForceHttp2).toBe(true);
+    const disabled = applyServerSettingsPatch(enabled, { relayForceHttp2: false });
+    expect(disabled.relayForceHttp2).toBe(false);
+  });
+
+  it("applies roleMemoryAutoDistill patches cleanly while defaulting to false", () => {
+    expect(DEFAULT_SERVER_SETTINGS.roleMemoryAutoDistill).toBe(false);
+    const enabled = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      roleMemoryAutoDistill: true,
+    });
+    expect(enabled.roleMemoryAutoDistill).toBe(true);
+    const disabled = applyServerSettingsPatch(enabled, { roleMemoryAutoDistill: false });
+    expect(disabled.roleMemoryAutoDistill).toBe(false);
+  });
+
+  it("replaces and prunes disabledGlobalSkillNames and disabledSkillsByProject patches", () => {
+    const engProject = ProjectId.make("proj-eng");
+    const writingProject = ProjectId.make("proj-writing");
+
+    const step1 = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      disabledGlobalSkillNames: ["human-writing", "human-writing", "demo-article-writer"],
+      disabledSkillsByProject: {
+        [engProject]: ["demo-blog-writer", "demo-blog-writer"],
+        [writingProject]: [],
+      },
+    });
+    expect(step1.disabledGlobalSkillNames).toEqual(["human-writing", "demo-article-writer"]);
+    expect(step1.disabledSkillsByProject).toEqual({
+      [engProject]: ["demo-blog-writer"],
+    });
+
+    // Clearing replaces rather than deep-merging stale keys.
+    const step2 = applyServerSettingsPatch(step1, {
+      disabledGlobalSkillNames: [],
+      disabledSkillsByProject: {},
+    });
+    expect(step2.disabledGlobalSkillNames).toEqual([]);
+    expect(step2.disabledSkillsByProject).toEqual({});
   });
 });

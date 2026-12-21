@@ -3,7 +3,34 @@ import {
   getProjectFaviconResourceKey,
   isProjectFaviconFallbackUrl,
 } from "@t3tools/shared/projectFavicon";
-import { FolderCodeIcon } from "lucide-react";
+import {
+  BookOpenIcon,
+  BotIcon,
+  BriefcaseIcon,
+  CodeIcon,
+  CpuIcon,
+  DatabaseIcon,
+  FeatherIcon,
+  FlameIcon,
+  FolderCodeIcon,
+  FolderIcon,
+  GlobeIcon,
+  HeartIcon,
+  LayersIcon,
+  MegaphoneIcon,
+  MessageSquareDashedIcon,
+  RocketIcon,
+  ScissorsIcon,
+  ShieldIcon,
+  ShipIcon,
+  // oxlint-disable-next-line t3code/no-sparkles-icon -- this is a user-selected project icon
+  SparklesIcon,
+  StarIcon,
+  TerminalIcon,
+  WrenchIcon,
+  ZapIcon,
+  type LucideIcon,
+} from "lucide-react";
 import type { ComponentType } from "react";
 import { createElement, lazy, Suspense, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
@@ -13,7 +40,35 @@ import { projectIconColorClassName } from "../projectIconColors";
 import { ProjectMonogram } from "./ProjectMonogram";
 import { cn } from "~/lib/utils";
 
-// All lucide icons load as one chunk, only once a project uses a lucide override.
+const presetProjectIcons: ReadonlyMap<string, LucideIcon> = new Map([
+  ["book-open", BookOpenIcon],
+  ["bot", BotIcon],
+  ["briefcase", BriefcaseIcon],
+  ["code", CodeIcon],
+  ["cpu", CpuIcon],
+  ["database", DatabaseIcon],
+  ["feather", FeatherIcon],
+  ["flame", FlameIcon],
+  ["folder", FolderIcon],
+  ["folder-code", FolderCodeIcon],
+  ["globe", GlobeIcon],
+  ["heart", HeartIcon],
+  ["layers", LayersIcon],
+  ["megaphone", MegaphoneIcon],
+  ["message-square-dashed", MessageSquareDashedIcon],
+  ["rocket", RocketIcon],
+  ["scissors", ScissorsIcon],
+  ["shield", ShieldIcon],
+  ["ship", ShipIcon],
+  // oxlint-disable-next-line t3code/no-sparkles-icon -- keep the existing saved icon name
+  ["sparkles", SparklesIcon],
+  ["star", StarIcon],
+  ["terminal", TerminalIcon],
+  ["wrench", WrenchIcon],
+  ["zap", ZapIcon],
+]);
+
+// Less common names and deprecated aliases still resolve from the full catalogue.
 const LucideProjectIcon = lazy(() =>
   import("../lib/lucideIconByName").then(({ lucideIconByName }) => ({
     default: function LucideProjectIcon(props: { name: string; className: string }) {
@@ -63,14 +118,19 @@ export function ProjectFavicon(input: {
       colorClassName,
       input.className,
     );
+    const PresetIcon = presetProjectIcons.get(project.projectIcon.name);
     return (
       <span aria-hidden="true" className={iconClassName}>
-        <Suspense fallback={<DynamicProjectIconFallback />}>
-          <LucideProjectIcon
-            name={project.projectIcon.name}
-            className={cn("size-full", colorClassName)}
-          />
-        </Suspense>
+        {PresetIcon ? (
+          createElement(PresetIcon, { className: cn("size-full", colorClassName) })
+        ) : (
+          <Suspense fallback={<DynamicProjectIconFallback />}>
+            <LucideProjectIcon
+              name={project.projectIcon.name}
+              className={cn("size-full", colorClassName)}
+            />
+          </Suspense>
+        )}
       </span>
     );
   }

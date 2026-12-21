@@ -1,5 +1,5 @@
 import { useGT } from "gt-react";
-import { SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
+import { FolderPlusIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
 import {
   type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -16,6 +16,8 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 export interface SidebarThreadHeaderProps {
   hasProjects: boolean;
   projectScope: ReactNode;
+  onNewEmptyDepartment?: (() => void) | undefined;
+  newEmptyDepartmentLabel?: string | undefined;
   onNewThread: (event: ReactMouseEvent) => void;
   newThreadDisabled: boolean;
   newThreadShortcutLabel: string | null | undefined;
@@ -34,6 +36,8 @@ export interface SidebarThreadHeaderProps {
 export function SidebarThreadHeader({
   hasProjects,
   projectScope,
+  onNewEmptyDepartment,
+  newEmptyDepartmentLabel,
   onNewThread,
   newThreadDisabled,
   newThreadShortcutLabel,
@@ -98,6 +102,15 @@ export function SidebarThreadHeader({
       </div>
       <div className="flex shrink-0 items-center">
         {hasProjects ? projectScope : null}
+        {onNewEmptyDepartment ? (
+          <SidebarHeaderIconButton
+            data-testid="sidebar-header-new-empty-department"
+            label={newEmptyDepartmentLabel ?? gt("New empty department")}
+            onClick={onNewEmptyDepartment}
+          >
+            <FolderPlusIcon />
+          </SidebarHeaderIconButton>
+        ) : null}
         <SidebarHeaderIconButton
           label={gt("New thread")}
           tooltip={

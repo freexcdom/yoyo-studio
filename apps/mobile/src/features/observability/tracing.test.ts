@@ -7,6 +7,7 @@ import { vi } from "vite-plus/test";
 import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 
+import Constants from "expo-constants";
 import * as Tracing from "./tracing";
 
 vi.mock("expo-constants", () => ({
@@ -16,6 +17,33 @@ vi.mock("expo-constants", () => ({
     },
   },
 }));
+
+it("defaults relay tracing off until explicitly opted in", () => {
+  const extra = {
+    observability: {
+      tracesUrl: "https://api.axiom.test/v1/traces",
+      tracesDataset: "mobile-traces",
+      tracesToken: "public-ingest-token",
+    },
+  };
+  const previousExtra = Constants.expoConfig?.extra;
+  const previousEnv = process.env.EXPO_PUBLIC_T3CODE_TELEMETRY_ENABLED;
+  try {
+    if (Constants.expoConfig) Constants.expoConfig.extra = extra;
+    delete process.env.EXPO_PUBLIC_T3CODE_TELEMETRY_ENABLED;
+    expect(Tracing.resolveTracingConfig()).toBeNull();
+
+    process.env.EXPO_PUBLIC_T3CODE_TELEMETRY_ENABLED = "true";
+    expect(Tracing.resolveTracingConfig()).toEqual(extra.observability);
+  } finally {
+    if (Constants.expoConfig) Constants.expoConfig.extra = previousExtra;
+    if (previousEnv === undefined) {
+      delete process.env.EXPO_PUBLIC_T3CODE_TELEMETRY_ENABLED;
+    } else {
+      process.env.EXPO_PUBLIC_T3CODE_TELEMETRY_ENABLED = previousEnv;
+    }
+  }
+});
 
 it.effect("does not let OTLP serialization failures alter application effects", () => {
   const fetchFn = vi.fn<typeof fetch>(async () => new Response(null, { status: 202 }));

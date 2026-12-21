@@ -8,6 +8,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -16,7 +17,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "./Sqlite.ts";
-import { runMigrations } from "./Migrations.ts";
+import { BUILD_MIGRATION_HEAD, runMigrations } from "./Migrations.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -212,3 +213,103 @@ it.effect("removes copies left by a killed start, but not one that is still runn
     Effect.ensuring(Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true }))),
   );
 });
+
+it.effect("refuses an incompatible V1 snapshot or orphan V2 WAL without publishing statev2", () => {
+  const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-v2-refuse-"));
+  const sourcePath = NodePath.join(directory, "state.sqlite");
+  const destinationPath = NodePath.join(directory, "statev2.sqlite");
+  return Effect.gen(function* () {
+    const source = new NodeSqlite.DatabaseSync(sourcePath);
+    try {
+      source.exec(
+        `CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT);
+         INSERT INTO effect_sql_migrations VALUES (${BUILD_MIGRATION_HEAD + 1}, 'FutureSource');`,
+      );
+    } finally {
+      source.close();
+    }
+
+    const incompatible = yield* Effect.flip(initializeV2Database(destinationPath));
+    assert.equal(incompatible._tag, "MigrationError");
+    assert.include(incompatible.message, "FutureSource");
+    assert.isFalse(NodeFS.existsSync(destinationPath));
+
+    NodeFS.writeFileSync(`${destinationPath}-wal`, "orphan-v2-wal");
+    const orphanWal = yield* Effect.flip(initializeV2Database(destinationPath));
+    assert.equal(orphanWal._tag, "MigrationError");
+    assert.include(orphanWal.message, "write-ahead log");
+    assert.isFalse(NodeFS.existsSync(destinationPath));
+  }).pipe(
+    Effect.provide(NodeServices.layer),
+    Effect.ensuring(Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true }))),
+  );
+});
+
+it.effect("refuses when legacy state.sqlite is missing but its WAL is non-empty", () => {
+  const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-v2-legacy-wal-"));
+  const sourcePath = NodePath.join(directory, "state.sqlite");
+  const destinationPath = NodePath.join(directory, "statev2.sqlite");
+  return Effect.gen(function* () {
+    const source = new NodeSqlite.DatabaseSync(sourcePath);
+    let legacyWal: Buffer;
+    try {
+      source.exec(
+        "PRAGMA journal_mode = WAL; CREATE TABLE messages(text TEXT); INSERT INTO messages VALUES ('keep');",
+      );
+      legacyWal = NodeFS.readFileSync(`${sourcePath}-wal`);
+    } finally {
+      source.close();
+    }
+    NodeFS.unlinkSync(sourcePath);
+    NodeFS.writeFileSync(`${sourcePath}-wal`, legacyWal);
+
+    const failure = yield* Effect.flip(initializeV2Database(destinationPath));
+    assert.equal(failure._tag, "MigrationError");
+    if (failure._tag === "MigrationError") assert.equal(failure.kind, "Failed");
+    assert.include(failure.message, "write-ahead log");
+    assert.isFalse(NodeFS.existsSync(destinationPath));
+    assert.deepEqual(NodeFS.readFileSync(`${sourcePath}-wal`), legacyWal);
+  }).pipe(
+    Effect.provide(NodeServices.layer),
+    Effect.ensuring(Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true }))),
+  );
+});
+
+it.effect(
+  "refuses dangling symlinks/junctions for destination or source with MigrationError",
+  () => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-v2-dangling-"));
+    const linkType = HostProcess.Platform.defaultValue() === "win32" ? "junction" : undefined;
+    return Effect.gen(function* () {
+      // 1. Dangling destination link with existing source
+      const dir1 = NodePath.join(directory, "dest");
+      NodeFS.mkdirSync(dir1, { recursive: true });
+      const src1 = NodePath.join(dir1, "state.sqlite");
+      const dst1 = NodePath.join(dir1, "statev2.sqlite");
+      const db1 = new NodeSqlite.DatabaseSync(src1);
+      db1.close();
+      NodeFS.symlinkSync(NodePath.join(dir1, "missing-dest"), dst1, linkType);
+      const destFailure = yield* Effect.flip(initializeV2Database(dst1));
+      assert.equal(destFailure._tag, "MigrationError");
+      if (destFailure._tag === "MigrationError") assert.equal(destFailure.kind, "Failed");
+      assert.include(destFailure.message, "points to a missing file");
+
+      // 2. Dangling source link with missing destination
+      const dir2 = NodePath.join(directory, "src");
+      NodeFS.mkdirSync(dir2, { recursive: true });
+      const src2 = NodePath.join(dir2, "state.sqlite");
+      const dst2 = NodePath.join(dir2, "statev2.sqlite");
+      NodeFS.symlinkSync(NodePath.join(dir2, "missing-src"), src2, linkType);
+      const srcFailure = yield* Effect.flip(initializeV2Database(dst2));
+      assert.equal(srcFailure._tag, "MigrationError");
+      if (srcFailure._tag === "MigrationError") assert.equal(srcFailure.kind, "Failed");
+      assert.include(srcFailure.message, "points to a missing file");
+      assert.isFalse(NodeFS.existsSync(dst2));
+    }).pipe(
+      Effect.provide(NodeServices.layer),
+      Effect.ensuring(
+        Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true })),
+      ),
+    );
+  },
+);

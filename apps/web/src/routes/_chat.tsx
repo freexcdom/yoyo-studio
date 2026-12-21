@@ -1,7 +1,14 @@
-import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
+import { Outlet, createFileRoute, redirect, useRouterState } from "@tanstack/react-router";
 
 import { ThreadRouteView } from "../components/ThreadRouteView";
+import { GlobalSummonCoordinator } from "../components/GlobalSummonCoordinator";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
+import { AgentIsland } from "../components/island/AgentIsland";
+import { RoomNotificationCoordinator } from "../components/rooms/RoomNotificationCoordinator";
+import {
+  isLatchedStandaloneRoomsWindow,
+  isStandaloneRoomsLocation,
+} from "../components/rooms/roomsEntrance";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
 import { SidebarInset } from "../components/ui/sidebar";
 import { resolveThreadRouteTarget } from "../threadRoutes";
@@ -12,6 +19,11 @@ import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
 function ChatRouteLayout() {
   // Render both routes here so draft promotion keeps the same ChatView mounted.
   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
+  const isStandaloneRooms = useRouterState({
+    select: (state) =>
+      isLatchedStandaloneRoomsWindow() ||
+      isStandaloneRoomsLocation(state.location.pathname, state.location.search),
+  });
   return (
     <>
       {shownTarget?.kind === "server" && !modalOpen ? (
@@ -26,6 +38,9 @@ function ChatRouteLayout() {
       )}
       {modalOpen ? <Outlet /> : null}
       <GlobalVoiceInputIndicator hidden={modalOpen} />
+      {!isStandaloneRooms ? <AgentIsland hidden={modalOpen} /> : null}
+      {!isStandaloneRooms ? <RoomNotificationCoordinator /> : null}
+      <GlobalSummonCoordinator standaloneRooms={isStandaloneRooms} />
     </>
   );
 }

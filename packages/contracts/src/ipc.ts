@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 import type { PreviewCaptureFailureEncoded } from "./previewCapture.ts";
 
 import { SnapShotSource } from "./chatAttachment.ts";
-import { EnvironmentId, PortSchema, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, PortSchema, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { BrowserProfileId } from "./browserProfile.ts";
 import type {
   BrowserImportResult,
@@ -775,6 +775,19 @@ export const DesktopPreviewScreenshotArtifactSchema: Schema.Codec<DesktopPreview
     createdAt: Schema.String,
   });
 
+export interface DesktopPreviewFrameCapture {
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
+export const DesktopPreviewFrameCaptureSchema: Schema.Codec<DesktopPreviewFrameCapture> =
+  Schema.Struct({
+    dataUrl: Schema.String,
+    width: Schema.Int,
+    height: Schema.Int,
+  });
+
 export interface PickedElementStackFrame {
   functionName: string | null;
   fileName: string | null;
@@ -1072,6 +1085,11 @@ export const DesktopPreviewArtifactInputSchema = Schema.Struct({
   path: Schema.String.check(Schema.isTrimmed()).check(Schema.isNonEmpty()),
 });
 
+export const DesktopPreviewReadArtifactInputSchema = Schema.Struct({
+  artifactId: Schema.String.check(Schema.isTrimmed()).check(Schema.isNonEmpty()),
+  maxBytes: Schema.Int.check(Schema.isGreaterThan(0)),
+});
+
 export const DesktopPreviewRecordingSaveInputSchema = Schema.Struct({
   tabId: DesktopPreviewTabIdSchema,
   mimeType: Schema.String.check(Schema.isTrimmed()).check(Schema.isNonEmpty()),
@@ -1104,6 +1122,90 @@ export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
 export const SystemSettingsPaneSchema = Schema.Literals(["full-disk-access"]);
 export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 
+const DesktopGlobalSummonShortcutStatusKindSchema = Schema.Literals([
+  "disabled",
+  "registered",
+  "conflict",
+  "invalid",
+]);
+
+export const DesktopGlobalSummonShortcutStateSchema = Schema.Struct({
+  status: DesktopGlobalSummonShortcutStatusKindSchema,
+  configuredShortcut: Schema.String,
+  accelerator: Schema.NullOr(Schema.String),
+  reason: Schema.NullOr(Schema.String),
+});
+export type DesktopGlobalSummonShortcutState = typeof DesktopGlobalSummonShortcutStateSchema.Type;
+
+export const DesktopOpenInFileManagerInputSchema = Schema.Struct({
+  path: Schema.String,
+  reveal: Schema.optionalKey(Schema.Boolean),
+});
+export type DesktopOpenInFileManagerInput = typeof DesktopOpenInFileManagerInputSchema.Type;
+
+export const DesktopOpenInFileManagerResultSchema = Schema.Union([
+  Schema.Struct({
+    ok: Schema.Literal(true),
+  }),
+  Schema.Struct({
+    ok: Schema.Literal(false),
+    code: Schema.Literals(["invalid-path", "not-found", "open-failed"]),
+    message: Schema.String,
+  }),
+]);
+export type DesktopOpenInFileManagerResult = typeof DesktopOpenInFileManagerResultSchema.Type;
+
+export const DesktopRoomsWindowViewModeSchema = Schema.Literals(["timeline", "compare", "office"]);
+export type DesktopRoomsWindowViewMode = typeof DesktopRoomsWindowViewModeSchema.Type;
+
+const DesktopRoomsWindowRoomIdSchema = Schema.String.check(
+  Schema.isTrimmed(),
+  Schema.isMaxLength(256),
+  Schema.isPattern(/^[A-Za-z0-9._-]*$/),
+);
+
+export const DesktopRoomsWindowTargetSchema = Schema.Struct({
+  roomId: Schema.optional(Schema.NullOr(DesktopRoomsWindowRoomIdSchema)),
+  view: Schema.optional(Schema.NullOr(DesktopRoomsWindowViewModeSchema)),
+});
+export type DesktopRoomsWindowTarget = typeof DesktopRoomsWindowTargetSchema.Type;
+
+export const DesktopRoomsWindowOpenInputSchema = Schema.Struct({
+  roomId: Schema.optional(Schema.NullOr(DesktopRoomsWindowRoomIdSchema)),
+  view: Schema.optional(Schema.NullOr(DesktopRoomsWindowViewModeSchema)),
+  alwaysOnTop: Schema.optional(Schema.Boolean),
+});
+export type DesktopRoomsWindowOpenInput = typeof DesktopRoomsWindowOpenInputSchema.Type;
+
+export const DesktopRoomsWindowStateSchema = Schema.Struct({
+  open: Schema.Boolean,
+  alwaysOnTop: Schema.Boolean,
+});
+export type DesktopRoomsWindowState = typeof DesktopRoomsWindowStateSchema.Type;
+
+const SafeMainWindowRouteIdFilter = Schema.makeFilter(
+  (value: string) =>
+    value.length > 0 &&
+    value.length <= 256 &&
+    value !== "." &&
+    value !== ".." &&
+    !/[\s/\\?#]/.test(value),
+  { expected: "a route identifier without path or URL delimiters" },
+);
+
+export const DesktopMainWindowRouteTargetSchema = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("thread"),
+    environmentId: EnvironmentId.check(SafeMainWindowRouteIdFilter),
+    threadId: ThreadId.check(SafeMainWindowRouteIdFilter),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("settings"),
+    section: Schema.Literal("threads"),
+  }),
+]);
+export type DesktopMainWindowRouteTarget = typeof DesktopMainWindowRouteTargetSchema.Type;
+
 export interface DesktopBridge {
   getAppBranding: () => DesktopAppBranding | null;
   /** `null` until the desktop host has read the login shell's environment; ask again later. */
@@ -1120,6 +1222,38 @@ export interface DesktopBridge {
    * only the main process can spend a notification click's activation token.
    */
   revealWindow: () => Promise<void>;
+  /** Hides the main window to the system tray on desktop platforms that support it. */
+  hideWindowToTray?: () => Promise<void>;
+  /** Opens or focuses the standalone Group Chat pop-out window. */
+  openRoomsWindow?: (input?: DesktopRoomsWindowOpenInput) => Promise<DesktopRoomsWindowState>;
+  /** Closes the standalone Group Chat pop-out window if open. */
+  closeRoomsWindow?: () => Promise<void>;
+  /** Focuses the main window on the requested room/view and closes the standalone pop-out window. */
+  dockRoomsToMainWindow?: (input?: DesktopRoomsWindowTarget) => Promise<void>;
+  /** Toggles always-on-top pinning for the standalone Group Chat window and persists the preference. */
+  setRoomsWindowAlwaysOnTop?: (alwaysOnTop: boolean) => Promise<DesktopRoomsWindowState>;
+  /** Returns whether the standalone Group Chat window is open and whether always-on-top is active. */
+  getRoomsWindowState?: () => Promise<DesktopRoomsWindowState>;
+  /** Subscribes to live open / always-on-top state updates for the standalone Group Chat window. */
+  onRoomsWindowStateChange?: (listener: (state: DesktopRoomsWindowState) => void) => () => void;
+  /** Subscribes inside the standalone Group Chat window to room/view focus updates without reloading. */
+  onRoomsWindowNavigate?: (listener: (target: DesktopRoomsWindowTarget) => void) => () => void;
+  /** Subscribes inside the main window to dock-back navigation requests from the standalone window. */
+  onMainWindowNavigateRooms?: (listener: (target: DesktopRoomsWindowTarget) => void) => () => void;
+  /** Opens a validated thread or settings route in the main window without leaving standalone mode. */
+  openRouteInMainWindow?: (target: DesktopMainWindowRouteTarget) => Promise<void>;
+  /** Subscribes inside the main window to validated route handoff requests from auxiliary windows. */
+  onMainWindowNavigateRoute?: (
+    listener: (target: DesktopMainWindowRouteTarget) => void,
+  ) => () => void;
+  /** Returns the latest OS registration state for the global summon hotkey. */
+  getGlobalSummonShortcutState?: () => Promise<DesktopGlobalSummonShortcutState>;
+  /** Re-attempts OS registration for the currently configured global summon hotkey. */
+  retryGlobalSummonShortcut?: () => Promise<DesktopGlobalSummonShortcutState>;
+  /** Subscribes to live OS registration state changes for the global summon hotkey. */
+  onGlobalSummonShortcutState?: (
+    listener: (state: DesktopGlobalSummonShortcutState) => void,
+  ) => () => void;
   /**
    * The OS locale as a BCP-47 tag, which the renderer cannot read for itself:
    * the packaged app ships only the `en-US` Chromium locale pak, so
@@ -1139,6 +1273,8 @@ export interface DesktopBridge {
   getLocalEnvironmentBearerToken: () => Promise<string>;
   getClientSettings: () => Promise<ClientSettings | null>;
   setClientSettings: (settings: ClientSettings) => Promise<void>;
+  /** Subscribes to persisted client settings broadcasts across trusted app windows. */
+  onClientSettingsChange?: (listener: (settings: ClientSettings) => void) => () => void;
   getConnectionCatalog: () => Promise<string | null>;
   setConnectionCatalog: (catalog: string) => Promise<boolean>;
   discoverSshHosts: () => Promise<readonly DesktopDiscoveredSshHost[]>;
@@ -1202,6 +1338,9 @@ export interface DesktopBridge {
   cancelProviderAuthCallback: (authorizationUrl: string) => Promise<void>;
   startFileDrag: (input: { environmentId: EnvironmentId; path: string }) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
+  openInFileManager?: (
+    input: DesktopOpenInFileManagerInput,
+  ) => Promise<DesktopOpenInFileManagerResult>;
   /** Reads http(s) media in the main process, outside renderer CORS and CSP; null on network failure. */
   readMedia: (url: string) => Promise<DesktopMediaRead | null>;
   openSystemSettings: (pane: SystemSettingsPane) => Promise<boolean>;
@@ -1396,8 +1535,14 @@ export interface DesktopPreviewBridge {
   captureScreenshot: (
     tabId: string,
   ) => Promise<DesktopPreviewScreenshotArtifact | PreviewCaptureFailureEncoded>;
+  /** Captures the current guest frame in memory without writing a screenshot artifact to disk. */
+  captureFrame?: (
+    tabId: string,
+  ) => Promise<DesktopPreviewFrameCapture | PreviewCaptureFailureEncoded>;
   revealArtifact: (path: string) => Promise<void>;
   copyArtifactToClipboard: (path: string) => Promise<void>;
+  /** Reads a capture this app saved, by its artifact id; rejects files over `maxBytes`. */
+  readArtifact: (artifactId: string, maxBytes: number) => Promise<Uint8Array>;
   pictureInPicture: {
     open: (tabId: string) => Promise<void>;
     close: (tabId: string) => Promise<void>;

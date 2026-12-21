@@ -16,6 +16,8 @@ import {
 import * as Option from "effect/Option";
 import type { SetStateAction } from "react";
 import { applyClaudePromptEffortPrefix, resolvePromptInjectedEffort } from "@t3tools/shared/model";
+import { applyReplyStyleInstruction } from "@t3tools/shared/replyStyle";
+import type { ReplyStyleMode } from "@t3tools/contracts/settings";
 import { getProviderModelCapabilities } from "../providerModels";
 import { sanitizeThreadErrorMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentThread, ThreadStructure } from "@t3tools/client-runtime/state/shell";
@@ -1223,10 +1225,12 @@ export function formatOutgoingPrompt(params: {
   models: ReadonlyArray<ServerProvider["models"][number]>;
   effort: string | null;
   text: string;
+  replyStyleMode?: ReplyStyleMode;
 }): string {
   const caps = getProviderModelCapabilities(params.models, params.model, params.provider);
   const promptEffort = resolvePromptInjectedEffort(caps, params.effort);
-  return applyClaudePromptEffortPrefix(params.text, promptEffort);
+  const effortFormatted = applyClaudePromptEffortPrefix(params.text, promptEffort);
+  return applyReplyStyleInstruction(effortFormatted, params.replyStyleMode ?? "standard");
 }
 
 export function isCompactCommandMessage(message: ChatMessage): boolean {

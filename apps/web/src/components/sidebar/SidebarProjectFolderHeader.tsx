@@ -1,12 +1,13 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { ContextMenuSource } from "@t3tools/contracts";
-import { ChevronDownIcon, SquarePenIcon } from "lucide-react";
+import { ChevronDownIcon, GitBranchIcon, SquarePenIcon, UsersIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { memo } from "react";
 
 import { cn } from "~/lib/utils";
 import { contextMenuSourceOf } from "../../contextMenuSource";
+import { useClientSettings } from "../../hooks/useSettings";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import { useUiStateStore } from "../../uiStateStore";
 import { resolveSidebarFolderDot, resolveThreadLastVisitedAt } from "../Sidebar.logic";
@@ -44,6 +45,8 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   hiddenThreads: readonly EnvironmentThreadShell[];
   onToggle: (group: SidebarProjectSnapshot) => void;
   onNewThread: (group: SidebarProjectSnapshot) => void;
+  onOpenWorkflowBoard?: (group: SidebarProjectSnapshot) => void;
+  onNewDepartment?: (group: SidebarProjectSnapshot) => void;
   onContextMenu: (
     group: SidebarProjectSnapshot,
     position: { x: number; y: number },
@@ -55,6 +58,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   const { group, collapsed, hiddenThreads } = props;
   const rowId = sidebarFolderRowId(group.projectKey);
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
+  const muteAgentTriggeredCompletions = useClientSettings(
+    (settings) => settings.muteAgentTriggeredCompletions,
+  );
   const dot = collapsed
     ? resolveSidebarFolderDot(
         hiddenThreads.map((thread) => ({
@@ -66,6 +72,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             ],
           ),
         })),
+        { muteAgentTriggeredCompletions },
       )
     : null;
   return (
@@ -111,7 +118,57 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         />
       </button>
       {/* Sits over the count, which hides on hover or focus, and left of the chevron. */}
-      <span className="absolute inset-y-0 right-6 flex items-center opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
+      <span className="absolute inset-y-0 right-6 flex items-center gap-0.5 opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
+        {props.onOpenWorkflowBoard ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  data-testid="project-workflow-board"
+                  data-sidebar-action-for={rowId}
+                  size="icon-xs"
+                  variant="ghost-muted"
+                  aria-label={gt("View workflow board for {project}", {
+                    project: group.displayName,
+                  })}
+                  onClick={() => props.onOpenWorkflowBoard?.(group)}
+                />
+              }
+            >
+              <GitBranchIcon aria-hidden />
+            </TooltipTrigger>
+            <TooltipPopup>
+              <T>
+                Workflow board for <Var>{group.displayName}</Var>
+              </T>
+            </TooltipPopup>
+          </Tooltip>
+        ) : null}
+        {props.onNewDepartment ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  data-testid="project-new-department"
+                  data-sidebar-action-for={rowId}
+                  size="icon-xs"
+                  variant="ghost-muted"
+                  aria-label={gt("New department / squad in {project}", {
+                    project: group.displayName,
+                  })}
+                  onClick={() => props.onNewDepartment?.(group)}
+                />
+              }
+            >
+              <UsersIcon aria-hidden />
+            </TooltipTrigger>
+            <TooltipPopup>
+              <T>
+                New department / squad in <Var>{group.displayName}</Var>
+              </T>
+            </TooltipPopup>
+          </Tooltip>
+        ) : null}
         <Tooltip>
           <TooltipTrigger
             render={

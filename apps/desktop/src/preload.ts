@@ -1,11 +1,15 @@
 import type {
+  ClientSettings,
   DesktopBridge,
+  DesktopMainWindowRouteTarget,
   DesktopPreviewAnnotationVoiceEvent,
   DesktopPreviewFindResultEvent,
   DesktopPreviewOpenLinkEvent,
   DesktopPreviewPointerEvent,
   DesktopPreviewRecordingInputEvent,
   DesktopPreviewTabState,
+  DesktopRoomsWindowState,
+  DesktopRoomsWindowTarget,
   DesktopSnapShotEvent,
 } from "@t3tools/contracts";
 import { exposeClerkBridge } from "@clerk/electron/preload";
@@ -30,6 +34,98 @@ function isSnapShotEvent(value: unknown): value is DesktopSnapShotEvent {
     (id === undefined || typeof id === "string")
   );
 }
+
+function isRoomsWindowState(value: unknown): value is DesktopRoomsWindowState {
+  if (typeof value !== "object" || value === null) return false;
+  const { open, alwaysOnTop } = value as { open?: unknown; alwaysOnTop?: unknown };
+  return typeof open === "boolean" && typeof alwaysOnTop === "boolean";
+}
+
+function isRoomsWindowTarget(value: unknown): value is DesktopRoomsWindowTarget {
+  if (typeof value !== "object" || value === null) return false;
+  const { roomId, view } = value as { roomId?: unknown; view?: unknown };
+  const validRoomId = roomId === undefined || roomId === null || typeof roomId === "string";
+  const validView =
+    view === undefined ||
+    view === null ||
+    view === "timeline" ||
+    view === "compare" ||
+    view === "office";
+  return validRoomId && validView;
+}
+
+function isSafeRouteIdPart(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return (
+    trimmed.length > 0 &&
+    trimmed.length <= 256 &&
+    trimmed === value &&
+    trimmed !== "." &&
+    trimmed !== ".." &&
+    !/[\s/\\?#]/.test(trimmed)
+  );
+}
+
+function isMainWindowRouteTarget(value: unknown): value is DesktopMainWindowRouteTarget {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as {
+    kind?: unknown;
+    environmentId?: unknown;
+    threadId?: unknown;
+    section?: unknown;
+  };
+  if (record.kind === "thread") {
+    return isSafeRouteIdPart(record.environmentId) && isSafeRouteIdPart(record.threadId);
+  }
+  if (record.kind === "settings") {
+    return record.section === "threads";
+  }
+  return false;
+}
+
+// Navigation messages can arrive after did-finish-load before React mounts its subscribers.
+function createLatestBufferedIpcSubscription<T>(
+  channel: string,
+  validate: (value: unknown) => value is T,
+): (listener: (value: T) => void) => () => void {
+  const listeners = new Set<(value: T) => void>();
+  let buffered: { readonly value: T } | null = null;
+  ipcRenderer.on(channel, (_event: Electron.IpcRendererEvent, raw: unknown) => {
+    if (!validate(raw)) return;
+    if (listeners.size === 0) {
+      buffered = { value: raw };
+      return;
+    }
+    for (const listener of listeners) {
+      listener(raw);
+    }
+  });
+  return (listener) => {
+    listeners.add(listener);
+    if (buffered !== null) {
+      const pending = buffered.value;
+      buffered = null;
+      listener(pending);
+    }
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+}
+
+const subscribeRoomsWindowNavigate = createLatestBufferedIpcSubscription(
+  IpcChannels.ROOMS_WINDOW_NAVIGATE_CHANNEL,
+  isRoomsWindowTarget,
+);
+const subscribeMainWindowNavigateRooms = createLatestBufferedIpcSubscription(
+  IpcChannels.MAIN_WINDOW_NAVIGATE_ROOMS_CHANNEL,
+  isRoomsWindowTarget,
+);
+const subscribeMainWindowNavigateRoute = createLatestBufferedIpcSubscription(
+  IpcChannels.MAIN_WINDOW_NAVIGATE_ROUTE_CHANNEL,
+  isMainWindowRouteTarget,
+);
 
 exposeClerkBridge({ passkeys: true });
 
@@ -136,6 +232,44 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     return () => ipcRenderer.removeListener(IpcChannels.TRACKPAD_SCROLL_END_CHANNEL, handler);
   },
   revealWindow: () => ipcRenderer.invoke(IpcChannels.REVEAL_WINDOW_CHANNEL),
+  hideWindowToTray: () => ipcRenderer.invoke(IpcChannels.HIDE_WINDOW_TO_TRAY_CHANNEL),
+  openRoomsWindow: (input) => ipcRenderer.invoke(IpcChannels.OPEN_ROOMS_WINDOW_CHANNEL, input),
+  closeRoomsWindow: () => ipcRenderer.invoke(IpcChannels.CLOSE_ROOMS_WINDOW_CHANNEL, undefined),
+  dockRoomsToMainWindow: (input) =>
+    ipcRenderer.invoke(IpcChannels.DOCK_ROOMS_TO_MAIN_WINDOW_CHANNEL, input),
+  setRoomsWindowAlwaysOnTop: (alwaysOnTop) =>
+    ipcRenderer.invoke(IpcChannels.SET_ROOMS_WINDOW_ALWAYS_ON_TOP_CHANNEL, alwaysOnTop),
+  getRoomsWindowState: () =>
+    ipcRenderer.invoke(IpcChannels.GET_ROOMS_WINDOW_STATE_CHANNEL, undefined),
+  onRoomsWindowStateChange: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, state: unknown) => {
+      if (!isRoomsWindowState(state)) return;
+      listener(state);
+    };
+    ipcRenderer.on(IpcChannels.ROOMS_WINDOW_STATE_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.ROOMS_WINDOW_STATE_CHANNEL, wrappedListener);
+    };
+  },
+  onRoomsWindowNavigate: (listener) => subscribeRoomsWindowNavigate(listener),
+  onMainWindowNavigateRooms: (listener) => subscribeMainWindowNavigateRooms(listener),
+  openRouteInMainWindow: (target) =>
+    ipcRenderer.invoke(IpcChannels.OPEN_ROUTE_IN_MAIN_WINDOW_CHANNEL, target),
+  onMainWindowNavigateRoute: (listener) => subscribeMainWindowNavigateRoute(listener),
+  getGlobalSummonShortcutState: () =>
+    ipcRenderer.invoke(IpcChannels.GET_GLOBAL_SUMMON_SHORTCUT_STATE_CHANNEL),
+  retryGlobalSummonShortcut: () =>
+    ipcRenderer.invoke(IpcChannels.RETRY_GLOBAL_SUMMON_SHORTCUT_CHANNEL),
+  onGlobalSummonShortcutState: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, state: unknown) => {
+      if (typeof state !== "object" || state === null) return;
+      listener(state as Parameters<typeof listener>[0]);
+    };
+    ipcRenderer.on(IpcChannels.GLOBAL_SUMMON_SHORTCUT_STATE_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.GLOBAL_SUMMON_SHORTCUT_STATE_CHANNEL, wrappedListener);
+    };
+  },
   getPrimaryPasteEnabled: () => primaryPasteEnabled,
   getSystemLocale: () => {
     const result = ipcRenderer.sendSync(IpcChannels.GET_SYSTEM_LOCALE_CHANNEL);
@@ -164,6 +298,16 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   getClientSettings: () => ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL),
   setClientSettings: (settings) =>
     ipcRenderer.invoke(IpcChannels.SET_CLIENT_SETTINGS_CHANNEL, settings),
+  onClientSettingsChange: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, settings: unknown) => {
+      if (typeof settings !== "object" || settings === null || Array.isArray(settings)) return;
+      listener(settings as ClientSettings);
+    };
+    ipcRenderer.on(IpcChannels.CLIENT_SETTINGS_CHANGED_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.CLIENT_SETTINGS_CHANGED_CHANNEL, wrappedListener);
+    };
+  },
   requestSnapShotPermissions: (includeAccessibility) =>
     ipcRenderer.invoke(IpcChannels.REQUEST_SNAP_SHOT_PERMISSIONS_CHANNEL, includeAccessibility),
   getSnapShotState: () => ipcRenderer.invoke(IpcChannels.GET_SNAP_SHOT_STATE_CHANNEL),
@@ -259,6 +403,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.CANCEL_PROVIDER_AUTH_CALLBACK_CHANNEL, url),
   startFileDrag: (input) => ipcRenderer.invoke(IpcChannels.START_FILE_DRAG_CHANNEL, input),
   openExternal: (url: string) => ipcRenderer.invoke(IpcChannels.OPEN_EXTERNAL_CHANNEL, url),
+  openInFileManager: (input) => ipcRenderer.invoke(IpcChannels.OPEN_IN_FILE_MANAGER_CHANNEL, input),
   readMedia: (url: string) => ipcRenderer.invoke(IpcChannels.READ_MEDIA_CHANNEL, url),
   checkSystemPermission: (pane: string) =>
     ipcRenderer.invoke(IpcChannels.CHECK_SYSTEM_PERMISSION_CHANNEL, pane),
@@ -498,10 +643,14 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       ipcRenderer.invoke(IpcChannels.PREVIEW_CANCEL_PICK_ELEMENT_CHANNEL, { tabId }),
     captureScreenshot: (tabId) =>
       ipcRenderer.invoke(IpcChannels.PREVIEW_CAPTURE_SCREENSHOT_CHANNEL, { tabId }),
+    captureFrame: (tabId) =>
+      ipcRenderer.invoke(IpcChannels.PREVIEW_CAPTURE_FRAME_CHANNEL, { tabId }),
     revealArtifact: (path) =>
       ipcRenderer.invoke(IpcChannels.PREVIEW_REVEAL_ARTIFACT_CHANNEL, { path }),
     copyArtifactToClipboard: (path) =>
       ipcRenderer.invoke(IpcChannels.PREVIEW_COPY_ARTIFACT_CHANNEL, { path }),
+    readArtifact: (artifactId, maxBytes) =>
+      ipcRenderer.invoke(IpcChannels.PREVIEW_READ_ARTIFACT_CHANNEL, { artifactId, maxBytes }),
     pictureInPicture: {
       open: (tabId) =>
         ipcRenderer.invoke(IpcChannels.PREVIEW_PICTURE_IN_PICTURE_OPEN_CHANNEL, { tabId }),

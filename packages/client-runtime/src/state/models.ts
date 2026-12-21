@@ -57,13 +57,13 @@ export type ThreadStructureVisibleTurnItem = Omit<
 };
 
 /**
- * A thread projection without the fields that move while a reply streams, so a
- * reader of the quiet thread cannot depend on them and go stale. A full
+ * A thread projection without the fields that move while a reply streams or when the thread
+ * is opened, so a reader of the quiet thread cannot depend on them and go stale. A full
  * projection is assignable to it.
  */
 export type ThreadStructureThread = Omit<
   OrchestrationV2ThreadProjection["thread"],
-  "updatedAt" | "lastVisitedAt"
+  "updatedAt" | "lastVisitedAt" | "opens"
 >;
 
 export type ThreadStructure = Omit<
@@ -176,6 +176,7 @@ export interface EnvironmentThreadShell {
   readonly blockedOnThreadWait?: boolean;
   readonly latestUserMessageAt: string | null;
   readonly latestUserAuthoredMessageAt?: string | null;
+  readonly latestRunAgentTriggered?: boolean;
   readonly hasPendingApprovals: boolean;
   readonly hasPendingUserInput: boolean;
   readonly pendingUserInputAt?: string | null;
@@ -189,6 +190,7 @@ export interface EnvironmentThreadShell {
   readonly providerInstanceHistory: ReadonlyArray<ProviderInstanceId>;
   readonly goal: OrchestrationV2ProviderGoal | null;
   readonly itemCount: number;
+  readonly activeContextItemCount?: number | undefined;
   readonly visibleItemCount: number;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -217,6 +219,8 @@ export interface EnvironmentThreadShell {
   /** Server-tracked open history for search ranking. */
   readonly opens?: import("@t3tools/contracts").OrchestrationV2ThreadOpens | null;
   readonly titleRegeneration?: { readonly requestId: string; readonly startedAt: string } | null;
+  /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
+  readonly toolOverrides?: OrchestrationV2ThreadShell["toolOverrides"];
   readonly deletedAt: string | null;
   readonly source: OrchestrationV2ThreadShell;
 }
@@ -331,6 +335,9 @@ export function presentThreadShell(
     ...(thread.latestUserAuthoredMessageAt === undefined
       ? {}
       : { latestUserAuthoredMessageAt: nullableIso(thread.latestUserAuthoredMessageAt) }),
+    ...(thread.latestRunAgentTriggered === undefined
+      ? {}
+      : { latestRunAgentTriggered: thread.latestRunAgentTriggered }),
     hasPendingApprovals:
       thread.pendingRuntimeRequest !== null &&
       thread.pendingRuntimeRequest.kind !== "user_input" &&
@@ -348,6 +355,9 @@ export function presentThreadShell(
     providerInstanceHistory: thread.providerInstanceHistory ?? [],
     goal: thread.goal ?? null,
     itemCount: thread.itemCount,
+    ...(thread.activeContextItemCount === undefined
+      ? {}
+      : { activeContextItemCount: thread.activeContextItemCount }),
     visibleItemCount: thread.visibleItemCount,
     createdAt: iso(thread.createdAt),
     updatedAt,
@@ -373,6 +383,7 @@ export function presentThreadShell(
             requestId: thread.titleRegeneration.requestId,
             startedAt: iso(thread.titleRegeneration.startedAt),
           },
+    ...(thread.toolOverrides === undefined ? {} : { toolOverrides: thread.toolOverrides }),
     deletedAt: nullableIso(thread.deletedAt),
     source: thread,
   };
@@ -414,6 +425,12 @@ export function resolveThreadWorkingStartedAt(input: {
     return valid(run.startedAt) ?? valid(run.requestedAt);
   }
   return null;
+}
+
+export function isAgentTriggeredLatestTurn(thread: {
+  readonly latestRunAgentTriggered?: boolean | undefined;
+}): boolean {
+  return thread.latestRunAgentTriggered === true;
 }
 
 export function formatWorkingDurationLabel(

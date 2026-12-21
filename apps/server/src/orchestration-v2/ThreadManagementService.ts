@@ -429,6 +429,7 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2DispatchResult,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
+  readonly withLockedWorkspaceMove: Orchestrator.OrchestratorV2["Service"]["withLockedWorkspaceMove"];
   readonly getThreadHistoryPage: Orchestrator.OrchestratorV2["Service"]["getThreadHistoryPage"];
   readonly getTimelinePage: Orchestrator.OrchestratorV2["Service"]["getTimelinePage"];
   readonly getMessageCount: Orchestrator.OrchestratorV2["Service"]["getMessageCount"];
@@ -472,7 +473,10 @@ export interface ThreadManagementServiceShape {
   readonly listActiveShellIndex: Orchestrator.OrchestratorV2["Service"]["listActiveShellIndex"];
   readonly listOlderSettledThreads: Orchestrator.OrchestratorV2["Service"]["listOlderSettledThreads"];
   readonly readShellSnapshot: (
-    options?: Pick<ShellSnapshotOptions, "location" | "familyOf" | "worktreePath" | "threadIds">,
+    options?: Pick<
+      ShellSnapshotOptions,
+      "location" | "familyOf" | "worktreePath" | "insideWorktreePath" | "threadIds"
+    >,
   ) => Effect.Effect<
     Effect.Effect<OrchestrationV2ThreadShellSnapshot, Orchestrator.OrchestratorV2Error>,
     Orchestrator.OrchestratorV2Error
@@ -1825,6 +1829,30 @@ const make = Effect.gen(function* () {
       );
     }),
     dispatch,
+    withLockedWorkspaceMove: Effect.fn("ThreadManagementService.withLockedWorkspaceMove")(function <
+      A,
+      E,
+      R,
+    >(
+      threadIds: ReadonlyArray<ThreadId>,
+      work: (
+        dispatchMove: (
+          command: Extract<
+            OrchestrationV2ServerCommand,
+            { readonly type: "thread.workspace.move" }
+          >,
+        ) => Effect.Effect<
+          Orchestrator.OrchestratorV2DispatchResult,
+          Orchestrator.OrchestratorV2Error
+        >,
+      ) => Effect.Effect<A, E, R>,
+    ) {
+      return orchestrator.withLockedWorkspaceMove(threadIds, (dispatchMove) =>
+        work((command) =>
+          ensureCommandTranscripts(command).pipe(Effect.andThen(dispatchMove(command))),
+        ),
+      );
+    }),
     getThreadHistoryPage: Effect.fn("ThreadManagementService.getThreadHistoryPage")(
       function (threadId, cursor, throughEntryId, conversationOnly, workMode) {
         return ensureProjectionTranscript(threadId).pipe(

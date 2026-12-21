@@ -133,6 +133,9 @@ describe("new thread model fallback", () => {
     ["antigravity", ["gemini-weekly"], "claude-opus-5-5", false, undefined, undefined],
     ["antigravity", ["3p-weekly"], "claude-opus-5-5", true, undefined, undefined],
     ["antigravity", ["gemini-weekly"], "antigravity-default", true, undefined, undefined],
+    ["antigravity", ["3p-5h"], "gemini-4-carbon", false, undefined, undefined],
+    ["antigravity", ["3p-5h"], "claude-opus-5-5", true, undefined, undefined],
+    ["antigravity", ["gemini-weekly"], "gpt-6-luna", false, undefined, undefined],
     ["codex", ["individual"], "gpt-5.5", true, undefined, undefined],
     ["opencode", ["go_weekly"], "opencode/big-pickle", false, undefined, undefined],
     ["opencode", ["go_weekly"], "opencode-go/big-pickle", true, undefined, undefined],
@@ -238,6 +241,130 @@ describe("pools", () => {
     checkedAt,
   };
   const laptop = { entry: { target: { label: "Laptop" } } };
+
+  it("keeps the freshest official balance when newer snapshots only report windows", () => {
+    const auth = {
+      status: "authenticated",
+      email: "same@example.com",
+      workspaceId: "personal",
+    } as const;
+    const older = provider({
+      auth,
+      usageLimits: {
+        checkedAt,
+        windows: [window],
+        credits: { hasCredits: true, unlimited: false, balance: "44281" },
+      },
+    });
+    const credits = { hasCredits: true, unlimited: false, balance: "44280" };
+    const spent = provider({
+      instanceId: ProviderInstanceId.make("codex-spent"),
+      auth,
+      usageLimits: { checkedAt: "2026-09-03T11:10:00.000Z", windows: [], credits },
+    });
+    const newer = provider({
+      instanceId: ProviderInstanceId.make("codex-newer"),
+      auth,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:20:00.000Z",
+        windows: [{ ...window, usedPercent: 71 }],
+      },
+    });
+    const otherWorkspace = provider({
+      instanceId: ProviderInstanceId.make("codex-work"),
+      auth: { ...auth, workspaceId: "work" },
+      usageLimits: { checkedAt, windows: [window] },
+    });
+    const providers = [newer, otherWorkspace, spent, older];
+    const presentations = new Map([
+      [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers } }],
+    ]);
+    const accounts = collectLimitAccounts(presentations);
+    const report = collectProviderUsageLimits(older.instanceId, providers, [], now);
+    expect(accounts).toHaveLength(2);
+    expect(accounts[0]?.limits).toMatchObject({ windows: [{ usedPercent: 71 }], credits });
+    expect(accounts[1]?.limits.credits).toBeUndefined();
+    expect(report?.accounts[0]?.limits).toEqual(accounts[0]?.limits);
+  });
+
+  it.each([
+    { credits: { hasCredits: true, unlimited: false, balance: "123" }, expected: "123" },
+    { credits: { hasCredits: false, unlimited: false, balance: "0" }, expected: undefined },
+    { credits: { hasCredits: false, unlimited: false, balance: null }, expected: undefined },
+    { needsUsageAccess: true as const, expected: undefined },
+    { unavailable: { reason: "probeFailed" as const }, expected: undefined },
+    { windows: [window], creditsUnavailableAt: "2026-09-03T10:02:00.000Z", expected: undefined },
+  ])(
+    "honors the newest credit observation across same-workspace aliases %j",
+    ({ expected, ...reading }) => {
+      const auth = {
+        status: "authenticated",
+        email: "same@example.com",
+        workspaceId: "personal",
+      } as const;
+      const older = provider({
+        auth,
+        usageLimits: {
+          checkedAt: "2026-09-03T10:03:00.000Z",
+          windows: [window],
+          credits: {
+            checkedAt: "2026-09-03T10:00:00.000Z",
+            hasCredits: true,
+            unlimited: false,
+            balance: "44281",
+          },
+        },
+      });
+      const fresh = provider({
+        instanceId: ProviderInstanceId.make("codex-fresh"),
+        auth,
+        usageLimits: { checkedAt: "2026-09-03T10:02:00.000Z", windows: [], ...reading },
+      });
+      for (const providers of [
+        [older, fresh],
+        [fresh, older],
+      ]) {
+        const presentations = new Map([
+          [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers } }],
+        ]);
+        const accounts = collectLimitAccounts(presentations);
+        const report = collectProviderUsageLimits(older.instanceId, providers, [], now);
+        expect(accounts).toHaveLength(1);
+        expect(report?.accounts).toHaveLength(1);
+        for (const credits of [accounts[0]?.limits.credits, report?.accounts[0]?.limits.credits]) {
+          expect(credits?.balance).toBe(expected);
+          if ("credits" in reading && !reading.credits.hasCredits) {
+            expect(credits).toEqual({ hasCredits: false, unlimited: false });
+          }
+        }
+      }
+    },
+  );
+
+  it.each([
+    { auth: { status: "unauthenticated" as const } },
+    { auth: { status: "unknown" as const } },
+    { limits: { unavailable: { reason: "probeFailed" as const } } },
+    { limits: { needsUsageAccess: true as const } },
+  ])("does not propagate a balance from a restricted reading %j", (restricted) => {
+    const entry = provider({
+      usageLimits: {
+        checkedAt,
+        windows: [window],
+        credits: { hasCredits: true, unlimited: false, balance: "44281" },
+        ...("limits" in restricted ? restricted.limits : {}),
+      },
+      ...("auth" in restricted ? { auth: restricted.auth } : {}),
+    });
+    const presentations = new Map([
+      [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers: [entry] } }],
+    ]);
+    expect(collectLimitAccounts(presentations).some((account) => account.limits.credits)).toBe(
+      false,
+    );
+    const report = collectProviderUsageLimits(entry.instanceId, [entry], [], now);
+    expect(report?.accounts[0]?.limits.credits).toBeUndefined();
+  });
 
   it("merges one account reported natively on two environments and by a hub into one entry", () => {
     const native = provider({
@@ -1374,6 +1501,80 @@ describe("pooled account columns", () => {
       now,
     );
     expect(keys(pool!)).toEqual([["b", "a"]]);
+  });
+
+  it.each([false, true])("groups Antigravity model families (unnamed: %s)", (unnamed) => {
+    const firstId = unnamed ? "alpha" : "gemini";
+    const firstLabel = unnamed ? "Antigravity" : "Gemini Models";
+    const secondId = unnamed ? "beta" : "3p";
+    const secondLabel = unnamed ? "Antigravity" : "Claude and GPT models";
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const interleaved = [
+      {
+        id: `${firstId}-weekly`,
+        kind: "weekly" as const,
+        label: `${firstLabel} · Weekly`,
+        usedPercent: 55,
+        windowDurationMins: 10_080,
+      },
+      {
+        id: `${secondId}-5h`,
+        kind: "session" as const,
+        label: `${secondLabel} · 5-hour`,
+        usedPercent: 10,
+        windowDurationMins: 300,
+      },
+      {
+        id: `${firstId}-5h`,
+        kind: "session" as const,
+        label: `${firstLabel} · 5-hour`,
+        usedPercent: 80,
+        windowDurationMins: 300,
+      },
+      {
+        id: `${secondId}-weekly`,
+        kind: "weekly" as const,
+        label: `${secondLabel} · Weekly`,
+        usedPercent: 25,
+        windowDurationMins: 10_080,
+      },
+    ];
+    const [pool] = collectLimitPools(
+      [
+        {
+          key: "antigravity:a@example.com",
+          driver: antigravity,
+          displayName: "Antigravity",
+          email: "a@example.com",
+          plan: undefined,
+          accentColor: undefined,
+          environments: [{ environmentId: EnvironmentId.make("env-a"), label: "Laptop" }],
+          sourceLabel: null,
+          redeem: null,
+          limits: { checkedAt: "2026-09-03T11:00:00.000Z", windows: interleaved },
+        },
+      ],
+      now,
+    );
+    expect(pool?.windows.map((row) => row.id)).toEqual([
+      `${firstId}-5h`,
+      `${firstId}-weekly`,
+      `${secondId}-5h`,
+      `${secondId}-weekly`,
+    ]);
+
+    const agyInstance = provider({
+      driver: antigravity,
+      instanceId: ProviderInstanceId.make("antigravity"),
+      usageLimits: { checkedAt: "2026-09-03T11:00:00.000Z", windows: interleaved },
+    });
+    const report = collectProviderUsageLimits(agyInstance.instanceId, [agyInstance], [], now);
+    expect(report?.accounts[0]?.limits.windows.map((row) => row.id)).toEqual([
+      `${firstId}-5h`,
+      `${firstId}-weekly`,
+      `${secondId}-5h`,
+      `${secondId}-weekly`,
+    ]);
   });
 });
 

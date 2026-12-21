@@ -132,6 +132,8 @@ export const ServerProviderSkill = Schema.Struct({
   userInvocationOnly: Schema.optional(Schema.Boolean),
   /** Claude user-invocable:false: only agents can invoke; composers must hide the slash command. */
   userInvocable: Schema.optional(Schema.Boolean),
+  /** True only when T3's Skills Panel policy turned a provider-enabled skill off (`true -> false`). */
+  disabledByPolicy: Schema.optional(Schema.Boolean),
 });
 export type ServerProviderSkill = typeof ServerProviderSkill.Type;
 
@@ -401,6 +403,63 @@ export const OtlpEndpointCheckResult = Schema.Union([
   Schema.TaggedStruct("Unreachable", { timedOut: Schema.Boolean }),
 ]);
 export type OtlpEndpointCheckResult = typeof OtlpEndpointCheckResult.Type;
+
+const THOUGHT_TRANSLATION_MAX_TEXT_LENGTH = 16_000;
+
+export const ThoughtTranslationInput = Schema.Struct({
+  endpoint: TrimmedNonEmptyString.check(Schema.isMaxLength(512)),
+  model: TrimmedNonEmptyString.check(Schema.isMaxLength(160)),
+  apiKey: Schema.optional(Schema.String.check(Schema.isMaxLength(512))),
+  text: TrimmedNonEmptyString.check(Schema.isMaxLength(THOUGHT_TRANSLATION_MAX_TEXT_LENGTH)),
+});
+export type ThoughtTranslationInput = typeof ThoughtTranslationInput.Type;
+
+export const ThoughtTranslationResult = Schema.Struct({
+  translatedText: Schema.String,
+  latencyMs: Schema.Number,
+});
+export type ThoughtTranslationResult = typeof ThoughtTranslationResult.Type;
+
+export const ThoughtTranslationTestInput = Schema.Struct({
+  endpoint: TrimmedNonEmptyString.check(Schema.isMaxLength(512)),
+  model: TrimmedNonEmptyString.check(Schema.isMaxLength(160)),
+  apiKey: Schema.optional(Schema.String.check(Schema.isMaxLength(512))),
+});
+export type ThoughtTranslationTestInput = typeof ThoughtTranslationTestInput.Type;
+
+export const ThoughtTranslationErrorReason = Schema.Literals([
+  "invalid_endpoint",
+  "blocked_endpoint",
+  "redirect_blocked",
+  "timeout",
+  "http_error",
+  "invalid_response",
+  "network_error",
+]);
+export type ThoughtTranslationErrorReason = typeof ThoughtTranslationErrorReason.Type;
+
+export class ThoughtTranslationError extends Schema.TaggedError<ThoughtTranslationError>()(
+  "ThoughtTranslationError",
+  {
+    reason: ThoughtTranslationErrorReason,
+    detail: Schema.String,
+    status: Schema.optional(Schema.Number),
+  },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+export const ThoughtTranslationTestResult = Schema.Union([
+  Schema.TaggedStruct("Connected", { latencyMs: Schema.Number }),
+  Schema.TaggedStruct("Failed", {
+    reason: ThoughtTranslationErrorReason,
+    detail: Schema.String,
+    status: Schema.optional(Schema.Number),
+  }),
+]);
+export type ThoughtTranslationTestResult = typeof ThoughtTranslationTestResult.Type;
 
 /** The client tells the server what it is, so the triage context can name it. */
 export const ServerPrepareTriageInput = Schema.Struct({
@@ -723,6 +782,12 @@ export const ServerConfig = Schema.Struct({
   directEndpoints: Schema.optionalKey(ForwardCompatibleArray(ServerDirectEndpoint)),
   observability: ServerObservability,
   settings: ServerSettings,
+  /** Process-unique boot id paired with `usageAccessRevocationGeneration` so restarts reset client-side high-water marks. */
+  usageAccessRevocationBootId: Schema.optionalKey(Schema.String),
+  /** Monotonic counter bumped synchronously whenever any instance loses `usageAccess === "allowed"`. */
+  usageAccessRevocationGeneration: Schema.optionalKey(NonNegativeInt),
+  /** Monotonic per-process revision bumped on every settings change so backlogged updates never overwrite newer snapshots. */
+  settingsRevision: Schema.optionalKey(NonNegativeInt),
   /** Present when an administrator's policy file manages this environment. */
   managedPolicy: Schema.optionalKey(ManagedPolicySummary),
   shellResumeCompletionMarker: Schema.optionalKey(Schema.Boolean),
@@ -751,6 +816,8 @@ export const ServerConfig = Schema.Struct({
   secretReferences: Schema.optionalKey(Schema.Boolean),
   /** A secret request card may be answered with a secret provider reference. */
   secretRequestReferences: Schema.optionalKey(Schema.Boolean),
+  /** `secrets.storePasted` keeps a key pasted into the composer out of chat. */
+  pastedSecretFiles: Schema.optionalKey(Schema.Boolean),
   scratchWorkspaceRoot: Schema.optionalKey(TrimmedNonEmptyString),
   newProjectsRoot: Schema.optionalKey(TrimmedNonEmptyString),
   /**
@@ -839,6 +906,9 @@ export type ServerConfigProviderStatusDeltasPayload =
 
 export const ServerConfigSettingsUpdatedPayload = Schema.Struct({
   settings: ServerSettings,
+  usageAccessRevocationBootId: Schema.optionalKey(Schema.String),
+  usageAccessRevocationGeneration: Schema.optionalKey(NonNegativeInt),
+  settingsRevision: Schema.optionalKey(NonNegativeInt),
 });
 export type ServerConfigSettingsUpdatedPayload = typeof ServerConfigSettingsUpdatedPayload.Type;
 

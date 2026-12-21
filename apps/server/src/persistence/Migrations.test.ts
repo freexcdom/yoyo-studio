@@ -7,10 +7,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { migrationManifest, runMigrations } from "./Migrations.ts";
+import { BUILD_MIGRATION_HEAD, migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
-const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
+const newerMigrationId = BUILD_MIGRATION_HEAD + 1;
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -54,16 +54,14 @@ describe("runMigrations", () => {
       yield* runMigrations({ toMigrationInclusive: 54 });
       yield* sql`
         INSERT INTO effect_sql_migrations (migration_id, name)
-        VALUES (${newerMigrationId}, 'FutureMainMigration')
+        VALUES (${BUILD_MIGRATION_HEAD}, ${migrationManifest.at(-1)![1]})
       `;
       const before = yield* history;
 
       const exit = yield* Effect.exit(runMigrations());
 
       assert.isTrue(Exit.isFailure(exit));
-      for (const [id, name] of v2Migrations) {
-        assert.include(String(exit), `${id}_${name} (recorded: nothing)`);
-      }
+      assert.include(String(exit), "55_OrchestrationV2 (recorded: nothing)");
       assert.deepStrictEqual(yield* history, before);
       assert.strictEqual(yield* v2TableCount, 0);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
@@ -141,7 +139,7 @@ describe("runMigrations", () => {
       yield* runMigrations({ toMigrationInclusive: 55 });
       yield* sql`
         INSERT INTO effect_sql_migrations (migration_id, name)
-        VALUES (56, 'SiteLocalMigration'), (${newerMigrationId}, 'NewerV2Migration')
+        VALUES (56, 'SiteLocalMigration'), (57, 'ScheduledTaskWebhooks')
       `;
       const before = yield* history;
 
@@ -187,16 +185,19 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect("still starts after a newer build recorded a later V2 migration", () =>
+  it.effect("rejects unknown migrations but permits a lower partial target", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* runMigrations();
+      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 55 }), []);
       yield* sql`
         INSERT INTO effect_sql_migrations (migration_id, name)
         VALUES (${newerMigrationId}, 'NewerV2Migration')
       `;
 
-      assert.deepStrictEqual(yield* runMigrations(), []);
+      const failure = yield* Effect.flip(runMigrations());
+      assert.equal(failure._tag, "MigrationError");
+      assert.include(failure.message, `${newerMigrationId}_NewerV2Migration`);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });

@@ -130,6 +130,21 @@ describe("attachment-only bootstrap prompts", () => {
   ])("keeps other text unchanged (%j)", (text) => {
     expect(restoreAttachmentOnlyBootstrapPrompt(text, true)).toBe(text);
   });
+
+  it("decodes reply-style envelopes only once when loading a queued edit containing a pasted canonical envelope", async () => {
+    const { applyReplyStyleInstruction } = await import("./replyStyle.ts");
+    const literalCanonical = applyReplyStyleInstruction("hello", "plain");
+    for (const mode of ["standard", "plain", "boss"] as const) {
+      const saved = applyReplyStyleInstruction(literalCanonical, mode);
+      expect(stripAttachmentOnlyBootstrapPrompt(saved)).toBe(literalCanonical);
+      // Saving back from queued edit in any mode preserves the pasted canonical envelope.
+      const resaved = applyReplyStyleInstruction(
+        restoreAttachmentOnlyBootstrapPrompt(stripAttachmentOnlyBootstrapPrompt(saved), false),
+        mode,
+      );
+      expect(stripAttachmentOnlyBootstrapPrompt(resaved)).toBe(literalCanonical);
+    }
+  });
 });
 
 describe("provider projection", () => {

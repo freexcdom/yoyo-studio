@@ -111,6 +111,7 @@ const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
 const makeServerConfig = (
   providers: ReadonlyArray<unknown>,
   supportsIssues = false,
+  settings: Record<string, unknown> = {},
 ): ServerConfig => ({
   ...decodeServerConfig({
     environment: {
@@ -130,7 +131,7 @@ const makeServerConfig = (
       otlpTracesEnabled: false,
       otlpMetricsEnabled: false,
     },
-    settings: {},
+    settings,
     threadSnapshotPagination: true,
     threadResumeCompletionMarker: true,
     shellResumeCompletionMarker: true,
@@ -238,6 +239,7 @@ export interface FakeThread {
   readonly olderSettled?: true;
   readonly id: ThreadId;
   readonly title: string;
+  readonly activeOrderKey?: string;
   /** Defaults to GPT-5.4 on Codex. */
   readonly modelSelection?: ModelSelection;
   /** The first is the thread's active provider thread. */
@@ -325,6 +327,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
     id: thread.id,
     projectId: PROJECT_ID,
     title: thread.title,
+    ...(thread.activeOrderKey === undefined ? {} : { activeOrderKey: thread.activeOrderKey }),
     providerInstanceId: modelSelection.instanceId,
     modelSelection,
     runtimeMode: "full-access",
@@ -575,6 +578,8 @@ const session: EnvironmentConnectionLease["session"] = {
   closed: Effect.never,
 };
 
+let connectionTargetOverride: ConnectionCatalogEntry["target"] | null = null;
+
 /** Stands in for client-runtime's ConnectionDriver: every connection opens the session above. */
 export const fakeDriver = {
   connect: (
@@ -587,7 +592,7 @@ export const fakeDriver = {
         httpBaseUrl: window.location.origin,
         socketUrl: window.location.origin.replace(/^http/, "ws"),
         httpAuthorization: null,
-        target: entry.target,
+        target: connectionTargetOverride ?? entry.target,
       },
       session,
       refusedRouteIds: [],
@@ -612,14 +617,20 @@ export function installFakeEnvironment(
     /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
     readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
     readonly providers?: ReadonlyArray<unknown>;
+    readonly pastedSecretFiles?: true;
+    readonly settings?: Record<string, unknown>;
+    readonly connectionTarget?: ConnectionCatalogEntry["target"];
   },
 ): Disposable {
   threads = fixtures;
+  connectionTargetOverride = options?.connectionTarget ?? null;
   baseServerConfig = {
     ...makeServerConfig(
       options?.providers ?? [CODEX_PROVIDER],
       fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
+      options?.settings ?? {},
     ),
+    ...(options?.pastedSecretFiles ? { pastedSecretFiles: true } : {}),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
   dispatched = [];
@@ -661,6 +672,7 @@ export function installFakeEnvironment(
       holdCommand = () => false;
       pendingDispatches = [];
       pendingAssetUrls = [];
+      connectionTargetOverride = null;
     },
   };
 }

@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -30,6 +31,7 @@ export const layer = Layer.effect(
     const lifecycleEvents = yield* Effect.serviceOption(
       ServerLifecycleEvents.ServerLifecycleEvents,
     );
+    const startupProbeSlots = yield* Semaphore.make(2);
     // Optional so hosts built without the preview layer still construct.
     const portDiscovery = yield* Effect.serviceOption(PortScanner.PortDiscovery);
     // Optional like the services above; without it the bundled policy still applies.
@@ -58,7 +60,7 @@ export const layer = Layer.effect(
       shouldRunBackgroundWork: backgroundPolicy.shouldRunScopeWork,
       ...Option.match(lifecycleEvents, {
         onNone: () => ({}),
-        onSome: (events) => ({ awaitServerReady: events.awaitReady }),
+        onSome: (events) => ({ awaitServerReady: events.awaitReady, startupProbeSlots }),
       }),
       ...Option.match(portDiscovery, {
         onNone: () => ({}),

@@ -337,6 +337,61 @@ it.effect("does not report an answer whose last delivery attempt is interrupted"
   }),
 );
 
+it.effect(
+  "sets reopenRequest on delivery failure when the adapter reports requestStillPending",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const dispatched = yield* Ref.make<ReadonlyArray<{ readonly reopenRequest?: boolean }>>([]);
+      const requestId = RuntimeRequestId.make("runtime-request:effect-worker-still-pending");
+      const layer = layerExecutorFor({
+        events: yield* Ref.make<ReadonlyArray<string>>([]),
+        respond: () =>
+          Effect.fail(
+            new RuntimeRequestService.RuntimeRequestResponseExecutionError({
+              reason: "unexpected-failure",
+              threadId,
+              providerSessionId: oldSessionId,
+              requestId,
+              cause: { requestStillPending: true },
+            }),
+          ),
+        threads: {
+          dispatch: (command) =>
+            Ref.update(dispatched, (items) =>
+              command.type === "runtime-request.delivery.fail"
+                ? [
+                    ...items,
+                    command.reopenRequest === undefined
+                      ? {}
+                      : { reopenRequest: command.reopenRequest },
+                  ]
+                : items,
+            ).pipe(Effect.as({ sequence: 1, storedEvents: [] })),
+        },
+      });
+      const exit = yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        return yield* Effect.exit(
+          executor.execute(
+            {
+              ...restartEffect(now, { type: "detach" }),
+              request: {
+                type: "runtime-request.respond",
+                providerSessionId: oldSessionId,
+                requestId,
+                answers: { q1: "Docker/Compose" },
+              },
+            },
+            { willRetry: false },
+          ),
+        );
+      }).pipe(Effect.provide(layer));
+      assert.isTrue(Exit.isFailure(exit));
+      assert.deepEqual(yield* Ref.get(dispatched), [{ reopenRequest: true }]);
+    }),
+);
+
 it.effect("requeues a claim when a pre-execution worker check fails", () =>
   Effect.gen(function* () {
     const now = DateTime.formatIso(yield* DateTime.now);

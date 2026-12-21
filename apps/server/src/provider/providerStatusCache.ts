@@ -11,9 +11,19 @@ import * as Schema from "effect/Schema";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 
-const decodeProviderStatusCache = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(ServerProviderSchema),
+const ProviderStatusCacheEntrySchema = Schema.Struct({
+  ...ServerProviderSchema.fields,
+  _modelRetentionKey: Schema.optionalKey(Schema.String),
+});
+
+const decodeProviderStatusCacheEntry = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(ProviderStatusCacheEntrySchema),
 );
+
+export interface ProviderStatusCacheEntry {
+  readonly provider: ServerProvider;
+  readonly modelRetentionKey?: string | undefined;
+}
 
 const mergeProviderModels = (
   fallbackModels: ReadonlyArray<ServerProvider["models"][number]>,
@@ -54,16 +64,40 @@ export const orderProviderSnapshots = (
       left.instanceId.localeCompare(right.instanceId),
   );
 
+const differsWhenDefined = (
+  left: string | null | undefined,
+  right: string | null | undefined,
+): boolean => left !== undefined && right !== undefined && left !== right;
+
 export const isCachedProviderCorrelated = (input: {
   readonly cachedProvider: ServerProvider;
   readonly fallbackProvider: ServerProvider;
+  readonly cachedModelRetentionKey?: string | undefined;
+  readonly fallbackModelRetentionKey?: string | undefined;
 }): boolean =>
   input.cachedProvider.instanceId === input.fallbackProvider.instanceId &&
-  input.cachedProvider.driver === input.fallbackProvider.driver;
+  input.cachedProvider.driver === input.fallbackProvider.driver &&
+  !differsWhenDefined(
+    input.cachedProvider.continuation?.groupKey,
+    input.fallbackProvider.continuation?.groupKey,
+  ) &&
+  !differsWhenDefined(
+    input.cachedProvider.runtimePaths?.homePath,
+    input.fallbackProvider.runtimePaths?.homePath,
+  ) &&
+  !differsWhenDefined(
+    input.cachedProvider.runtimePaths?.shadowHomePath,
+    input.fallbackProvider.runtimePaths?.shadowHomePath,
+  ) &&
+  (input.cachedModelRetentionKey === undefined && input.fallbackModelRetentionKey === undefined
+    ? true
+    : input.cachedModelRetentionKey === input.fallbackModelRetentionKey);
 
 export const hydrateCachedProvider = (input: {
   readonly cachedProvider: ServerProvider;
   readonly fallbackProvider: ServerProvider;
+  readonly cachedModelRetentionKey?: string | undefined;
+  readonly fallbackModelRetentionKey?: string | undefined;
 }): ServerProvider => {
   if (!isCachedProviderCorrelated(input)) {
     return input.fallbackProvider;
@@ -105,40 +139,58 @@ export const resolveProviderStatusCachePath = Effect.fn("resolveProviderStatusCa
   },
 );
 
+export const readProviderStatusCacheEntry = Effect.fn(
+  "providerStatusCache.readProviderStatusCacheEntry",
+)(function* (
+  filePath: string,
+): Effect.fn.Return<ProviderStatusCacheEntry | undefined, never, FileSystem.FileSystem> {
+  const fs = yield* FileSystem.FileSystem;
+  const exists = yield* fs.exists(filePath).pipe(Effect.orElseSucceed(() => false));
+  if (!exists) {
+    return undefined;
+  }
+
+  const raw = yield* fs.readFileString(filePath).pipe(Effect.orElseSucceed(() => ""));
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  return yield* decodeProviderStatusCacheEntry(trimmed).pipe(
+    Effect.map(({ _modelRetentionKey, ...provider }): ProviderStatusCacheEntry => ({
+      provider,
+      ...(_modelRetentionKey !== undefined ? { modelRetentionKey: _modelRetentionKey } : {}),
+    })),
+    Effect.matchCauseEffect({
+      onFailure: (cause) =>
+        Effect.logWarning("failed to parse provider status cache, ignoring", {
+          path: filePath,
+          errorTag: causeErrorTag(cause),
+        }).pipe(Effect.as(undefined)),
+      onSuccess: Effect.succeed,
+    }),
+  );
+});
+
 export const readProviderStatusCache = Effect.fn("providerStatusCache.readProviderStatusCache")(
   function* (filePath: string) {
-    const fs = yield* FileSystem.FileSystem;
-    const exists = yield* fs.exists(filePath).pipe(Effect.orElseSucceed(() => false));
-    if (!exists) {
-      return undefined;
-    }
-
-    const raw = yield* fs.readFileString(filePath).pipe(Effect.orElseSucceed(() => ""));
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) {
-      return undefined;
-    }
-
-    return yield* decodeProviderStatusCache(trimmed).pipe(
-      Effect.matchCauseEffect({
-        onFailure: (cause) =>
-          Effect.logWarning("failed to parse provider status cache, ignoring", {
-            path: filePath,
-            errorTag: causeErrorTag(cause),
-          }).pipe(Effect.as(undefined)),
-        onSuccess: Effect.succeed,
-      }),
-    );
+    const entry = yield* readProviderStatusCacheEntry(filePath);
+    return entry?.provider;
   },
 );
 
 export const writeProviderStatusCache = (input: {
   readonly filePath: string;
   readonly provider: ServerProvider;
+  readonly modelRetentionKey?: string | undefined;
 }) => {
   const { updateState: _updateState, ...cacheableProvider } = input.provider;
+  const serialized =
+    input.modelRetentionKey !== undefined
+      ? { ...cacheableProvider, _modelRetentionKey: input.modelRetentionKey }
+      : cacheableProvider;
   return writeFileStringAtomically({
     filePath: input.filePath,
-    contents: `${JSON.stringify(cacheableProvider, null, 2)}\n`,
+    contents: `${JSON.stringify(serialized, null, 2)}\n`,
   });
 };

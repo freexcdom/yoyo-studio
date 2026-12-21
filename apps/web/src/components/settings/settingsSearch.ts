@@ -28,6 +28,9 @@ export type SettingsPath =
   | "/settings/keybindings"
   | "/settings/snap-shot"
   | "/settings/providers"
+  | "/settings/tools"
+  | "/settings/rules"
+  | "/settings/skills"
   | "/settings/threads"
   | "/settings/browser"
   | "/settings/devices"
@@ -62,6 +65,8 @@ export interface SettingsSearchItem {
   readonly windowsOnly?: boolean;
   readonly releaseChannelOnly?: boolean;
   readonly secretProvidersOnly?: boolean;
+  /** Shown only where the Labs MCP gateway is on. */
+  readonly mcpGatewayOnly?: boolean;
   readonly cloudOnly?: boolean;
   readonly environmentOnly?: boolean;
   readonly providerSettingsOnly?: boolean;
@@ -94,6 +99,7 @@ export interface SettingsSearchAvailability {
   readonly hasTextGeneratorsEnvironment?: boolean;
   readonly hasPrimaryEnvironment?: boolean;
   readonly hasSecretProvidersEnvironment?: boolean;
+  readonly hasMcpGatewayEnvironment?: boolean;
 }
 
 export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
@@ -106,10 +112,13 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/keybindings": msg("Keybindings"),
   "/settings/snap-shot": msg("SnapShots"),
   "/settings/providers": msg("Providers"),
+  "/settings/rules": msg("Rules & personalization"),
+  "/settings/skills": msg("Skills"),
   "/settings/threads": msg("Threads"),
   "/settings/browser": msg("Browser"),
   "/settings/devices": msg("Devices"),
   "/settings/scheduled-tasks": msg("Scheduled tasks"),
+  "/settings/tools": msg("Tools"),
   "/settings/source-control": msg("Source control & issues"),
   "/settings/worktrees": msg("Worktrees"),
   "/settings/connections": msg("Environments"),
@@ -156,6 +165,9 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
     heading: msg("Agents"),
     paths: [
       "/settings/providers",
+      "/settings/tools",
+      "/settings/rules",
+      "/settings/skills",
       "/settings/threads",
       "/settings/browser",
       "/settings/devices",
@@ -177,17 +189,32 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
   },
 ];
 
-const SETTINGS_NAV_GROUPS_WITHOUT_SECRETS = ALL_SETTINGS_NAV_GROUPS.map((group) => ({
-  ...group,
-  paths: group.paths.filter((path) => path !== "/settings/secrets"),
-}));
-
-/** Sidebar groups; Secrets shows only when some environment's server enables secret providers. */
-export function settingsNavGroups(hasSecretProvidersEnvironment: boolean) {
-  return hasSecretProvidersEnvironment
-    ? ALL_SETTINGS_NAV_GROUPS
-    : SETTINGS_NAV_GROUPS_WITHOUT_SECRETS;
+/**
+ * Sidebar groups. Secrets shows only when some environment's server enables secret providers, and
+ * Tools only when some environment has the Labs MCP gateway on.
+ */
+export function settingsNavGroups(
+  hasSecretProvidersEnvironment: boolean,
+  hasMcpGatewayEnvironment: boolean,
+) {
+  return NAV_GROUPS_BY_AVAILABILITY[
+    `${hasSecretProvidersEnvironment ? 1 : 0}${hasMcpGatewayEnvironment ? 1 : 0}`
+  ]!;
 }
+
+const navGroupsWithout = (hidden: ReadonlySet<string>) =>
+  ALL_SETTINGS_NAV_GROUPS.map((group) => ({
+    ...group,
+    paths: group.paths.filter((path) => !hidden.has(path)),
+  }));
+
+/** Built once per combination, so the sidebar gets a stable list. */
+const NAV_GROUPS_BY_AVAILABILITY: Readonly<Record<string, ReturnType<typeof navGroupsWithout>>> = {
+  "11": navGroupsWithout(new Set()),
+  "10": navGroupsWithout(new Set(["/settings/tools"])),
+  "01": navGroupsWithout(new Set(["/settings/secrets"])),
+  "00": navGroupsWithout(new Set(["/settings/secrets", "/settings/tools"])),
+};
 
 export function keybindingSearchAnchorId<Command extends KeybindingCommand>(command: Command) {
   return `keybinding-${command}` as const;
@@ -391,6 +418,16 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "sidebar-row-layout",
+    title: msg("Sidebar thread rows"),
+    to: "/settings/appearance",
+    searchTerms: [
+      msg(
+        "customize layout sidebar thread row card line branch worktree environment machine project pull request issues terminals agents hide move",
+      ),
+    ],
+  },
+  {
     id: "effort-display",
     title: msg("Effort display"),
     to: "/settings/appearance",
@@ -401,6 +438,34 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("Render math"),
     to: "/settings/appearance",
     searchTerms: [msg("latex tex katex equations formulas markdown")],
+  },
+  {
+    id: "thought-translation",
+    title: msg("Thought translation"),
+    to: "/settings/appearance",
+    searchTerms: [
+      msg(
+        "translate chinese reasoning thinking bilingual immersion ollama openai endpoint api key model",
+      ),
+    ],
+  },
+  {
+    id: "compute-mode",
+    title: msg("Global compute mode"),
+    to: "/settings/chat",
+    scope: "environment-defaults",
+    environmentOnly: true,
+    searchTerms: [
+      msg("compute mode routing mixed google only codex only three lane silent injection"),
+    ],
+  },
+  {
+    id: "reply-style",
+    title: msg("Reply style"),
+    to: "/settings/chat",
+    searchTerms: [
+      msg("reply style plain concise token saver boss summary standard tone verbose brief"),
+    ],
   },
   {
     id: "panel-animations",
@@ -463,10 +528,22 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/appearance",
   },
   {
+    id: "shared-panel-width",
+    title: msg("Shared panel width"),
+    to: "/settings/appearance",
+    searchTerms: [msg("right side panel diff changes browser resize size every all threads")],
+  },
+  {
     id: "project-grouping",
     title: msg("Project grouping"),
     to: "/settings/general",
     searchTerms: [msg("combine matching repositories environments sidebar")],
+  },
+  {
+    id: "navigation-entries",
+    title: msg("Navigation entries"),
+    to: "/settings/general",
+    searchTerms: [msg("hide show sidebar tabs pull requests issues usage")],
   },
   {
     id: "project-order",
@@ -513,6 +590,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     // Shown inside the boring sidebar row only while it is on, so search lands on the parent.
     targetId: "boring-sidebar",
     searchTerms: [msg("beta boring sidebar folder rows multiline branch pull request details")],
+  },
+  {
+    id: "broadcast-mode",
+    title: msg("Broadcast mode"),
+    to: "/settings/labs",
+    searchTerms: [msg("streaming screen sharing privacy secrets")],
   },
 
   {
@@ -574,6 +657,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("beta tab autocomplete predict next message claude codex ghost text")],
   },
   {
+    id: "mcp-gateway-beta",
+    title: msg("MCP gateway"),
+    to: "/settings/labs",
+    scope: "environment",
+    searchTerms: [msg("beta mcp server gateway sign in oauth token claude codex connector proxy")],
+  },
+  {
     id: "simlock-hosts",
     title: msg("Simlock device hosts (alpha)"),
     to: "/settings/labs",
@@ -598,6 +688,14 @@ export const SETTINGS_SEARCH_ITEMS = [
       msg(
         "send microphone audio dictation destination speech voice stt transcription environment machine consent privacy cloud OpenAI Grok OpenRouter",
       ),
+    ],
+  },
+  {
+    id: "read-aloud",
+    title: msg("Read aloud"),
+    to: "/settings/voice",
+    searchTerms: [
+      msg("tts text to speech speak read aloud Grok OpenRouter ElevenLabs voice playback"),
     ],
   },
   {
@@ -716,6 +814,55 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("claude context compaction idle cache tokens usage summary resume")],
   },
   {
+    id: "auto-lighten-long-threads",
+    title: msg("Auto-lighten long threads"),
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    environmentOnly: true,
+    searchTerms: [msg("long thread fresh context handoff reset idle lightweight threshold items")],
+  },
+  {
+    id: "auto-lighten-item-threshold",
+    title: msg("Auto-lighten threshold"),
+    to: "/settings/threads",
+    targetId: "auto-lighten-long-threads",
+    scope: "environment-defaults",
+    environmentOnly: true,
+    searchTerms: [msg("long thread item count threshold 3000 fresh context handoff idle reset")],
+  },
+  {
+    id: "role-memory-auto-distill",
+    title: msg("Auto-distill role memory on idle"),
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    environmentOnly: true,
+    searchTerms: [
+      msg(
+        "role profile soul memory distill auto lighten long term 角色 记忆 蒸馏 轻装 soul.md memory.md",
+      ),
+    ],
+  },
+  {
+    id: "agent-rules-personalization",
+    title: msg("Rules & personalization"),
+    to: "/settings/rules",
+    searchTerms: [
+      msg(
+        "agents.md claude.md gemini.md global personalization project rules sync instructions override markdown 规则 个性化",
+      ),
+    ],
+  },
+  {
+    id: "agent-skills-library",
+    title: msg("Skills library"),
+    to: "/settings/skills",
+    searchTerms: [
+      msg(
+        "skills skill global project builtin disable context tokens catalog pollution codex claude antigravity 技能 全局 项目 禁用 上下文 token",
+      ),
+    ],
+  },
+  {
     id: "auto-settle-merged-threads",
     title: msg("Auto-settle merged threads"),
     to: "/settings/threads",
@@ -752,6 +899,26 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("In-app notifications"),
     to: "/settings/general",
     searchTerms: [msg("notification toast popup completion input approval failure")],
+  },
+  {
+    id: "mute-agent-triggered-completions",
+    title: msg("Mute agent-triggered completions"),
+    to: "/settings/general",
+    searchTerms: [
+      msg("notification mute silent bot agent dispatch collaboration completion unread badge"),
+    ],
+  },
+  {
+    id: "close-to-tray",
+    title: msg("Close to system tray"),
+    to: "/settings/general",
+    searchTerms: [msg("tray minimize background close quit taskbar icon")],
+  },
+  {
+    id: "global-summon-shortcut",
+    title: msg("Global summon shortcut"),
+    to: "/settings/general",
+    searchTerms: [msg("hotkey shortcut summon wake focus tray alert alt+z")],
   },
   {
     id: "language",
@@ -989,9 +1156,11 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "privacy-policy",
-    title: msg("Privacy policy"),
+    title: msg("Privacy & telemetry"),
     to: "/settings/about",
-    searchTerms: [msg("telemetry analytics usage data tracking legal opt out")],
+    searchTerms: [
+      msg("telemetry analytics usage data tracking legal opt in opt out privacy policy"),
+    ],
   },
   {
     id: "telemetry-export",
@@ -1114,6 +1283,18 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "scheduled-tasks",
     title: msg("Scheduled tasks"),
     to: "/settings/scheduled-tasks",
+  },
+  {
+    id: "mcp-servers",
+    title: msg("MCP servers"),
+    to: "/settings/tools",
+    scope: "environment",
+    mcpGatewayOnly: true,
+    // One entry: Found in your agents is hidden from connections that can't add servers.
+    searchTerms: [
+      msg("tools mcp server add edit remove sign in sign out oauth gateway connector token revoke"),
+      msg("import mcp servers claude codex grok cursor kiro antigravity config"),
+    ],
   },
   {
     id: "agent-browser-access",
@@ -1409,6 +1590,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     cloudOnly: true,
   },
   {
+    id: "relay-force-http2",
+    title: msg("Relay stable mode (Force HTTP/2)"),
+    to: "/settings/access",
+    targetId: "connections-environment",
+    searchTerms: [msg("t3 connect relay cloudflared http2 http/2 quic udp stable disconnect")],
+    cloudOnly: true,
+  },
+  {
     id: "connect-device-approval",
     title: msg("Require approval for new devices"),
     to: "/settings/access",
@@ -1527,6 +1716,8 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/snap-shot": null,
   "/settings/keybindings": null,
   "/settings/providers": null,
+  "/settings/rules": null,
+  "/settings/skills": null,
   "/settings/threads": null,
   "/settings/browser": null,
   "/settings/devices": null,
@@ -1536,6 +1727,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/access": "connections",
   "/settings/secrets": null,
   "/settings/scheduled-tasks": null,
+  "/settings/tools": null,
   "/settings/maintenance": null,
   "/settings/labs": null,
   "/settings/about": null,
@@ -1678,7 +1870,8 @@ export function filterAvailableSettingsSearchItems(
         availability.hasFastWorktreeCheckoutEnvironment === true) &&
       (!item.agentFeedbackOnly || availability.hasAgentFeedbackEnvironment === true) &&
       (!item.textGeneratorsOnly || availability.hasTextGeneratorsEnvironment === true) &&
-      (!item.secretProvidersOnly || availability.hasSecretProvidersEnvironment === true),
+      (!item.secretProvidersOnly || availability.hasSecretProvidersEnvironment === true) &&
+      (!item.mcpGatewayOnly || availability.hasMcpGatewayEnvironment === true),
   );
 }
 

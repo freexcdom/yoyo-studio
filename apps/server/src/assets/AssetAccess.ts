@@ -18,6 +18,7 @@ import {
   NativeAppIconReference,
   TurnItemId,
   EnvironmentThemeId,
+  isProviderSendTurnSupportedImageMimeType,
 } from "@t3tools/contracts";
 import {
   hostPreviewMimeTypeFromExtension,
@@ -277,8 +278,12 @@ const readToolOutputImage = Effect.fn("AssetAccess.readToolOutputImage")(functio
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const item = yield* orchestrator.getTurnItem(input);
   const image =
-    item?.type === "dynamic_tool" ? toolOutputImages(item.output)[input.index] : undefined;
-  return image?.data === undefined || image.data.length > MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH
+    item?.type === "dynamic_tool"
+      ? (item.storedOutput?.images ?? toolOutputImages(item.output))[input.index]
+      : undefined;
+  return image?.data === undefined ||
+    !isProviderSendTurnSupportedImageMimeType(image.mimeType) ||
+    image.data.length > MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH
     ? null
     : { mimeType: image.mimeType, bytes: Buffer.from(image.data, "base64") };
 });

@@ -2,6 +2,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { assert, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CommandId,
   MessageId,
   EventId,
@@ -404,6 +405,98 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("a change to a thread's tool overrides waits for its work and replaces its session", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const threadId = ThreadId.make("thread:tool-overrides");
+    const sessionId = ProviderSessionId.make("session:tool-overrides");
+    const now = yield* DateTime.now;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-tool-overrides"),
+      threadId,
+      projectId: ProjectId.make("project:tool-overrides"),
+      title: "Tools",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* projections.apply({
+      id: EventId.make("session:tool-overrides"),
+      type: "provider-session.attached",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: sessionId,
+        driver: adapter.driver,
+        providerInstanceId: instanceId,
+        status: "ready",
+        cwd: "/repo",
+        model: modelSelection.model,
+        capabilities: CodexProviderCapabilitiesV2,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      },
+    });
+    const request = (status: "pending" | "resolved") =>
+      projections.apply({
+        id: EventId.make(`request:tool-overrides:${status}`),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("tool-overrides"),
+          nodeId: NodeId.make("node:tool-overrides"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status,
+          responseCapability: {
+            type: "live",
+            providerSessionId: sessionId,
+            supportsFeedback: false,
+          },
+          createdAt: now,
+          resolvedAt: status === "resolved" ? now : null,
+        },
+      });
+    const setOverrides = (commandId: CommandId) =>
+      orchestrator.dispatch({
+        type: "thread.tool-overrides.set",
+        commandId,
+        threadId,
+        toolOverrides: { mcpServers: { github: true } },
+      });
+
+    yield* request("pending");
+    const busy = CommandId.make("tool-overrides:busy");
+    assert.isTrue(Result.isFailure(yield* setOverrides(busy).pipe(Effect.result)));
+    assert.deepEqual(yield* outbox.listByCommandId(busy), []);
+
+    yield* request("resolved");
+    const changed = CommandId.make("tool-overrides:changed");
+    yield* setOverrides(changed);
+    assert.deepEqual((yield* projections.getThreadProjection(threadId)).thread.toolOverrides, {
+      mcpServers: { github: true },
+    });
+    assert.deepEqual(
+      (yield* outbox.listByCommandId(changed)).map((effect) => effect.request),
+      [{ type: "provider-session.detach", providerSessionId: sessionId, detail: "Tools changed." }],
+    );
+    // The same switches again leave the session alone.
+    const unchanged = CommandId.make("tool-overrides:unchanged");
+    yield* setOverrides(unchanged);
+    assert.deepEqual(yield* outbox.listByCommandId(unchanged), []);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("marks a never-visited thread's first completion unread", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -734,7 +827,12 @@ it.effect(
             questions: [],
           },
         });
-        const answers = { text: "Blue", list: ["Red"], codex: { answers: ["Green"] } };
+        const answers = {
+          text: "Blue",
+          list: ["Red"],
+          codex: { answers: ["Green"] },
+          noted: { selectedOptionValues: ["Tests"], optionNote: "Run unit tests only" },
+        };
         const normalizedAnswers = { ...answers, codex: ["Green"] };
         if (mode === "live") {
           const pending = yield* projections.getRuntimeResponseContext(threadId, requestId);
@@ -911,6 +1009,415 @@ it.effect(
       });
       assert.isNotNull((yield* projections.getThread(threadId)).deletedAt);
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("accepts message-mode attachment-only answers and forwards question attachments", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:message-mode-attachments");
+    const now = yield* DateTime.now;
+    const attachment = {
+      type: "image" as const,
+      id: ChatAttachmentId.make("thread-attachment-1"),
+      name: "screen.png",
+      mimeType: "image/png",
+      sizeBytes: 3,
+    };
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-message-mode-attachments"),
+      threadId,
+      projectId: ProjectId.make("project:message-mode-attachments"),
+      title: "Message attachments",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+
+    const seedMessageQuestion = Effect.fnUntraced(function* (suffix: string, ordinal: number) {
+      const requestId = RuntimeRequestId.make(`request:msg-att:${suffix}`);
+      const nodeId = NodeId.make(`node:msg-att:${suffix}`);
+      yield* projections.apply({
+        id: EventId.make(`request:msg-att:${suffix}`),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: requestId,
+          nodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make(`node:msg-att:${suffix}`),
+        type: "node.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: nodeId,
+          threadId,
+          runId: null,
+          parentNodeId: null,
+          rootNodeId: nodeId,
+          kind: "user_input_request",
+          status: "waiting",
+          countsForRun: false,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          runtimeRequestId: requestId,
+          checkpointScopeId: null,
+          startedAt: now,
+          completedAt: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make(`item:msg-att:${suffix}`),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make(`item:msg-att:${suffix}`),
+          threadId,
+          runId: null,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal,
+          status: "waiting",
+          title: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+          type: "user_input_request",
+          requestId,
+          questions: [
+            {
+              id: "q1",
+              header: "Details",
+              question: "Share screenshot or notes",
+              options: [{ label: "Tests", description: "Run tests" }],
+            },
+          ],
+        },
+      });
+      return requestId;
+    });
+
+    const blankRequestId = yield* seedMessageQuestion("blank", 1);
+    const blankResult = yield* orchestrator
+      .dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("respond-msg-blank"),
+        threadId,
+        requestId: blankRequestId,
+        answers: { q1: "" },
+      })
+      .pipe(Effect.result);
+    assert.isTrue(Result.isFailure(blankResult));
+
+    yield* orchestrator.dispatch({
+      type: "runtime-request.respond",
+      commandId: CommandId.make("respond-msg-attachment-only"),
+      threadId,
+      requestId: blankRequestId,
+      answers: { q1: "" },
+      attachmentsByQuestionId: { q1: [attachment] },
+    });
+    const attachmentOnlyMessage = (yield* projections.getThreadProjection(threadId)).messages.find(
+      (message) => message.id === MessageId.make(`async-answer:${blankRequestId}`),
+    );
+    assert.isDefined(attachmentOnlyMessage);
+    assert.deepEqual(attachmentOnlyMessage?.attachments, [attachment]);
+    assert.include(attachmentOnlyMessage?.text ?? "", "Share screenshot or notes");
+
+    const notedRequestId = yield* seedMessageQuestion("noted", 2);
+    yield* orchestrator.dispatch({
+      type: "runtime-request.respond",
+      commandId: CommandId.make("respond-msg-noted-attachment"),
+      threadId,
+      requestId: notedRequestId,
+      answers: {
+        q1: { selectedOptionValues: ["Tests"], optionNote: "See screenshot" },
+      },
+      attachmentsByQuestionId: { q1: [attachment] },
+    });
+    const notedMessage = (yield* projections.getThreadProjection(threadId)).messages.find(
+      (message) => message.id === MessageId.make(`async-answer:${notedRequestId}`),
+    );
+    assert.isDefined(notedMessage);
+    assert.deepEqual(notedMessage?.attachments, [attachment]);
+    assert.include(notedMessage?.text ?? "", "Tests\n\nSee screenshot");
+
+    const constructorRequestId = RuntimeRequestId.make("request:msg-att:constructor");
+    const constructorNodeId = NodeId.make("node:msg-att:constructor");
+    yield* projections.apply({
+      id: EventId.make("request:msg-att:constructor"),
+      type: "runtime-request.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: constructorRequestId,
+        nodeId: constructorNodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status: "pending",
+        responseCapability: { type: "message" },
+        createdAt: now,
+        resolvedAt: null,
+      },
+    });
+    yield* projections.apply({
+      id: EventId.make("node:msg-att:constructor"),
+      type: "node.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: constructorNodeId,
+        threadId,
+        runId: null,
+        parentNodeId: null,
+        rootNodeId: constructorNodeId,
+        kind: "user_input_request",
+        status: "waiting",
+        countsForRun: false,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        runtimeRequestId: constructorRequestId,
+        checkpointScopeId: null,
+        startedAt: now,
+        completedAt: null,
+      },
+    });
+    yield* projections.apply({
+      id: EventId.make("item:msg-att:constructor"),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make("item:msg-att:constructor"),
+        threadId,
+        runId: null,
+        nodeId: constructorNodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 3,
+        status: "waiting",
+        title: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+        type: "user_input_request",
+        requestId: constructorRequestId,
+        questions: [
+          {
+            id: "constructor",
+            header: "Builder",
+            question: "Which builder should run?",
+            allowOptionNote: false,
+            options: [{ label: "Default", description: "Default builder" }],
+          },
+        ],
+      },
+    });
+    const rejectedNoteResult = yield* orchestrator
+      .dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("respond-msg-constructor-noted"),
+        threadId,
+        requestId: constructorRequestId,
+        answers: {
+          constructor: { selectedOptionValues: ["Default"], optionNote: "Not allowed" },
+        },
+      })
+      .pipe(Effect.result);
+    assert.isTrue(Result.isFailure(rejectedNoteResult));
+
+    yield* orchestrator.dispatch({
+      type: "runtime-request.respond",
+      commandId: CommandId.make("respond-msg-constructor-text"),
+      threadId,
+      requestId: constructorRequestId,
+      answers: { constructor: "Default" },
+    });
+    const constructorMessage = (yield* projections.getThreadProjection(threadId)).messages.find(
+      (message) => message.id === MessageId.make(`async-answer:${constructorRequestId}`),
+    );
+    assert.isDefined(constructorMessage);
+    assert.deepEqual(constructorMessage?.attachments, []);
+    assert.include(constructorMessage?.text ?? "", "Which builder should run?\nDefault");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("reopens a live user input request when delivery fails with reopenRequest", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const threadId = ThreadId.make("thread:reopen-runtime-request");
+    const sessionId = ProviderSessionId.make("session:reopen-runtime-request");
+    const requestId = RuntimeRequestId.make("request:reopen-runtime-request");
+    const nodeId = NodeId.make("node:reopen-runtime-request");
+    const now = yield* DateTime.now;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-reopen-runtime-request"),
+      threadId,
+      projectId: ProjectId.make("project:reopen-runtime-request"),
+      title: "Reopen request",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* projections.apply({
+      id: EventId.make("session:reopen-runtime-request"),
+      type: "provider-session.attached",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: sessionId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        cwd: "/repo",
+        model: "gpt-5",
+        status: "ready",
+        capabilities: CodexProviderCapabilitiesV2,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      },
+    });
+    yield* projections.apply({
+      id: EventId.make("request:reopen-runtime-request"),
+      type: "runtime-request.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status: "pending",
+        responseCapability: { type: "live", providerSessionId: sessionId },
+        createdAt: now,
+        resolvedAt: null,
+      },
+    });
+    yield* projections.apply({
+      id: EventId.make("node:reopen-runtime-request"),
+      type: "node.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: nodeId,
+        threadId,
+        runId: null,
+        parentNodeId: null,
+        rootNodeId: nodeId,
+        kind: "user_input_request",
+        status: "waiting",
+        countsForRun: false,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        runtimeRequestId: requestId,
+        checkpointScopeId: null,
+        startedAt: now,
+        completedAt: null,
+      },
+    });
+    yield* projections.apply({
+      id: EventId.make("item:reopen-runtime-request"),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make("item:reopen-runtime-request"),
+        threadId,
+        runId: null,
+        nodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "waiting",
+        title: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+        type: "user_input_request",
+        requestId,
+        questions: [
+          {
+            id: "q1",
+            header: "Area",
+            question: "Which area?",
+            allowOptionNote: false,
+            options: [{ label: "Docker/Compose", description: "Compose" }],
+          },
+        ],
+      },
+    });
+
+    yield* orchestrator.dispatch({
+      type: "runtime-request.respond",
+      commandId: CommandId.make("respond-reopen-attempt-1"),
+      threadId,
+      requestId,
+      answers: { q1: "Docker/Compose" },
+    });
+    assert.equal((yield* projections.getRuntimeRequest(threadId, requestId))?.status, "resolved");
+
+    yield* orchestrator.dispatch({
+      type: "runtime-request.delivery.fail",
+      commandId: CommandId.make("respond-reopen-attempt-1:delivery-failed"),
+      threadId,
+      requestId,
+      reopenRequest: true,
+    });
+    const reopened = yield* projections.getRuntimeResponseContext(threadId, requestId);
+    assert.equal(reopened.request?.status, "pending");
+    assert.deepEqual(reopened.request?.answers, { q1: "Docker/Compose" });
+    assert.equal(reopened.node?.status, "waiting");
+    assert.equal(reopened.item?.status, "waiting");
+    if (reopened.item?.type === "user_input_request") {
+      assert.isUndefined(reopened.item.questionAnswer);
+    }
+
+    const retryCommandId = CommandId.make("respond-reopen-attempt-2");
+    yield* orchestrator.dispatch({
+      type: "runtime-request.respond",
+      commandId: retryCommandId,
+      threadId,
+      requestId,
+      answers: { q1: "Docker/Compose" },
+    });
+    assert.equal((yield* projections.getRuntimeRequest(threadId, requestId))?.status, "resolved");
+    assert.lengthOf(yield* outbox.listByCommandId(retryCommandId), 1);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("keeps the store's read failure as the cause when a command projection fails", () =>

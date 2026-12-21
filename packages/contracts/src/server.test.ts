@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+import { ProviderUsageLimitsUpdate } from "./providerUsageLimits.ts";
 import {
   applyServerProviderDeltas,
   OtlpEndpointCheckInput,
@@ -45,6 +46,43 @@ describe("ServerProvider", () => {
 });
 
 describe("provider status deltas", () => {
+  it("round-trips a credit-only delta and reads snapshots from older servers", () => {
+    const oldLimits = { checkedAt: baseProviderSnapshot.checkedAt, windows: [] };
+    const previous = [decodeServerProvider({ ...baseProviderSnapshot, usageLimits: oldLimits })];
+    expect(previous[0]?.usageLimits).toEqual(oldLimits);
+    const legacyCredits = { hasCredits: true, unlimited: false, balance: "44281.5" };
+    const credits = { ...legacyCredits, checkedAt: "2026-10-01T10:00:00.000Z" };
+    const next = [
+      decodeServerProvider({ ...baseProviderSnapshot, usageLimits: { ...oldLimits, credits } }),
+    ];
+    const codec = Schema.toCodecJson(ServerConfigProviderStatusDeltasPayload);
+    const delta = { providers: serverProviderDeltas(previous, next) };
+    const read = Schema.decodeUnknownSync(codec)(
+      JSON.parse(JSON.stringify(Schema.encodeSync(codec)(delta))),
+    );
+    expect(applyServerProviderDeltas(previous, read.providers)).toEqual(next);
+    const invalidated = [
+      decodeServerProvider({
+        ...baseProviderSnapshot,
+        usageLimits: { ...oldLimits, creditsUnavailableAt: credits.checkedAt },
+      }),
+    ];
+    const invalidationDelta = { providers: serverProviderDeltas(next, invalidated) };
+    const readInvalidation = Schema.decodeUnknownSync(codec)(
+      JSON.parse(JSON.stringify(Schema.encodeSync(codec)(invalidationDelta))),
+    );
+    expect(applyServerProviderDeltas(next, readInvalidation.providers)).toEqual(invalidated);
+    const decodeUpdate = Schema.decodeUnknownSync(ProviderUsageLimitsUpdate);
+    for (const update of [
+      { windows: [] },
+      { windows: [], credits: legacyCredits },
+      { windows: [], credits },
+      { windows: [], credits: null },
+    ]) {
+      expect(decodeUpdate(update)).toEqual(update);
+    }
+  });
+
   it("send a provider's lists only when they change and rebuild the full list", () => {
     const codex = decodeServerProvider({
       ...baseProviderSnapshot,

@@ -113,13 +113,15 @@ export class ElectronWindow extends Context.Service<
     /** Auxiliary windows are never returned as the main-or-first fallback. */
     readonly create: (
       options: Electron.BrowserWindowConstructorOptions,
-      behavior?: { readonly auxiliary?: boolean },
+      behavior?: { readonly auxiliary?: boolean; readonly trustedAppWindow?: boolean },
     ) => Effect.Effect<Electron.BrowserWindow, ElectronWindowCreateError>;
     readonly main: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
+    readonly trustedAppWindows: Effect.Effect<readonly Electron.BrowserWindow[]>;
     readonly currentMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly focusedMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly setMain: (window: Electron.BrowserWindow) => Effect.Effect<void>;
     readonly clearMain: (window: Option.Option<Electron.BrowserWindow>) => Effect.Effect<void>;
+    readonly clearTrustedAppWindow: (window: Electron.BrowserWindow) => Effect.Effect<void>;
     readonly prepareReveal: (window: Electron.BrowserWindow) => Effect.Effect<boolean>;
     readonly reveal: (window: Electron.BrowserWindow) => Effect.Effect<void>;
     readonly sendAll: (channel: string, ...args: readonly unknown[]) => Effect.Effect<void>;
@@ -147,6 +149,7 @@ export const make = Effect.gen(function* () {
   const captureRevealWindows = new Set<number>();
   yield* Effect.addFinalizer(() => Effect.sync(() => windowsForegroundFocus?.close()));
   const mainWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+  const trustedAppWindowSet = new Set<Electron.BrowserWindow>();
   const auxiliaryWindows = new WeakSet<Electron.BrowserWindow>();
   const titleBarOverlayWindows = new WeakSet<Electron.BrowserWindow>();
 
@@ -181,6 +184,27 @@ export const make = Effect.gen(function* () {
       return Option.none<Electron.BrowserWindow>();
     }
     return main;
+  });
+
+  const liveTrustedAppWindows = Effect.gen(function* () {
+    const windows: Electron.BrowserWindow[] = [];
+    const seen = new Set<Electron.BrowserWindow>();
+    const main = yield* liveMain;
+    if (Option.isSome(main)) {
+      windows.push(main.value);
+      seen.add(main.value);
+    }
+    for (const candidate of trustedAppWindowSet) {
+      if (yield* isWindowDestroyed(candidate)) {
+        trustedAppWindowSet.delete(candidate);
+        continue;
+      }
+      if (!seen.has(candidate)) {
+        windows.push(candidate);
+        seen.add(candidate);
+      }
+    }
+    return windows;
   });
 
   const currentMainOrFirst = Effect.gen(function* () {
@@ -245,6 +269,7 @@ export const make = Effect.gen(function* () {
         try: () => {
           const window = new Electron.BrowserWindow(options);
           if (behavior?.auxiliary === true) auxiliaryWindows.add(window);
+          if (behavior?.trustedAppWindow === true) trustedAppWindowSet.add(window);
           if (options.titleBarOverlay !== undefined && options.titleBarOverlay !== false) {
             titleBarOverlayWindows.add(window);
           }
@@ -254,6 +279,7 @@ export const make = Effect.gen(function* () {
       });
     }),
     main: liveMain,
+    trustedAppWindows: liveTrustedAppWindows,
     currentMainOrFirst,
     focusedMainOrFirst,
     setMain: Effect.fn("ElectronWindow.setMain")(function (window) {
@@ -268,6 +294,11 @@ export const make = Effect.gen(function* () {
           return current;
         }
         return Option.none();
+      });
+    }),
+    clearTrustedAppWindow: Effect.fn("ElectronWindow.clearTrustedAppWindow")(function (window) {
+      return Effect.sync(() => {
+        trustedAppWindowSet.delete(window);
       });
     }),
     prepareReveal: Effect.fn("ElectronWindow.prepareReveal")(function (window) {

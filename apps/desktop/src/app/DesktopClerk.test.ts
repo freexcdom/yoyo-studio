@@ -60,6 +60,7 @@ const layerDesktopClerk = (
   }),
   shell: ElectronShell.ElectronShell["Service"] = {
     openExternal: () => Effect.succeed(true),
+    openInFileManager: () => Effect.succeed({ ok: true }),
     openSystemSettings: () => Effect.succeed(false),
     copyText: () => Effect.void,
   },
@@ -388,6 +389,7 @@ it.effect.each(["startup", "open-url", "early-second-instance"] as const)(
             return true;
           }),
         openSystemSettings: () => Effect.succeed(false),
+        openInFileManager: () => Effect.succeed({ ok: true }),
         copyText: () => Effect.void,
       });
       const listeners = new Map<string, (...args: unknown[]) => void>();

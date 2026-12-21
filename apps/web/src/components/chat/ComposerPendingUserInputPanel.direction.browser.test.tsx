@@ -120,3 +120,27 @@ it("shows an option's preview so the user can see what they are approving", asyn
     .element(screen.getByText("A quote in the password breaks login.", { exact: false }))
     .toBeVisible();
 });
+
+it("strips Recommended tag cleanly while preserving RTL direction on Hebrew option cards", async () => {
+  await using screen = await renderPanel([
+    {
+      header: "פריסה",
+      question: "איך לפרוס את השינוי?",
+      options: [
+        {
+          label: "פריסה הדרגתית (Recommended)",
+          description: "מודול אחד בכל פעם",
+        },
+        { label: "פריסה מלאה", description: "הכל יחד" },
+      ],
+    },
+  ]);
+
+  await expect.element(screen.getByText("פריסה הדרגתית", { exact: true })).toHaveStyle({
+    direction: "rtl",
+  });
+  await expect.element(screen.getByText("Recommended", { exact: true })).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: /פריסה הדרגתית/ }))
+    .toHaveStyle({ direction: "rtl" });
+});

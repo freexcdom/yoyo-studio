@@ -18,6 +18,9 @@ import { beginAcpMockPrompt } from "./acpMockCancellationState.ts";
 
 const requestLogPath = process.env.T3_ACP_REQUEST_LOG_PATH;
 const antigravityProfile = process.env.T3_ACP_ANTIGRAVITY === "1";
+// Google-account agy can answer a reopened session without its model list.
+const loadOmitsConfigOptions = process.env.T3_ACP_LOAD_OMITS_CONFIG_OPTIONS === "1";
+let resumesOmittingConfigOptions = Number(process.env.T3_ACP_RESUMES_OMITTING_CONFIG_OPTIONS ?? 0);
 // GitHub Copilot CLI advertises URL-shaped session mode ids.
 const copilotModesProfile = process.env.T3_ACP_COPILOT_MODES === "1";
 const copilotModeId = (name: string) =>
@@ -100,6 +103,7 @@ const openCompactionPromptOrdinals = new Set(
 const failSetModeConfigOption = process.env.T3_ACP_FAIL_SET_MODE_CONFIG_OPTION === "1";
 const emitEmptyDefaultAgentOption = process.env.T3_ACP_EMIT_EMPTY_DEFAULT_AGENT_OPTION === "1";
 const promptResponseText = process.env.T3_ACP_PROMPT_RESPONSE_TEXT;
+const emptyPrompt = process.env.T3_ACP_EMPTY_PROMPT;
 const promptDelayMs = Number(process.env.T3_ACP_PROMPT_DELAY_MS ?? "0");
 const terminalOutputBytes = Number(process.env.T3_ACP_EMIT_TERMINAL_OUTPUT_BYTES ?? "0");
 const supportsSessionLifecycle = process.env.T3_ACP_SESSION_LIFECYCLE === "1";
@@ -664,10 +668,12 @@ const program = Effect.gen(function* () {
       if (antigravityProfile) {
         yield* publishAntigravityCommands(request.sessionId);
       }
+      const omitConfigOptions = resumesOmittingConfigOptions > 0;
+      if (omitConfigOptions) resumesOmittingConfigOptions -= 1;
       return {
         modes: modeState(),
         models: modelState(),
-        configOptions: configOptions(),
+        ...(omitConfigOptions ? {} : { configOptions: configOptions() }),
         _meta: { nativeResume: true },
       };
     }),
@@ -784,9 +790,7 @@ const program = Effect.gen(function* () {
         yield* Effect.sleep(`${loadReplyDelayMs} millis`);
       }
       sessionsLoading.delete(requestedSessionId);
-      return {
-        configOptions: configOptions(),
-      };
+      return loadOmitsConfigOptions ? {} : { configOptions: configOptions() };
     }),
   );
 
@@ -913,6 +917,9 @@ const program = Effect.gen(function* () {
     Effect.gen(function* () {
       const cancelledSessionId = String(sessionId ?? "mock-session-1");
       cancelledSessions.add(cancelledSessionId);
+      if (emptyPrompt === "cancel_then_end") {
+        yield* Deferred.succeed(nativeCancelRelease, undefined);
+      }
       if (completeFirstPromptOnCancel) {
         yield* Deferred.succeed(nativeCancelRequested, undefined);
         yield* agent.client.sessionUpdate({
@@ -937,6 +944,36 @@ const program = Effect.gen(function* () {
       }
       beginAcpMockPrompt(cancelledSessions, requestedSessionId);
       promptCount += 1;
+      if (emptyPrompt !== undefined) {
+        if ((emptyPrompt === "held" || emptyPrompt === "cancel_then_end") && promptCount === 1) {
+          yield* Deferred.await(nativeCancelRelease);
+        }
+        if (emptyPrompt === "message" || emptyPrompt === "thought") {
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate:
+                emptyPrompt === "message" ? "agent_message_chunk" : "agent_thought_chunk",
+              content: { type: "text", text: "Activity before completion." },
+            },
+          });
+        } else if (emptyPrompt === "tool") {
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "empty-reply-tool",
+              title: "Read fixture",
+              kind: "read",
+              status: "completed",
+            },
+          });
+        }
+        return yield* finishPrompt(
+          requestedSessionId,
+          emptyPrompt === "cancelled" ? "cancelled" : "end_turn",
+        );
+      }
       if (idleError === "grok-background" && promptCount === 1) {
         // The structured completion lands before the prompt settles, so it is buffered.
         const taskId = "call-idle-error-background";

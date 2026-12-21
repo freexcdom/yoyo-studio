@@ -1,6 +1,7 @@
 import {
   DEFAULT_SERVER_SETTINGS,
   PROJECT_FILE_BACKED_SETTINGS,
+  type ComputeMode,
   type ProjectFileBackedSettingKey,
   resolveEnvironmentMachineKind,
   type ServerSettings,
@@ -13,6 +14,7 @@ import { msg, T, useGT, useMessages } from "gt-react";
 import { m, type MessageResolver } from "../../i18n/messages";
 import { cn } from "../../lib/utils";
 import type { EnvironmentPresentation } from "../../state/environments";
+import { COMPUTE_MODE_SHORT_LABELS } from "../computeMode/ComputeModeControls";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { resolveEnvModeLabel, WORKTREE_SUBMODULES_LABELS } from "../BranchToolbar.logic";
 import { PULL_REQUEST_MERGE_METHOD_LABELS } from "../pullRequest/pullRequestDetail.logic";
@@ -77,6 +79,9 @@ function formatValue(
       : String(value);
   }
   if (typeof value === "string") {
+    if (key === "computeMode" && value in COMPUTE_MODE_SHORT_LABELS) {
+      return resolve(COMPUTE_MODE_SHORT_LABELS[value as ComputeMode]);
+    }
     if (key === "defaultThreadEnvMode" && (value === "local" || value === "worktree")) {
       return resolveEnvModeLabel(value, resolve);
     }

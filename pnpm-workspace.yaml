@@ -23,7 +23,7 @@ allowBuilds:
   node-pty: true
   # Ships N-API prebuilds; its install script only rebuilds from source.
   objc-js: false
-  "react-native-enriched-markdown@file:apps/mobile/deps/react-native-enriched-markdown-1.2.0-t3.18-16db4c75.tgz": true
+  "react-native-enriched-markdown@file:apps/mobile/deps/react-native-enriched-markdown-1.2.0-t3.21-cc403e25.tgz": true
   sharp: true
   utf-8-validate: false
   workerd: false
@@ -71,6 +71,7 @@ catalog:
   effect: 4.1.5
   electron-webauthn: 1.3.1
   jose: 6.2.2
+  jsonc-parser: 3.3.1
   lightningcss: 1.33.0
   objc-js: 1.5.0
   pele: ^1.8.0
@@ -80,8 +81,8 @@ catalog:
   tailwindcss: 4.3.3
   tldts: 7.4.2
   undici: 8.12.4
-  vite: npm:@voidzero-dev/vite-plus-core@1.4.0
-  vite-plus: 1.4.0
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.0
+  vite-plus: 1.9.0
   ws: 8.22.0
   yaml: ^2.9.0
   # Markdown pipeline: the server counts find matches with the same parser the
@@ -100,6 +101,7 @@ catalog:
   unified: 11.0.5
 
 overrides:
+  "@vitest/browser": 5.1.2
   # Pin every patched package, including transitive dependencies, so lockfile-free
   # release installs cannot drift past the patch. Update these with patchedDependencies.
   react-native-image-viewing: 0.2.2
@@ -230,6 +232,9 @@ packageExtensions:
       vite-plus: "catalog:"
 
 patchedDependencies:
+  # Keep browser tests waiting on the active connection when the first socket drops.
+  # https://github.com/vitest-dev/vitest/issues/10166
+  "@vitest/browser@5.1.2": patches/@vitest__browser@5.1.2.patch
   react-native-image-viewing@0.2.2: patches/react-native-image-viewing@0.2.2.patch
   mdast-util-math@3.0.0: patches/mdast-util-math@3.0.0.patch
   micromark-extension-llm-math@3.1.0: patches/micromark-extension-llm-math@3.1.0.patch

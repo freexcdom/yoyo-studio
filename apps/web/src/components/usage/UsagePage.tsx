@@ -35,6 +35,7 @@ import { usePrimarySettings } from "../../hooks/useSettings";
 import { resolveHour12 } from "../../timestampFormat";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentPresentations } from "../../state/presentation";
+import { refreshAntigravityUsageStatus } from "../../state/antigravityUsage";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../../state/server";
 import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { isModelPickerOpen } from "../../modelPickerVisibility";
@@ -77,7 +78,12 @@ import {
   WorkspaceBreadcrumbText,
 } from "../WorkspaceBreadcrumb";
 import { WorkspacePageContainer } from "../WorkspacePageContainer";
-import { UsageLimitsSection } from "./UsageLimits";
+import { UsageAccessQuestion, type UsageAccessPrompt } from "./UsageAccessDialog";
+import {
+  hasNativeOfficialLimitsForProvider,
+  resolveAntigravityTargetInstance,
+  UsageLimitsSection,
+} from "./UsageLimits";
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
 import { UsageProviderChart } from "./UsageProviderChart";
 import { SpeedPremium, UsageModelDialog } from "./UsageModelDialog";
@@ -231,6 +237,15 @@ export function UsagePage() {
     reportFailure: false,
   });
 
+  const accessPrompts: UsageAccessPrompt[] = selectedEnvironments.flatMap((environment) =>
+    environment.accessRequests.map((request) => ({
+      environmentId: environment.environmentId,
+      environmentLabel: environment.label,
+      instanceId: request.instanceId,
+      driver: request.driver,
+    })),
+  );
+
   const canReadDiagnostics = selectedEnvironments.some(
     (environment) => environment.canReadDiagnostics,
   );
@@ -259,9 +274,25 @@ export function UsagePage() {
         Array.from(presentations, ([environmentId, presentation]) => {
           if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(environmentId)) return;
           if (presentation.connection.phase === "connected" && presentation.serverConfig !== null) {
+            if (!automatic && !hiddenProviders.has("antigravity")) {
+              refreshAntigravityUsageStatus(environmentId);
+              const providers =
+                presentationsWithProviders.get(environmentId)?.serverConfig?.providers ?? [];
+              const targetProvider = resolveAntigravityTargetInstance(providers);
+              if (
+                targetProvider !== undefined &&
+                !hasNativeOfficialLimitsForProvider(targetProvider)
+              ) {
+                refreshAntigravityUsageStatus(environmentId, targetProvider.instanceId);
+              }
+            }
             return refreshUsageLimits(
               environmentId,
-              () => refreshProviders({ environmentId, input: {} }),
+              () =>
+                refreshProviders({
+                  environmentId,
+                  input: { limitsOnly: true, fresh: !automatic },
+                }),
               automatic,
             );
           }
@@ -521,7 +552,9 @@ export function UsagePage() {
 
         <ScrollArea className="min-h-0 flex-1" observeContent>
           <WorkspacePageContainer width="wide">
-            {selectedEnvironments.length === 0 ? (
+            {accessPrompts.length > 0 ? (
+              <UsageAccessQuestion prompts={accessPrompts} />
+            ) : selectedEnvironments.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 {environments.length === 0
                   ? showingLimits

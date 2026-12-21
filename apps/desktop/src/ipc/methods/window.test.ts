@@ -33,12 +33,14 @@ import * as DesktopShellEnvironment from "../../shell/DesktopShellEnvironment.ts
 import * as DesktopManagedPolicy from "../../app/DesktopManagedPolicy.ts";
 import * as DesktopWslEnvironment from "../../wsl/DesktopWslEnvironment.ts";
 import * as ElectronDialog from "../../electron/ElectronDialog.ts";
+import * as ElectronShell from "../../electron/ElectronShell.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import {
   getLocalEnvironmentBootstraps,
   installRelayTelemetryEnabled,
+  openInFileManager,
   pickProjectFavicon,
   probeRemoteEditors,
   readMedia,
@@ -275,17 +277,21 @@ describe("installRelayTelemetryEnabled", () => {
       return { beforeDiscovery, afterDiscovery: ask() };
     }).pipe(Effect.scoped);
 
-  it.effect("reads the desktop host opt-out before returning the renderer policy", () =>
+  it.effect("defaults off and reads desktop host/login shell telemetry preference", () =>
     Effect.gen(function* () {
       assert.deepEqual(yield* relayTelemetryEnabled({ T3CODE_TELEMETRY_ENABLED: "false" }), {
         beforeDiscovery: false,
         afterDiscovery: false,
       });
-      // Undecided until the login shell is read, so the renderer asks again instead of opting out.
+      // Undecided until the login shell is read, then defaults off when unset.
       assert.deepEqual(yield* relayTelemetryEnabled({}), {
         beforeDiscovery: null,
-        afterDiscovery: true,
+        afterDiscovery: false,
       });
+      assert.deepEqual(
+        yield* relayTelemetryEnabled({}, undefined, { T3CODE_TELEMETRY_ENABLED: "true" }),
+        { beforeDiscovery: null, afterDiscovery: true },
+      );
       assert.deepEqual(
         yield* relayTelemetryEnabled({}, undefined, { T3CODE_TELEMETRY_ENABLED: "false" }),
         { beforeDiscovery: null, afterDiscovery: false },
@@ -303,11 +309,19 @@ describe("installRelayTelemetryEnabled", () => {
       const after = function* (...args: Parameters<typeof relayTelemetryEnabled>) {
         return (yield* relayTelemetryEnabled(...args)).afterDiscovery;
       };
-      assert.isFalse(yield* after({}, policy({ telemetry: false })));
-      assert.isTrue(yield* after({}, policy({ webhookTasks: false })));
+      assert.isFalse(
+        yield* after({ T3CODE_TELEMETRY_ENABLED: "true" }, policy({ telemetry: false })),
+      );
+      assert.isTrue(
+        yield* after({ T3CODE_TELEMETRY_ENABLED: "true" }, policy({ webhookTasks: false })),
+      );
+      assert.isFalse(yield* after({}, policy({ webhookTasks: false })));
       // A policy that cannot be read fails closed.
       assert.isFalse(
-        yield* after({}, new ManagedPolicyFileError({ path: "/test", reason: "bad JSON" })),
+        yield* after(
+          { T3CODE_TELEMETRY_ENABLED: "true" },
+          new ManagedPolicyFileError({ path: "/test", reason: "bad JSON" }),
+        ),
       );
     }),
   );
@@ -328,21 +342,32 @@ describe("readMedia", () => {
         return new Response(huge);
       });
       const main = {
+        isDestroyed: () => false,
         webContents: { id: 1, session: { fetch } },
       } as unknown as Electron.BrowserWindow;
+      const rooms = {
+        isDestroyed: () => false,
+        webContents: { id: 3, session: { fetch } },
+      } as unknown as Electron.BrowserWindow;
       const read = (url: string, senderId: number) =>
-        readMedia
-          .handler(url, { sender: { id: senderId } })
-          .pipe(
-            Effect.provide(
-              Layer.mock(ElectronWindow.ElectronWindow)({ main: Effect.succeedSome(main) }),
-            ),
-          );
+        readMedia.handler(url, { sender: { id: senderId } }).pipe(
+          Effect.provide(
+            Layer.mock(ElectronWindow.ElectronWindow)({
+              main: Effect.succeedSome(main),
+              trustedAppWindows: Effect.succeed([main, rooms]),
+            }),
+          ),
+        );
 
       assert.strictEqual(yield* read("https://example.com/a.png", 2), null);
       assert.strictEqual(yield* read("file:///etc/passwd", 1), null);
       assert.strictEqual(fetch.mock.calls.length, 0);
       assert.deepEqual(yield* read("https://example.com/small.png", 1), {
+        status: 200,
+        mimeType: "",
+        data: Buffer.from([1, 2]),
+      });
+      assert.deepEqual(yield* read("https://example.com/small.png", 3), {
         status: 200,
         mimeType: "",
         data: Buffer.from([1, 2]),
@@ -465,7 +490,10 @@ describe("syncHtmlFullscreen", () => {
         if (event === "leave-full-screen") leaveListeners.push(listener);
       },
     } as unknown as Electron.BrowserWindow;
-    const layer = Layer.mock(ElectronWindow.ElectronWindow)({ main: Effect.succeedSome(window) });
+    const layer = Layer.mock(ElectronWindow.ElectronWindow)({
+      main: Effect.succeedSome(window),
+      trustedAppWindows: Effect.succeed([window]),
+    });
     return { window, setFullScreen, finishExit, layer };
   };
   const fromMainRenderer = { sender: { id: 1 } };
@@ -647,5 +675,70 @@ describe("probeRemoteEditors PATH scan", () => {
         .map((entry) => reads.get(entry) ?? 0);
       assert.strictEqual(Math.max(...pathReads), platform === "win32" ? 1 : 0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("openInFileManager", () => {
+  it.effect("forwards authorized main-window requests to ElectronShell and rejects guests", () =>
+    Effect.gen(function* () {
+      const calls: Array<{ readonly path: string; readonly reveal?: boolean }> = [];
+      const mainWindow = {
+        isDestroyed: () => false,
+        webContents: { id: 42 },
+      } as unknown as Electron.BrowserWindow;
+      const roomsWindow = {
+        isDestroyed: () => false,
+        webContents: { id: 43 },
+      } as unknown as Electron.BrowserWindow;
+      const layer = Layer.mergeAll(
+        NodeServices.layer,
+        Layer.succeed(HostProcess.Platform, "win32"),
+        Layer.succeed(HostProcess.HomeDirectory, "C:\\Users\\alice"),
+        Layer.succeed(ElectronWindow.ElectronWindow, {
+          main: Effect.succeedSome(mainWindow),
+          trustedAppWindows: Effect.succeed([mainWindow, roomsWindow]),
+        } as unknown as ElectronWindow.ElectronWindow["Service"]),
+        Layer.succeed(ElectronShell.ElectronShell, {
+          openExternal: () => Effect.succeed(false),
+          openSystemSettings: () => Effect.succeed(false),
+          copyText: () => Effect.void,
+          openInFileManager: (input) =>
+            Effect.sync(() => {
+              calls.push(input);
+              return { ok: true } as const;
+            }),
+        }),
+      );
+
+      const unauthorized = yield* openInFileManager
+        .handler({ path: "C:\\Users\\alice\\repo" }, {
+          sender: { id: 99 },
+        } as Electron.IpcMainInvokeEvent)
+        .pipe(Effect.provide(layer));
+      assert.deepStrictEqual(unauthorized, {
+        ok: false,
+        code: "open-failed",
+        message: "Unauthorized renderer.",
+      });
+      assert.deepStrictEqual(calls, []);
+
+      const authorized = yield* openInFileManager
+        .handler({ path: "C:\\Users\\alice\\repo", reveal: true }, {
+          sender: { id: 42 },
+        } as Electron.IpcMainInvokeEvent)
+        .pipe(Effect.provide(layer));
+      assert.deepStrictEqual(authorized, { ok: true });
+
+      const authorizedFromRooms = yield* openInFileManager
+        .handler({ path: "C:\\Users\\alice\\repo", reveal: false }, {
+          sender: { id: 43 },
+        } as Electron.IpcMainInvokeEvent)
+        .pipe(Effect.provide(layer));
+      assert.deepStrictEqual(authorizedFromRooms, { ok: true });
+      assert.deepStrictEqual(calls, [
+        { path: "C:\\Users\\alice\\repo", reveal: true },
+        { path: "C:\\Users\\alice\\repo", reveal: false },
+      ]);
+    }),
   );
 });

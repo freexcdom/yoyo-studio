@@ -23,7 +23,9 @@ function editsText(event: KeyboardEvent) {
 function readTops(list: HTMLElement) {
   const tops = new Map<HTMLElement, number>();
   for (const child of list.children) {
-    if (child instanceof HTMLElement) tops.set(child, child.offsetTop);
+    if (child instanceof HTMLElement && !child.hasAttribute("data-sidebar-virtual-row")) {
+      tops.set(child, child.offsetTop);
+    }
   }
   return tops;
 }
@@ -34,10 +36,10 @@ function readTops(list: HTMLElement) {
  * to the neighbouring row. Call `update` after each commit that can move rows.
  * The list must be positioned so every direct child's offsetTop shares its origin.
  */
-export function createSidebarShiftGuard(list: HTMLElement) {
+export function createSidebarShiftGuard(list: HTMLElement, measureInitially = true) {
   const view = list.ownerDocument.defaultView;
-  let tops = readTops(list);
-  const movedAt = new WeakMap<Element, number>();
+  let tops = measureInitially ? readTops(list) : new Map<HTMLElement, number>();
+  let movedAt = new WeakMap<Element, number>();
   let lastInputAt = Number.NEGATIVE_INFINITY;
   // Pointers still down on a dropped press. Only their own release or cancel ends the drop, so
   // a key or another pointer meanwhile cannot hand that press's click to the row.
@@ -107,6 +109,13 @@ export function createSidebarShiftGuard(list: HTMLElement) {
   }
 
   return {
+    suspend() {
+      tops.clear();
+      movedAt = new WeakMap();
+    },
+    rebase(positions: ReadonlyMap<HTMLElement, { top: number }>) {
+      tops = new Map(Array.from(positions, ([row, position]) => [row, position.top]));
+    },
     update() {
       const next = readTops(list);
       const now = performance.now();

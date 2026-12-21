@@ -1,5 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentPresentation } from "@t3tools/client-runtime/connection";
+import type {
+  EnvironmentConnectionPresentation,
+  EnvironmentPresentation,
+} from "@t3tools/client-runtime/connection";
 import {
   createEnvironmentPresentationAtoms,
   createEnvironmentSummaryAtoms,
@@ -25,6 +28,10 @@ const EMPTY_ENVIRONMENT_PRESENTATION_ATOM = Atom.make<EnvironmentPresentation | 
   Atom.withLabel("web-environment-presentation:empty"),
 );
 
+const EMPTY_ENVIRONMENT_CONNECTION_ATOM = Atom.make<EnvironmentConnectionPresentation | null>(
+  null,
+).pipe(Atom.withLabel("web-environment-connection:empty"));
+
 export function useEnvironmentPresentation(environmentId: EnvironmentId | null) {
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const presentation = useAtomValue(
@@ -36,4 +43,14 @@ export function useEnvironmentPresentation(environmentId: EnvironmentId | null) 
     isReady: catalog.isReady,
     presentation,
   };
+}
+
+export function useEnvironmentConnection(environmentId: EnvironmentId | null) {
+  const isReady = useAtomValue(environmentCatalog.catalogValueAtom, (catalog) => catalog.isReady);
+  const connection = useAtomValue(
+    environmentId === null
+      ? EMPTY_ENVIRONMENT_CONNECTION_ATOM
+      : environmentPresentations.connectionAtom(environmentId),
+  );
+  return { isReady, connection };
 }

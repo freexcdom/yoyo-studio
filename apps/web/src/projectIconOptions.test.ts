@@ -6,10 +6,10 @@ import { filterProjectIconNames, firstEmoji, isValidProjectMonogram } from "./pr
 describe("projectIconOptions", () => {
   it("resolves every offered icon name, including saved legacy spellings", () => {
     for (const name of filterProjectIconNames("")) expect(lucideIconByName(name)).toBeDefined();
-    expect(lucideIconByName("layers-3")).toBe(Layers3);
-    expect(lucideIconByName("arrow-down-01")).toBe(ArrowDown01);
-    expect(lucideIconByName("arrow-down-0-1")).toBe(ArrowDown01);
-    expect(lucideIconByName("alarm-check")).toBe(AlarmClockCheck);
+    expect(lucideIconByName("layers-3")?.displayName).toBe(Layers3.displayName);
+    expect(lucideIconByName("arrow-down-01")?.displayName).toBe(ArrowDown01.displayName);
+    expect(lucideIconByName("arrow-down-0-1")).toBe(lucideIconByName("arrow-down-01"));
+    expect(lucideIconByName("alarm-check")?.displayName).toBe(AlarmClockCheck.displayName);
     expect(lucideIconByName("create-lucide-icon")).toBeUndefined();
   });
 

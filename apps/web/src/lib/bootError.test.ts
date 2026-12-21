@@ -4,6 +4,10 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   type BootErrorEnvironment,
   buildErrorReport,
+  resolveBootErrorChannel,
+  resolveBootErrorDownloadUrl,
+  resolveBootErrorIssueUrl,
+  resolveBootErrorReleaseRepository,
   resolveTriageCommand,
   updateActionFor,
 } from "./bootError";
@@ -129,5 +133,29 @@ describe("updateActionFor", () => {
       expect(updateActionFor(state(status))).toBeNull();
     }
     expect(updateActionFor(undefined)).toBeNull();
+  });
+});
+
+describe("boot error fork release links", () => {
+  it("defaults download and issue URLs to the fork repository and preserves nightly channel filtering", () => {
+    expect(resolveBootErrorReleaseRepository(undefined)).toBe("freexcdom/yoyo-t3-mod");
+    expect(resolveBootErrorReleaseRepository("invalid repo")).toBe("freexcdom/yoyo-t3-mod");
+    expect(resolveBootErrorChannel("0.1.12", "")).toBe("stable");
+    expect(resolveBootErrorChannel("0.1.12-nightly.20261129.1", "")).toBe("nightly");
+    expect(resolveBootErrorDownloadUrl(undefined, "stable")).toBe(
+      "https://github.com/freexcdom/yoyo-t3-mod/releases/latest",
+    );
+    expect(resolveBootErrorDownloadUrl(undefined, "nightly")).toBe(
+      "https://github.com/freexcdom/yoyo-t3-mod/releases?q=nightly",
+    );
+    expect(resolveBootErrorIssueUrl(undefined)).toBe(
+      "https://github.com/freexcdom/yoyo-t3-mod/issues/new",
+    );
+    expect(resolveBootErrorDownloadUrl("custom-org/yoyo-studio", "stable")).toBe(
+      "https://github.com/custom-org/yoyo-studio/releases/latest",
+    );
+    expect(resolveBootErrorDownloadUrl("custom-org/yoyo-studio", "nightly")).toBe(
+      "https://github.com/custom-org/yoyo-studio/releases?q=nightly",
+    );
   });
 });

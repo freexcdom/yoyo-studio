@@ -8,13 +8,123 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { poolSources, resolveThreadDetailsLimits } from "./ThreadDetailsUsage.logic";
+import {
+  poolSources,
+  resolveThreadDetailsCredits,
+  resolveThreadDetailsLimits,
+} from "./ThreadDetailsUsage.logic";
 
 const now = Date.parse("2026-10-30T12:00:00.000Z");
 const checkedAt = "2026-10-30T11:59:00.000Z";
 const claude = ProviderDriverKind.make("claudeAgent");
 const codex = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("claudeAgent");
+
+describe("thread details credit rows", () => {
+  it("uses the newest readable Codex balance per login and workspace", () => {
+    const google = {
+      ...claudeInstance(limitsAt(73)),
+      driver: ProviderDriverKind.make("antigravity"),
+    };
+    const primary = {
+      ...claudeInstance(limitsAt(100)),
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: codex,
+      auth: { status: "authenticated", email: "SAME@example.com", workspaceId: "personal" },
+      usageLimits: {
+        ...limitsAt(100),
+        credits: { hasCredits: true, unlimited: false, balance: "44281" },
+      },
+    } satisfies ServerProvider;
+    const latest = {
+      ...primary,
+      instanceId: ProviderInstanceId.make("codex-latest"),
+      auth: { ...primary.auth, email: "same@example.com" },
+      usageLimits: {
+        ...primary.usageLimits,
+        checkedAt: "2026-10-30T12:00:00.000Z",
+        credits: { ...primary.usageLimits.credits, balance: "44280" },
+      },
+    };
+    const work = {
+      ...latest,
+      instanceId: ProviderInstanceId.make("codex-work"),
+      auth: { ...latest.auth, workspaceId: "work" },
+    };
+    const signedOut = {
+      ...latest,
+      instanceId: ProviderInstanceId.make("codex-signed-out"),
+      auth: { ...latest.auth, status: "unauthenticated" as const },
+    };
+    const unavailable = {
+      ...latest,
+      instanceId: ProviderInstanceId.make("codex-unavailable"),
+      usageLimits: {
+        ...latest.usageLimits,
+        checkedAt,
+        unavailable: { reason: "probeFailed" as const },
+      },
+    };
+    const providers = [google, primary, work, signedOut, unavailable, latest];
+    expect(resolveThreadDetailsCredits(primary.instanceId, providers)).toEqual([
+      { instanceId: latest.instanceId, credits: latest.usageLimits.credits, own: true },
+    ]);
+    expect(resolveThreadDetailsCredits(google.instanceId, providers)).toEqual([
+      { instanceId: latest.instanceId, credits: latest.usageLimits.credits, own: false },
+      { instanceId: work.instanceId, credits: work.usageLimits.credits, own: false },
+    ]);
+    expect(
+      resolveThreadDetailsCredits(google.instanceId, [google, unavailable, signedOut]),
+    ).toEqual([]);
+  });
+
+  it.each([
+    { credits: { hasCredits: true, unlimited: false, balance: "123" }, expected: ["123"] },
+    { credits: { hasCredits: false, unlimited: false, balance: "0" }, expected: [] },
+    { credits: { hasCredits: false, unlimited: false, balance: null }, expected: [] },
+    { needsUsageAccess: true as const, expected: [] },
+    { unavailable: { reason: "probeFailed" as const }, expected: [] },
+    {
+      windows: limitsAt(99).windows,
+      creditsUnavailableAt: "2026-10-30T10:02:00.000Z",
+      expected: [],
+    },
+  ])("does not backfill an older alias balance %j", ({ expected, ...reading }) => {
+    const primary = {
+      ...claudeInstance(limitsAt(100)),
+      driver: codex,
+      instanceId: ProviderInstanceId.make("codex"),
+      auth: { status: "authenticated", email: "same@example.com", workspaceId: "personal" },
+      usageLimits: {
+        ...limitsAt(99),
+        checkedAt: "2026-10-30T10:03:00.000Z",
+        credits: {
+          checkedAt: "2026-10-30T10:00:00.000Z",
+          hasCredits: true,
+          unlimited: false,
+          balance: "44281",
+        },
+      },
+    } satisfies ServerProvider;
+    const alias = {
+      ...primary,
+      instanceId: ProviderInstanceId.make("codex-alias"),
+      usageLimits: { checkedAt: "2026-10-30T10:02:00.000Z", windows: [], ...reading },
+    };
+    const gemini = {
+      ...claudeInstance(limitsAt(73)),
+      driver: ProviderDriverKind.make("antigravity"),
+    };
+    const providers = [gemini, alias, primary];
+    for (const selected of [primary, gemini]) {
+      expect(
+        resolveThreadDetailsCredits(selected.instanceId, providers).map(
+          ({ credits }) => credits?.balance,
+        ),
+      ).toEqual(expected);
+    }
+  });
+});
 
 function limitsAt(usedPercent: number): ServerProviderUsageLimits {
   return {
@@ -143,5 +253,83 @@ describe("resolveThreadDetailsLimits", () => {
       kind: "pool",
       rows: [{ label: "Session", left: 70, accounts: 1, from: { hubs: ["Hub"], signedIn: false } }],
     });
+  });
+
+  it("groups Antigravity windows by model family including on the duplicate-login fallbackOwn branch", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const primaryId = ProviderInstanceId.make("antigravity-primary");
+    const duplicateId = ProviderInstanceId.make("antigravity-duplicate");
+    const interleaved: ServerProviderUsageLimits = {
+      checkedAt,
+      windows: [
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          label: "Gemini Models · Weekly",
+          usedPercent: 40,
+          windowDurationMins: 10_080,
+        },
+        {
+          id: "3p-5h",
+          kind: "session",
+          label: "Claude and GPT models · 5-hour",
+          usedPercent: 20,
+          windowDurationMins: 300,
+        },
+        {
+          id: "gemini-5h",
+          kind: "session",
+          label: "Gemini Models · 5-hour",
+          usedPercent: 10,
+          windowDurationMins: 300,
+        },
+        {
+          id: "3p-weekly",
+          kind: "weekly",
+          label: "Claude and GPT models · Weekly",
+          usedPercent: 60,
+          windowDurationMins: 10_080,
+        },
+      ],
+    };
+    const makeAgy = (id: ProviderInstanceId): ServerProvider => ({
+      instanceId: id,
+      driver: antigravity,
+      enabled: true,
+      installed: true,
+      version: "1.5.22",
+      status: "ready",
+      auth: { status: "authenticated", email: "shared@example.com" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: interleaved,
+    });
+    const providers = [makeAgy(primaryId), makeAgy(duplicateId)];
+
+    const primaryResult = resolveThreadDetailsLimits(primaryId, null, providers, [], now);
+    expect(primaryResult?.kind).toBe("instance");
+    if (primaryResult?.kind === "instance") {
+      expect(primaryResult.limits.windows.map((window) => window.id)).toEqual([
+        "gemini-5h",
+        "gemini-weekly",
+        "3p-5h",
+        "3p-weekly",
+      ]);
+    }
+
+    // Both instances share the same login email, so collectProviderUsageLimits keeps only primaryId
+    // and duplicateId exercises the fallbackOwn sorting branch.
+    const duplicateResult = resolveThreadDetailsLimits(duplicateId, null, providers, [], now);
+    expect(duplicateResult?.kind).toBe("instance");
+    if (duplicateResult?.kind === "instance") {
+      expect(duplicateResult.limits.windows.map((window) => window.id)).toEqual([
+        "gemini-5h",
+        "gemini-weekly",
+        "3p-5h",
+        "3p-weekly",
+      ]);
+    }
   });
 });

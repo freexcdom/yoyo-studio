@@ -1,4 +1,8 @@
-import type { ProviderUserInputAnswers, UserInputAttachments } from "@t3tools/contracts";
+import {
+  isNotedUserInputAnswer,
+  type ProviderUserInputAnswers,
+  type UserInputAttachments,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -57,11 +61,16 @@ export const appendUserInputAttachmentPaths = Effect.fn("appendUserInputAttachme
       const text = references.join("\n");
       answers.set(
         questionId,
-        Array.isArray(answer)
-          ? [...answer, text]
-          : typeof answer === "string" && answer.length > 0
-            ? `${answer}\n\n${text}`
-            : text,
+        isNotedUserInputAnswer(answer)
+          ? {
+              selectedOptionValues: answer.selectedOptionValues,
+              optionNote: answer.optionNote.length > 0 ? `${answer.optionNote}\n\n${text}` : text,
+            }
+          : Array.isArray(answer)
+            ? [...answer, text]
+            : typeof answer === "string" && answer.length > 0
+              ? `${answer}\n\n${text}`
+              : text,
       );
     }
     return Object.fromEntries(answers);

@@ -16,24 +16,53 @@ export interface VcsStatusRevalidationTarget {
  */
 export function createVcsStatusRevalidationAtomFamily<R>(input: {
   readonly refreshStatus: AtomCommand<
-    { readonly environmentId: EnvironmentId; readonly input: { readonly cwd: string } },
+    {
+      readonly environmentId: EnvironmentId;
+      readonly input: { readonly cwd: string; readonly passive?: boolean };
+    },
     R,
     unknown
   >;
   readonly connected?: (environmentId: EnvironmentId) => Atom.Atom<boolean>;
   readonly subscribeWake?: (wake: () => void) => () => void;
   readonly wakeDebounceMs?: number;
+  readonly wakeFallback?: {
+    readonly shouldRefresh: (
+      registry: AtomRegistry.AtomRegistry,
+      target: VcsStatusRevalidationTarget,
+    ) => boolean;
+    readonly intervalMs: number;
+  };
   readonly onRefreshed?: (result: AtomCommandResult<R, unknown>) => void;
 }) {
+  const pending = new Set<() => Promise<void>>();
+  let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+  let runningFallback = false;
+  const scheduleFallback = () => {
+    if (fallbackTimer !== undefined || runningFallback || pending.size === 0) return;
+    fallbackTimer = setTimeout(() => {
+      fallbackTimer = undefined;
+      const next = pending.values().next().value;
+      if (next === undefined) return;
+      runningFallback = true;
+      const complete = () => {
+        pending.delete(next);
+        runningFallback = false;
+        scheduleFallback();
+      };
+      void next().then(complete, complete);
+    }, input.wakeFallback?.intervalMs ?? 0);
+  };
+
   const family = Atom.family((target: VcsStatusRevalidationTarget) => {
     const { environmentId, cwd } = target;
     const key = `${environmentId}:${cwd}`;
 
-    const refresh = async (registry: AtomRegistry.AtomRegistry) => {
+    const refresh = async (registry: AtomRegistry.AtomRegistry, passive = false) => {
       const result = await runAtomCommand(
         registry,
         input.refreshStatus,
-        { environmentId, input: { cwd } },
+        { environmentId, input: { cwd, ...(passive ? { passive: true } : {}) } },
         { reportFailure: false },
       );
       input.onRefreshed?.(result);
@@ -43,16 +72,30 @@ export function createVcsStatusRevalidationAtomFamily<R>(input: {
       const subscribeWake = input.subscribeWake;
       if (subscribeWake === undefined) return;
       const registry = get.registry;
+      const fallback = input.wakeFallback;
+      const refreshFallback = async () => {
+        if (fallback?.shouldRefresh(registry, target)) await refresh(registry, true);
+      };
       let timer: ReturnType<typeof setTimeout> | undefined;
       const unsubscribe = subscribeWake(() => {
         if (timer !== undefined) clearTimeout(timer);
         timer = setTimeout(() => {
           timer = undefined;
-          void refresh(registry);
+          if (fallback === undefined) {
+            void refresh(registry, true);
+          } else if (fallback.shouldRefresh(registry, target)) {
+            pending.add(refreshFallback);
+            scheduleFallback();
+          }
         }, input.wakeDebounceMs ?? 0);
       });
       get.addFinalizer(() => {
         if (timer !== undefined) clearTimeout(timer);
+        pending.delete(refreshFallback);
+        if (pending.size === 0 && fallbackTimer !== undefined) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = undefined;
+        }
         unsubscribe();
       });
     }).pipe(Atom.withLabel(`vcs-status-revalidation:wake:${key}`));

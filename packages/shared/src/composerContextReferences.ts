@@ -1,3 +1,6 @@
+import type { Nodes } from "mdast";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import {
   COMPOSER_CONTEXT_LABEL_MAX_CHARS,
   type ComposerContextId,
@@ -11,6 +14,7 @@ import {
 } from "@t3tools/contracts";
 
 import { expandAssistantCitationsForProvider } from "./assistantCitations.ts";
+import { stripReplyStyleInstruction } from "./replyStyle.ts";
 import { replaceThreadLinks, threadLinkCandidates } from "./threadLinks.ts";
 
 const CONTEXT_PROTOCOL = "t3-context:";
@@ -155,6 +159,33 @@ export interface ComposerContextReferenceOccurrence {
   end: number;
 }
 
+const displayMarkdownParser = unified().use(remarkParse);
+
+export function markdownLinkExclusionRanges(markdown: string) {
+  const ranges: Array<{ start: number; end: number }> = [];
+  const sourceOffset = markdown.startsWith("\uFEFF") ? 1 : 0;
+  const visit = (node: Nodes) => {
+    if (
+      node.type === "code" ||
+      node.type === "inlineCode" ||
+      node.type === "link" ||
+      node.type === "linkReference" ||
+      node.type === "image" ||
+      node.type === "imageReference"
+    ) {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (start !== undefined && end !== undefined) {
+        ranges.push({ start: start + sourceOffset, end: end + sourceOffset });
+      }
+    } else if ("children" in node) {
+      node.children.forEach(visit);
+    }
+  };
+  visit(displayMarkdownParser.parse(markdown));
+  return ranges;
+}
+
 export function collectComposerContextReferences(
   text: string,
 ): ComposerContextReferenceOccurrence[] {
@@ -178,15 +209,20 @@ export function collectComposerContextReferences(
 export const ATTACHMENT_ONLY_BOOTSTRAP_PROMPT =
   "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
 
-/** Claude's ultrathink effort sends the prompt as `Ultrathink:\n<prompt>`. */
-export function isAttachmentOnlyBootstrapPrompt(text: string): boolean {
+function isBareAttachmentOnlyBootstrapPrompt(text: string): boolean {
   return text.replace(/^Ultrathink:\s*/i, "") === ATTACHMENT_ONLY_BOOTSTRAP_PROMPT;
 }
 
+/** Claude's ultrathink effort sends the prompt as `Ultrathink:\n<prompt>`. */
+export function isAttachmentOnlyBootstrapPrompt(text: string): boolean {
+  return isBareAttachmentOnlyBootstrapPrompt(stripReplyStyleInstruction(text));
+}
+
 export function stripAttachmentOnlyBootstrapPrompt(text: string): string {
-  return isAttachmentOnlyBootstrapPrompt(text)
-    ? text.slice(0, -ATTACHMENT_ONLY_BOOTSTRAP_PROMPT.length).trimEnd()
-    : text;
+  const withoutReplyStyle = stripReplyStyleInstruction(text);
+  return isBareAttachmentOnlyBootstrapPrompt(withoutReplyStyle)
+    ? withoutReplyStyle.slice(0, -ATTACHMENT_ONLY_BOOTSTRAP_PROMPT.length).trimEnd()
+    : withoutReplyStyle;
 }
 
 export function restoreAttachmentOnlyBootstrapPrompt(

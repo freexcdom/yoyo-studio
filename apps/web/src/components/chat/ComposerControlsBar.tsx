@@ -6,12 +6,14 @@ import { useGT, useMessages } from "gt-react";
 import { CircleAlertIcon } from "lucide-react";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { ComposerControl } from "./ComposerControl";
+import { ReplyStyleToolbarPicker } from "./ReplyStylePicker";
 import {
   ComposerFooterModeControls,
   ComposerModelPicker,
   type RuntimeModeOption,
 } from "./ComposerFooterControls";
 import {
+  type CodexBoostTier,
   type EnvironmentId,
   type ModelSelection,
   type ProviderDriverKind,
@@ -21,6 +23,7 @@ import {
 } from "@t3tools/contracts";
 import type { EffortDisplay } from "@t3tools/contracts/settings";
 import { cn } from "~/lib/utils";
+import { useCodexBoostState } from "../usage/CodexBoostControls";
 import { resolveComposerTraitsInput } from "./composerProviderState";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -148,6 +151,10 @@ export function ComposerControlsBar(props: {
   const controlSize = composerControlsCollapsed ? "xs" : "sm";
   const gt = useGT();
   const m = useMessages();
+  const { active: codexBoostActiveForEnv, tier: codexBoostTierForEnv } =
+    useCodexBoostState(environmentId);
+  const codexBoostOverrideTier: CodexBoostTier | null =
+    selectedProvider === "codex" && codexBoostActiveForEnv ? codexBoostTierForEnv : null;
   const applyThreadModelPick = useApplyThreadModelPick();
   const applyRouteThreadModelPick = useStableCallback(() => applyThreadModelPick(routeThreadRef));
   const traitsInput = resolveComposerTraitsInput({
@@ -228,6 +235,7 @@ export function ComposerControlsBar(props: {
       footer={
         <ComposerPickerFooter
           traits={traitsInput}
+          codexBoostTier={codexBoostOverrideTier}
           runtimeMode={compatibleRuntimeMode}
           runtimeModeOptions={compatibleRuntimeModeOptions}
           onRuntimeModeChange={handleRuntimeModeChange}
@@ -266,6 +274,12 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
+      <ReplyStyleToolbarPicker
+        variant="composer"
+        size={controlSize}
+        hidden={composerControlsHidden}
+        disabled={isSendBusy}
+      />
 
       <>
         {restingBlockDefs.map((def, index) => {

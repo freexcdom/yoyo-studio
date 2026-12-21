@@ -9,7 +9,9 @@ import { Badge } from "../ui/badge";
 import { Kbd } from "../ui/kbd";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { cn } from "~/lib/utils";
+import type { ModelQuotaBadge } from "~/lib/modelQuotaBadge";
 import { modelPickerModelKey } from "./modelPickerKeys";
+import { ModelQuotaPill } from "./ModelQuotaBadge";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
 export const ModelListRow = memo(function ModelListRow(props: {
@@ -31,6 +33,8 @@ export const ModelListRow = memo(function ModelListRow(props: {
   showInstanceBadge: boolean;
   showNewBadge?: boolean;
   unavailable?: boolean;
+  quotaBadge?: ModelQuotaBadge | null;
+  quotaNow?: number;
   jumpLabel?: string | null;
   disabledReason?: string | null;
   onToggleFavorite: (instanceId: ProviderInstanceId, slug: string) => void;
@@ -103,6 +107,12 @@ export const ModelListRow = memo(function ModelListRow(props: {
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
+        {props.quotaBadge ? (
+          <ModelQuotaPill
+            badge={props.quotaBadge}
+            {...(props.quotaNow !== undefined ? { now: props.quotaNow } : {})}
+          />
+        ) : null}
         <Tooltip>
           <TooltipTrigger
             render={

@@ -1,4 +1,9 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
+import {
+  markSnapshotDisallowModelRetention,
+  readSnapshotCustomModelFallbackCapabilities,
+  tagSnapshotCustomModelFallbackCapabilities,
+} from "@t3tools/provider-core/server/driver";
 import { pipe } from "effect/Function";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -137,7 +142,7 @@ export const codexRoutesSpendNativeQuota = (
   account.requiresOpenaiAuth && account.account?.type !== "apiKey" && routesToNativeOpenai(config);
 
 const CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER = "2 seconds" as const;
-const CODEX_CATALOG_REFRESH_TIMEOUT_MS = 3_000;
+export const CODEX_CATALOG_REFRESH_TIMEOUT_MS = 10_000;
 const CODEX_CONFIG_PROBE_TIMEOUT_MS = 3_000;
 const CODEX_CATALOG_REFRESH_POLL = "100 millis" as const;
 const CODEX_CLIENT_NAME = "T3 Code";
@@ -161,6 +166,12 @@ export interface CodexAppServerProviderSnapshot {
   readonly rateLimits?: CodexRateLimitsProbe;
   readonly version: string | undefined;
   readonly models: ReadonlyArray<ServerProviderModel> | undefined;
+  /** First built-in model's raw capabilities before gpt-6* default overrides, for custom aliases. */
+  readonly customModelFallbackCapabilities?: ModelCapabilities | null | undefined;
+  /** True when ChatGPT catalog refresh polling timed out and models may reflect a stale cache. */
+  readonly catalogRefreshTimedOut?: boolean | undefined;
+  /** True when config/read failed or timed out so the active routing endpoint could not be verified. */
+  readonly configReadFailed?: boolean | undefined;
   readonly serviceTier?: string | undefined;
   /** Undefined when `config/read` failed, so T3 cannot know Codex's default program. */
   readonly daybreakEnabled?: boolean | undefined;
@@ -249,16 +260,37 @@ function codexAccountEmail(account: CodexSchema.V2GetAccountResponse["account"])
   return account.email;
 }
 
-export function codexDefaultReasoningEffortOverride(model: string): "medium" | undefined {
-  return codexModelFamily(model) === "gpt-6-astra" ? "medium" : undefined;
+const CODEX_GPT6_MODEL_PATTERN = /^gpt-6(?:\.\d+)?(?:$|[-_])/i;
+
+function isCodexGpt6Model(model: string): boolean {
+  return CODEX_GPT6_MODEL_PATTERN.test(codexModelFamily(model).trim());
+}
+
+export function codexDefaultReasoningEffortOverride(model: string): "high" | undefined {
+  return isCodexGpt6Model(model) ? "high" : undefined;
+}
+
+export function codexDefaultServiceTierOverride(model: string): "default" | undefined {
+  return isCodexGpt6Model(model) ? DEFAULT_SERVICE_TIER_ID : undefined;
 }
 
 export function mapCodexModelCapabilities(
   model: CodexSchema.V2ModelListResponse__Model,
+  options?: { readonly applyDefaultOverrides?: boolean },
 ): ModelCapabilities {
+  const applyDefaultOverrides = options?.applyDefaultOverrides !== false;
+  const effortOverride = applyDefaultOverrides
+    ? codexDefaultReasoningEffortOverride(model.model)
+    : undefined;
+  const defaultReasoningEffort =
+    effortOverride !== undefined &&
+    model.supportedReasoningEfforts.some(
+      ({ reasoningEffort }) => reasoningEffort === effortOverride,
+    )
+      ? effortOverride
+      : model.defaultReasoningEffort;
   const reasoningOptions = model.supportedReasoningEfforts.map(({ reasoningEffort }) =>
-    reasoningEffort ===
-    (codexDefaultReasoningEffortOverride(model.model) ?? model.defaultReasoningEffort)
+    reasoningEffort === defaultReasoningEffort
       ? {
           id: reasoningEffort,
           label: reasoningEffortLabel(reasoningEffort),
@@ -283,7 +315,10 @@ export function mapCodexModelCapabilities(
   )
     ? model.defaultServiceTier
     : null;
-  const defaultServiceTier = catalogDefaultServiceTier ?? DEFAULT_SERVICE_TIER_ID;
+  const defaultServiceTier =
+    (applyDefaultOverrides ? codexDefaultServiceTierOverride(model.model) : undefined) ??
+    catalogDefaultServiceTier ??
+    DEFAULT_SERVICE_TIER_ID;
   const optionDescriptors: ProviderOptionDescriptor[] = [];
 
   if (reasoningOptions.length > 0) {
@@ -399,12 +434,15 @@ function mapCodexOptionDescriptors(
 function withConfiguredSelectDefault(
   models: ReadonlyArray<ServerProviderModel>,
   descriptorId: string,
-  pick: (options: ReadonlyArray<{ readonly id: string }>) => string | undefined,
+  pick: (
+    options: ReadonlyArray<{ readonly id: string }>,
+    model: ServerProviderModel,
+  ) => string | undefined,
 ): ReadonlyArray<ServerProviderModel> {
-  return mapCodexOptionDescriptors(models, (descriptors) =>
+  return mapCodexOptionDescriptors(models, (descriptors, model) =>
     descriptors.map((descriptor) => {
       if (descriptor.id !== descriptorId || descriptor.type !== "select") return descriptor;
-      const value = pick(descriptor.options);
+      const value = pick(descriptor.options, model);
       if (!value) return descriptor;
       return {
         ...descriptor,
@@ -422,15 +460,15 @@ function applyConfiguredCodexServiceTier(
   serviceTier: string | undefined,
 ): ReadonlyArray<ServerProviderModel> {
   if (!serviceTier) return models;
-  return withConfiguredSelectDefault(
-    models,
-    "serviceTier",
-    (options) =>
-      options.find(
-        (option) =>
-          option.id === serviceTier || (serviceTier === "fast" && option.id === "priority"),
-      )?.id,
-  );
+  return withConfiguredSelectDefault(models, "serviceTier", (options, model) => {
+    // Keep built-in gpt-6* models starting at Standard even if ~/.codex/config.toml sets priority/fast.
+    if (!model.isCustom && codexDefaultServiceTierOverride(model.slug) !== undefined) {
+      return undefined;
+    }
+    return options.find(
+      (option) => option.id === serviceTier || (serviceTier === "fast" && option.id === "priority"),
+    )?.id;
+  });
 }
 
 /** Mirrors Codex: `daybreak = true` prefers a Daybreak program, Blue before Red. */
@@ -466,16 +504,51 @@ function applyConfiguredCodexCyberAccess(
   );
 }
 
+function stripForcedCodexDefaultOverrides(model: ServerProviderModel): ModelCapabilities | null {
+  const caps = model.capabilities;
+  if (!caps) return null;
+  if (
+    codexDefaultReasoningEffortOverride(model.slug) === undefined &&
+    codexDefaultServiceTierOverride(model.slug) === undefined
+  ) {
+    return caps;
+  }
+  const descriptors = caps.optionDescriptors;
+  if (!descriptors) return caps;
+  return createModelCapabilities({
+    optionDescriptors: descriptors.map((descriptor) => {
+      if (
+        descriptor.type === "select" &&
+        (descriptor.id === "reasoningEffort" || descriptor.id === "serviceTier")
+      ) {
+        const { currentValue: _currentValue, ...rest } = descriptor;
+        return {
+          ...rest,
+          options: descriptor.options.map(({ isDefault: _isDefault, ...option }) => option),
+        };
+      }
+      return descriptor;
+    }),
+  });
+}
+
 /**
  * Codex has no static default capability set, so a bare custom slug borrows
- * the first built-in's descriptors; an entry with its own capabilities keeps
- * them.
+ * the first built-in's raw descriptors (without gpt-6* default overrides);
+ * an entry with its own capabilities keeps them.
  */
 function appendCustomCodexModels(
   models: ReadonlyArray<ServerProviderModel>,
   customModels: ReadonlyArray<CustomModelSetting>,
+  customModelFallbackCapabilities?: ModelCapabilities | null,
 ): ReadonlyArray<ServerProviderModel> {
-  const fallbackCapabilities = models.find((model) => model.capabilities)?.capabilities ?? null;
+  const fallbackCapabilities =
+    customModelFallbackCapabilities !== undefined
+      ? customModelFallbackCapabilities
+      : (() => {
+          const firstWithCaps = models.find((model) => model.capabilities);
+          return firstWithCaps ? stripForcedCodexDefaultOverrides(firstWithCaps) : null;
+        })();
   return providerModelsFromSettings(models, customModels, fallbackCapabilities);
 }
 
@@ -515,10 +588,16 @@ function parseCodexSkillsListResponse(
   });
 }
 
+interface CodexModelListResult {
+  readonly models: ReadonlyArray<ServerProviderModel>;
+  readonly customModelFallbackCapabilities: ModelCapabilities | null;
+}
+
 const requestAllCodexModels = Effect.fn("requestAllCodexModels")(function* (
   client: CodexClient.CodexAppServerClient["Service"],
-) {
+): Effect.fn.Return<CodexModelListResult, CodexErrors.CodexAppServerError> {
   const models: ServerProviderModel[] = [];
+  let customModelFallbackCapabilities: ModelCapabilities | null = null;
   let cursor: string | null | undefined = undefined;
 
   do {
@@ -526,12 +605,95 @@ const requestAllCodexModels = Effect.fn("requestAllCodexModels")(function* (
       "model/list",
       cursor ? { cursor } : {},
     );
+    if (customModelFallbackCapabilities === null) {
+      const firstRaw = response.data[0];
+      if (firstRaw) {
+        customModelFallbackCapabilities = mapCodexModelCapabilities(firstRaw, {
+          applyDefaultOverrides: false,
+        });
+      }
+    }
     models.push(...parseCodexModelListResponse(response));
     cursor = response.nextCursor;
   } while (cursor);
 
-  return models;
+  return { models, customModelFallbackCapabilities };
 });
+
+/** Case-insensitive lookup for plain merged env objects (Windows can carry `codex_home`). */
+export function readEnvCaseInsensitive(
+  environment: NodeJS.ProcessEnv | undefined,
+  key: string,
+): string | undefined {
+  if (!environment) return undefined;
+  if (Object.hasOwn(environment, key)) return environment[key];
+  const lower = key.toLowerCase();
+  for (const [candidate, value] of Object.entries(environment)) {
+    if (candidate.toLowerCase() === lower) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+const WINDOWS_VERBATIM_PREFIX = "\\\\?\\";
+const WINDOWS_VERBATIM_UNC_PREFIX = /^\\\\\?\\unc\\/iu;
+
+function resolveCodexDirectoryPath(
+  rawPath: string,
+  homeDirectory: string,
+  path: Path.Path,
+): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.startsWith(WINDOWS_VERBATIM_PREFIX)) {
+    return trimmed;
+  }
+  return path.resolve(expandHomePath(trimmed, homeDirectory));
+}
+
+/**
+ * Resolves the directory where Codex app-server writes `models_cache.json`.
+ * Prefers the app-server's reported `initialize.codexHome`, falling back to explicit
+ * `homePath`, environment `CODEX_HOME` (case-insensitive), and finally `~/.codex`.
+ */
+export function resolveCodexModelsCacheHome(input: {
+  readonly initializeCodexHome?: string | undefined;
+  readonly homePath?: string | undefined;
+  readonly environment?: NodeJS.ProcessEnv | undefined;
+  readonly homeDirectory: string;
+  readonly path: Path.Path;
+}): string {
+  const fromInitialize = input.initializeCodexHome?.trim();
+  if (fromInitialize) {
+    return resolveCodexDirectoryPath(fromInitialize, input.homeDirectory, input.path);
+  }
+  const fromConfig = input.homePath?.trim();
+  if (fromConfig) {
+    return resolveCodexDirectoryPath(fromConfig, input.homeDirectory, input.path);
+  }
+  const fromEnv = readEnvCaseInsensitive(input.environment, "CODEX_HOME")?.trim();
+  if (fromEnv) {
+    return resolveCodexDirectoryPath(fromEnv, input.homeDirectory, input.path);
+  }
+  return input.path.join(input.homeDirectory, ".codex");
+}
+
+export function sameCodexHomePath(left: string, right: string, platform: NodeJS.Platform): boolean {
+  const normalize = (value: string) => {
+    const trimmed = value.trim();
+    if (platform !== "win32") {
+      return trimmed.replace(/\/+$/u, "");
+    }
+    const slashed = trimmed.replaceAll("/", "\\");
+    const canonical = WINDOWS_VERBATIM_UNC_PREFIX.test(slashed)
+      ? `\\\\${slashed.replace(WINDOWS_VERBATIM_UNC_PREFIX, "")}`
+      : slashed.startsWith(WINDOWS_VERBATIM_PREFIX)
+        ? slashed.slice(WINDOWS_VERBATIM_PREFIX.length)
+        : slashed;
+    return canonical.replace(/\\+$/u, "").toLowerCase();
+  };
+  return normalize(left) === normalize(right);
+}
 
 const decodeCodexModelsCacheStamp = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ fetched_at: Schema.String })),
@@ -564,6 +726,12 @@ const withCodexDiscoveryDeadline = Effect.fnUntraced(function* <A, E, R>(
   );
 });
 
+interface CodexChatGptModelsResult {
+  readonly models: ReadonlyArray<ServerProviderModel> | undefined;
+  readonly customModelFallbackCapabilities?: ModelCapabilities | null | undefined;
+  readonly catalogRefreshTimedOut: boolean;
+}
+
 /**
  * Every Codex client on the machine shares that file, and the backend tailors
  * the catalog to each client's originator: the plain CLI does not get Sol
@@ -574,18 +742,34 @@ const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(functio
   readonly client: CodexClient.CodexAppServerClient["Service"];
   readonly codexHome: string;
   readonly spawnedAtMs: number;
+  readonly initialFetchedAtMs?: number | undefined;
   readonly deadlineMs: number;
-}) {
-  const models = yield* withCodexDiscoveryDeadline(
+}): Effect.fn.Return<
+  CodexChatGptModelsResult,
+  CodexErrors.CodexAppServerError,
+  FileSystem.FileSystem | Path.Path
+> {
+  const initialResult = yield* withCodexDiscoveryDeadline(
     requestAllCodexModels(input.client),
     input.deadlineMs,
   );
-  if (models === undefined) return undefined;
+  if (initialResult === undefined) {
+    return { models: undefined, catalogRefreshTimedOut: false };
+  }
+  const initialFetchedAtMs = input.initialFetchedAtMs ?? Number.NaN;
+  // If the pre-spawn stamp is already >= spawnedAtMs (e.g. clock stepped backward), wait for it to change.
+  const isRefreshedStamp = (fetchedAtMs: number): boolean => {
+    if (!Number.isFinite(fetchedAtMs)) return false;
+    if (Number.isFinite(initialFetchedAtMs) && initialFetchedAtMs >= input.spawnedAtMs) {
+      return fetchedAtMs !== initialFetchedAtMs;
+    }
+    return fetchedAtMs >= input.spawnedAtMs;
+  };
   const refreshed = yield* withCodexDiscoveryDeadline(
     readCodexModelsCacheFetchedAt(input.codexHome).pipe(
       Effect.repeat({
         schedule: Schedule.spaced(CODEX_CATALOG_REFRESH_POLL),
-        until: (fetchedAtMs) => fetchedAtMs >= input.spawnedAtMs,
+        until: isRefreshedStamp,
       }),
     ),
     input.deadlineMs,
@@ -593,14 +777,42 @@ const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(functio
   );
   if (refreshed === undefined) {
     yield* Effect.logWarning(
-      "Codex did not refresh its model catalog in time; using the cached catalog.",
+      "Codex did not refresh its model catalog in time; checking live model list before falling back to cache.",
     );
-    return models;
+    const latestResult = yield* withCodexDiscoveryDeadline(
+      requestAllCodexModels(input.client),
+      input.deadlineMs,
+    ).pipe(
+      Effect.catch((error) =>
+        Effect.logDebug("Codex fallback model/list after catalog refresh timeout failed.", {
+          cause: error,
+        }).pipe(Effect.as(undefined)),
+      ),
+    );
+    const chosen = latestResult && latestResult.models.length > 0 ? latestResult : initialResult;
+    return {
+      models: chosen.models,
+      customModelFallbackCapabilities: chosen.customModelFallbackCapabilities,
+      catalogRefreshTimedOut: true,
+    };
   }
-  return (
-    (yield* withCodexDiscoveryDeadline(requestAllCodexModels(input.client), input.deadlineMs)) ??
-    models
+  const refreshedResult = yield* withCodexDiscoveryDeadline(
+    requestAllCodexModels(input.client),
+    input.deadlineMs,
+  ).pipe(
+    Effect.catch((error) =>
+      Effect.logDebug("Codex refreshed model/list failed; falling back to initial catalog.", {
+        cause: error,
+      }).pipe(Effect.as(undefined)),
+    ),
   );
+  const chosen =
+    refreshedResult && refreshedResult.models.length > 0 ? refreshedResult : initialResult;
+  return {
+    models: chosen.models,
+    customModelFallbackCapabilities: chosen.customModelFallbackCapabilities,
+    catalogRefreshTimedOut: refreshedResult === undefined || refreshedResult.models.length === 0,
+  };
 });
 
 /** Set originator at spawn; the pre-initialize refresh otherwise overwrites shared cache with plain-CLI models. */
@@ -628,14 +840,27 @@ const codexProcessEnvironment = Effect.fn("codexProcessEnvironment")(function* (
   readonly homePath?: string | undefined;
   readonly environment?: NodeJS.ProcessEnv | undefined;
 }) {
+  const homeDirectory = yield* HostProcess.HomeDirectory;
+  const trimmedHomePath = input.homePath?.trim();
+  const envCodexHome = readEnvCaseInsensitive(input.environment, "CODEX_HOME")?.trim();
   // Expand CODEX_HOME explicitly: spawn passes a literal ~ that Codex rejects.
-  const resolvedHomePath = input.homePath
-    ? expandHomePath(input.homePath, yield* HostProcess.HomeDirectory)
-    : undefined;
-  return {
-    ...codexAppServerEnvironment(input.environment),
-    ...(resolvedHomePath ? { CODEX_HOME: resolvedHomePath } : {}),
-  };
+  const resolvedHomePath = trimmedHomePath
+    ? expandHomePath(trimmedHomePath, homeDirectory)
+    : envCodexHome?.startsWith("~")
+      ? expandHomePath(envCodexHome, homeDirectory)
+      : undefined;
+  const baseEnv = codexAppServerEnvironment(input.environment);
+  if (!resolvedHomePath) {
+    return baseEnv;
+  }
+  const cleanedEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (key.toLowerCase() !== "codex_home") {
+      cleanedEnv[key] = value;
+    }
+  }
+  cleanedEnv.CODEX_HOME = resolvedHomePath;
+  return cleanedEnv;
 });
 
 export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(function* (input: {
@@ -735,6 +960,16 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   readonly environment?: NodeJS.ProcessEnv;
   readonly skipNativeUsage?: boolean;
 }) {
+  const path = yield* Path.Path;
+  const homeDirectory = yield* HostProcess.HomeDirectory;
+  const platform = yield* HostProcess.Platform;
+  const expectedCodexHome = resolveCodexModelsCacheHome({
+    homePath: input.homePath,
+    environment: input.environment,
+    homeDirectory,
+    path,
+  });
+  const preSpawnFetchedAtMs = yield* readCodexModelsCacheFetchedAt(expectedCodexHome);
   const spawnedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const processScope = yield* Scope.make();
@@ -766,19 +1001,39 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     } satisfies CodexAppServerProviderSnapshot;
   }
 
+  const resolvedCodexHome = resolveCodexModelsCacheHome({
+    initializeCodexHome: initialize.codexHome,
+    homePath: input.homePath,
+    environment: input.environment,
+    homeDirectory,
+    path,
+  });
+  const initialFetchedAtMs = sameCodexHomePath(expectedCodexHome, resolvedCodexHome, platform)
+    ? preSpawnFetchedAtMs
+    : Number.NaN;
+
   // Optional discovery must finish before the outer timeout can discard the account result.
   const deadlineMs = spawnedAtMs + input.probeTimeoutMs - CODEX_DISCOVERY_MARGIN_MS;
-  const [skillsResponse, models, { config, nativeUsage, rateLimits }] = yield* Effect.all(
+  const [skillsResponse, modelsResult, { config, nativeUsage, rateLimits }] = yield* Effect.all(
     [
       withCodexDiscoveryDeadline(client.request("skills/list", { cwds: [input.cwd] }), deadlineMs),
       accountResponse.account?.type === "chatgpt"
         ? requestCodexChatGptModels({
             client,
-            codexHome: initialize.codexHome,
+            codexHome: resolvedCodexHome,
             spawnedAtMs,
+            initialFetchedAtMs,
             deadlineMs,
           })
-        : withCodexDiscoveryDeadline(requestAllCodexModels(client), deadlineMs),
+        : withCodexDiscoveryDeadline(requestAllCodexModels(client), deadlineMs).pipe(
+            Effect.map((result): CodexChatGptModelsResult => ({
+              models: result?.models,
+              ...(result
+                ? { customModelFallbackCapabilities: result.customModelFallbackCapabilities }
+                : {}),
+              catalogRefreshTimedOut: false,
+            })),
+          ),
       // The shared catalog must exclude config from the server's launch project.
       withCodexDiscoveryDeadline(
         client.request("config/read", { includeLayers: false }),
@@ -815,7 +1070,12 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     nativeUsage,
     ...(rateLimits ? { rateLimits } : {}),
     version,
-    models,
+    models: modelsResult.models,
+    ...(modelsResult.customModelFallbackCapabilities !== undefined
+      ? { customModelFallbackCapabilities: modelsResult.customModelFallbackCapabilities }
+      : {}),
+    ...(modelsResult.catalogRefreshTimedOut ? { catalogRefreshTimedOut: true } : {}),
+    ...(config === undefined ? { configReadFailed: true } : {}),
     serviceTier: config?.service_tier ?? undefined,
     daybreakEnabled: config === undefined ? undefined : cyberAccess?.daybreak === true,
     // An unread config cannot rule out an API key with the programs turned off.
@@ -1009,6 +1269,111 @@ function accountProbeStatus(
   return { status: "ready", auth };
 }
 
+type PreviousCodexProviderSnapshot = Pick<
+  ServerProvider,
+  "enabled" | "installed" | "auth" | "models"
+>;
+
+const normalizeIdentityField = (value: string | undefined): string | undefined => {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+};
+
+const identityDiffers = (left: string | undefined, right: string | undefined): boolean =>
+  left !== undefined && right !== undefined && left !== right;
+
+function canRetainPreviousCodexModels(
+  previousSnapshot: PreviousCodexProviderSnapshot | undefined,
+  nextAuth: ServerProvider["auth"],
+): previousSnapshot is PreviousCodexProviderSnapshot {
+  if (
+    !previousSnapshot ||
+    !previousSnapshot.enabled ||
+    !previousSnapshot.installed ||
+    previousSnapshot.auth.status === "unauthenticated" ||
+    nextAuth.status === "unauthenticated"
+  ) {
+    return false;
+  }
+  if (nextAuth.status === "authenticated") {
+    // Once account/read succeeded, every account identifier (including present -> missing) must match.
+    if (previousSnapshot.auth.status !== "authenticated") {
+      return false;
+    }
+    if (
+      normalizeIdentityField(previousSnapshot.auth.email)?.toLowerCase() !==
+        normalizeIdentityField(nextAuth.email)?.toLowerCase() ||
+      normalizeIdentityField(previousSnapshot.auth.workspaceId) !==
+        normalizeIdentityField(nextAuth.workspaceId) ||
+      normalizeIdentityField(previousSnapshot.auth.type) !==
+        normalizeIdentityField(nextAuth.type) ||
+      normalizeIdentityField(previousSnapshot.auth.profileId) !==
+        normalizeIdentityField(nextAuth.profileId) ||
+      normalizeIdentityField(previousSnapshot.auth.endpoint) !==
+        normalizeIdentityField(nextAuth.endpoint)
+    ) {
+      return false;
+    }
+  } else if (
+    identityDiffers(
+      normalizeIdentityField(previousSnapshot.auth.email)?.toLowerCase(),
+      normalizeIdentityField(nextAuth.email)?.toLowerCase(),
+    ) ||
+    identityDiffers(
+      normalizeIdentityField(previousSnapshot.auth.workspaceId),
+      normalizeIdentityField(nextAuth.workspaceId),
+    ) ||
+    identityDiffers(
+      normalizeIdentityField(previousSnapshot.auth.type),
+      normalizeIdentityField(nextAuth.type),
+    ) ||
+    identityDiffers(
+      normalizeIdentityField(previousSnapshot.auth.profileId),
+      normalizeIdentityField(nextAuth.profileId),
+    ) ||
+    identityDiffers(
+      normalizeIdentityField(previousSnapshot.auth.endpoint),
+      normalizeIdentityField(nextAuth.endpoint),
+    )
+  ) {
+    return false;
+  }
+  return previousSnapshot.models.some((model) => !model.isCustom);
+}
+
+function retainCodexModelsOnTransientFailure(input: {
+  readonly codexSettings: CodexSettings;
+  readonly installed: boolean;
+  readonly nextAuth: ServerProvider["auth"];
+  readonly previousSnapshot: PreviousCodexProviderSnapshot | undefined;
+}): {
+  readonly models: ServerProvider["models"];
+  readonly customModelFallbackCapabilities: ModelCapabilities | null | undefined;
+} {
+  if (
+    !input.codexSettings.enabled ||
+    !input.installed ||
+    !canRetainPreviousCodexModels(input.previousSnapshot, input.nextAuth)
+  ) {
+    return {
+      models: emptyCodexModelsFromSettings(input.codexSettings),
+      customModelFallbackCapabilities: undefined,
+    };
+  }
+  const previousBuiltIn = input.previousSnapshot.models.filter((model) => !model.isCustom);
+  const customModelFallbackCapabilities = readSnapshotCustomModelFallbackCapabilities(
+    input.previousSnapshot,
+  );
+  return {
+    models: appendCustomCodexModels(
+      previousBuiltIn,
+      input.codexSettings.customModels,
+      customModelFallbackCapabilities,
+    ),
+    customModelFallbackCapabilities,
+  };
+}
+
 export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(function* (
   codexSettings: CodexSettings,
   probe: (input: {
@@ -1026,6 +1391,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   > = probeCodexAppServerProvider,
   environment?: NodeJS.ProcessEnv,
   managedAuth?: ServerProvider["auth"],
+  previousSnapshot?: PreviousCodexProviderSnapshot,
 ): Effect.fn.Return<
   ServerProviderDraft,
   ServerSettingsError,
@@ -1083,42 +1449,62 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
           environment: resolvedEnvironment,
         })
       : null;
-    return buildServerProvider({
-      presentation: CODEX_PRESENTATION,
-      enabled: codexSettings.enabled,
-      checkedAt,
-      models: emptyModels,
-      skills: [],
-      probe: {
-        installed,
-        version,
-        status: "error",
-        auth: { status: "unknown" },
-        message: installed
-          ? `Codex app-server provider probe failed: ${error.message}.`
-          : `Could not start Codex CLI (\`${codexSettings.binaryPath}\`). Check Settings → Providers → Codex → Binary path on the server.` +
-            (codexSettings.binaryPath === "codex"
-              ? " Installing ChatGPT or Codex desktop may not add codex to PATH."
-              : " Make sure the configured executable exists and can be run."),
-      },
+    const auth = { status: "unknown" as const };
+    const retained = retainCodexModelsOnTransientFailure({
+      codexSettings,
+      installed,
+      nextAuth: auth,
+      previousSnapshot,
     });
+    return tagSnapshotCustomModelFallbackCapabilities(
+      buildServerProvider({
+        presentation: CODEX_PRESENTATION,
+        enabled: codexSettings.enabled,
+        checkedAt,
+        models: retained.models,
+        skills: [],
+        probe: {
+          installed,
+          version,
+          status: "error",
+          auth,
+          message: installed
+            ? `Codex app-server provider probe failed: ${error.message}.`
+            : `Could not start Codex CLI (\`${codexSettings.binaryPath}\`). Check Settings → Providers → Codex → Binary path on the server.` +
+              (codexSettings.binaryPath === "codex"
+                ? " Installing ChatGPT or Codex desktop may not add codex to PATH."
+                : " Make sure the configured executable exists and can be run."),
+        },
+      }),
+      retained.customModelFallbackCapabilities,
+    );
   }
 
   if (Option.isNone(probeResult.success)) {
-    return buildServerProvider({
-      presentation: CODEX_PRESENTATION,
-      enabled: codexSettings.enabled,
-      checkedAt,
-      models: emptyModels,
-      skills: [],
-      probe: {
-        installed: true,
-        version: null,
-        status: "error",
-        auth: { status: "unknown" },
-        message: "Timed out while checking Codex app-server provider status.",
-      },
+    const auth = { status: "unknown" as const };
+    const retained = retainCodexModelsOnTransientFailure({
+      codexSettings,
+      installed: true,
+      nextAuth: auth,
+      previousSnapshot,
     });
+    return tagSnapshotCustomModelFallbackCapabilities(
+      buildServerProvider({
+        presentation: CODEX_PRESENTATION,
+        enabled: codexSettings.enabled,
+        checkedAt,
+        models: retained.models,
+        skills: [],
+        probe: {
+          installed: true,
+          version: null,
+          status: "error",
+          auth,
+          message: "Timed out while checking Codex app-server provider status.",
+        },
+      }),
+      retained.customModelFallbackCapabilities,
+    );
   }
 
   const snapshot = probeResult.success.value;
@@ -1148,12 +1534,49 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
             checkedAt,
           });
 
-  return buildServerProvider({
+  const nextAuth = snapshot.endpoint
+    ? { ...accountStatus.auth, endpoint: snapshot.endpoint }
+    : accountStatus.auth;
+  const routeVerified = snapshot.configReadFailed !== true;
+  const canRetainPrevious =
+    routeVerified && canRetainPreviousCodexModels(previousSnapshot, nextAuth);
+  const retainedCustomFallback = canRetainPrevious
+    ? readSnapshotCustomModelFallbackCapabilities(previousSnapshot)
+    : undefined;
+  const resolvedBuiltInModels: ReadonlyArray<ServerProviderModel> = (() => {
+    if (snapshot.models === undefined) {
+      return canRetainPrevious ? previousSnapshot.models.filter((model) => !model.isCustom) : [];
+    }
+    if (snapshot.catalogRefreshTimedOut === true && canRetainPrevious) {
+      const nextSlugs = new Set(snapshot.models.map((model) => model.slug));
+      const missingPrevious = previousSnapshot.models.filter(
+        (model) => !model.isCustom && !nextSlugs.has(model.slug),
+      );
+      return [...snapshot.models, ...missingPrevious];
+    }
+    return snapshot.models;
+  })();
+  const resolvedCustomModelFallback =
+    snapshot.models === undefined
+      ? retainedCustomFallback
+      : snapshot.catalogRefreshTimedOut === true && canRetainPrevious
+        ? (retainedCustomFallback ?? snapshot.customModelFallbackCapabilities)
+        : snapshot.customModelFallbackCapabilities !== undefined
+          ? snapshot.customModelFallbackCapabilities
+          : snapshot.models.length === 0
+            ? retainedCustomFallback
+            : undefined;
+
+  const draft = buildServerProvider({
     presentation: CODEX_PRESENTATION,
     enabled: codexSettings.enabled,
     checkedAt,
     models: pipe(
-      appendCustomCodexModels(snapshot.models ?? [], codexSettings.customModels),
+      appendCustomCodexModels(
+        resolvedBuiltInModels,
+        codexSettings.customModels,
+        resolvedCustomModelFallback,
+      ),
       applyPreferredCodexDefaultModel,
       (models) => applyConfiguredCodexServiceTier(models, snapshot.serviceTier),
       (models) => applyConfiguredCodexCyberAccess(models, snapshot),
@@ -1176,9 +1599,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       installed: true,
       version: snapshot.version ?? null,
       status: snapshot.models === undefined ? "warning" : accountStatus.status,
-      auth: snapshot.endpoint
-        ? { ...accountStatus.auth, endpoint: snapshot.endpoint }
-        : accountStatus.auth,
+      auth: nextAuth,
       ...(accountStatus.message
         ? { message: accountStatus.message }
         : snapshot.models === undefined
@@ -1187,6 +1608,16 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       ...(managedAuth ? {} : { usageLimits }),
     },
   });
+  if (routeVerified) {
+    return tagSnapshotCustomModelFallbackCapabilities(draft, resolvedCustomModelFallback);
+  }
+  return markSnapshotDisallowModelRetention(draft);
 });
+
+// Each probe starts an app-server. Turns, auth watches, and explicit refreshes
+// keep healthy and signed-out snapshots current.
+export const shouldRefreshCodexProviderOnInterval = (snapshot: ServerProvider): boolean =>
+  snapshot.auth.status !== "unauthenticated" &&
+  (snapshot.status !== "ready" || snapshot.usageLimits?.unavailable?.reason === "probeFailed");
 
 export { makePendingCodexProvider };

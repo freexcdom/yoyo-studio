@@ -160,6 +160,7 @@ export const layer = HttpApiBuilder.group(
           .getThreadSnapshotWindow(threadId, {
             rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
             deferWork,
+            projectForWire: true,
             userTurnLimit:
               anchorItemId === undefined
                 ? THREAD_HISTORY_PAGE_POLICY.maxUserTurns
@@ -168,10 +169,6 @@ export const layer = HttpApiBuilder.group(
             ...(anchorThreadId === undefined ? {} : { anchorThreadId }),
           })
           .pipe(
-            Effect.map((snapshot) => ({
-              ...snapshot,
-              projection: projectThreadProjectionForWire(snapshot.projection),
-            })),
             Effect.catch(
               Effect.fnUntraced(function* (error) {
                 if (isThreadNotFound(error)) {

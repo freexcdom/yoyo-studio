@@ -1,3 +1,9 @@
+import {
+  codexSupportsRestartSteerReceipts,
+  recordCodexSteers,
+  type CodexSteerState,
+  type CodexSteerUpdate,
+} from "./CodexSteerReceipts.ts";
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
@@ -15,17 +21,19 @@ import {
   completeCodexTurnTokenUsage,
   type CodexTurnTokenUsageState,
 } from "../../provider/CodexTurnTokenUsage.ts";
-import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
+import type { ProviderUsageLimitsReporter } from "@t3tools/provider-core/server/snapshot";
 import type { CodexEffectiveRuntime } from "../../provider/CodexManagedRuntime.ts";
 import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts";
 import {
   buildCodexInitializeParams,
   codexAppServerEnvironment,
   codexDefaultReasoningEffortOverride,
+  codexDefaultServiceTierOverride,
 } from "../../provider/CodexProvider.ts";
 import {
   codexRateLimitsToUpdate,
   mergeCodexRateLimits,
+  selectCodexRateLimits,
   codexMessageResetAt,
   codexTimeZone,
   codexUsageLimitResetAt,
@@ -33,10 +41,13 @@ import {
 } from "../../provider/codexUsageLimits.ts";
 import {
   type AgentFeedbackMode,
+  type CodexBoostTier,
+  type ComputeMode,
   CodexSettings,
   defaultInstanceIdForDriver,
   isOrchestrationV2WorkActive,
   type OrchestrationV2GoalCommand,
+  mcpServerVariableRecord,
   OrchestrationV2ProviderGoal,
   parseGoalCommand,
   ProviderDriverKind,
@@ -45,10 +56,12 @@ import {
   type ServerProviderCompatibilityAdvisory,
   type ServerProviderModel,
   isDelegatedAppThread,
+  isNotedUserInputAnswer,
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
+import { parseSemver } from "@t3tools/shared/semver";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
@@ -56,13 +69,25 @@ import {
   dynamicToolSurface,
   dynamicToolTitle,
 } from "@t3tools/shared/toolActivity";
-import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3tools/shared/model";
+import {
+  type CodexBoostModeLike,
+  isCodexBoostActive,
+  isCodexBoostExpired,
+  resolveCodexBoostModeTier,
+  resolveCodexBoostTargetTier,
+} from "@t3tools/shared/codexBoost";
+import {
+  getModelSelectionStringOptionValue,
+  modelSelectionsEqual,
+  readCustomModelEntries,
+} from "@t3tools/shared/model";
 import { appendGeneratedImageEmbeds } from "@t3tools/shared/generatedImageMarkdown";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { mcpToolResultOutput } from "@t3tools/shared/toolOutput";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import type {
   ChatAttachment,
+  ModelCapabilities,
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2ExecutionNode,
@@ -85,12 +110,14 @@ import type {
   ProviderThreadId,
   ProviderTurnId,
   ProviderInstanceId,
+  ResolvedMcpServer,
   RuntimeMode,
 } from "@t3tools/contracts";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexSchema from "effect-codex-app-server/schema";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -116,6 +143,7 @@ import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachme
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
 import {
@@ -127,6 +155,7 @@ import {
   materializeCodexShadowHome,
   resolveCodexHomeLayout,
 } from "../../provider/Drivers/CodexHomeLayout.ts";
+import type { CodexModelCatalogSnapshot } from "../../provider/Drivers/CodexModelCatalogCache.ts";
 import {
   boundProviderEventForLogging,
   shouldPersistProviderEvent,
@@ -167,7 +196,10 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  buildComputeModeInstructions,
+  buildWorkspaceInstructions,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_CAPACITY_MAX_RETRIES = 5;
@@ -230,11 +262,20 @@ function codexFileChangeApprovalPrompt(input: {
   return input.grantRoot?.trim() || undefined;
 }
 
+const CODEX_TURN_SCOPED_OPTIONS = new Set(["serviceTier", "fastMode", "cyberAccessProgram"]);
+
 export function normalizeCodexThreadLoadModelSelection(selection: ModelSelection): ModelSelection {
-  // Codex applies effort on turn/start; resume discards its pinned request effort.
+  // Codex pins model_reasoning_effort on thread/start, thread/resume, and thread/fork; keep it in
+  // the load key so effort changes trigger thread/resume, while excluding turn-scoped options.
   const { options, ...rest } = selection;
-  const loadOptions = options?.filter((option) => option.id !== "reasoningEffort");
-  return { ...rest, ...(loadOptions?.length ? { options: loadOptions } : {}) };
+  const reasoningEffort = getModelSelectionStringOptionValue(selection, "reasoningEffort");
+  const loadOptions = [
+    ...(reasoningEffort === undefined ? [] : [{ id: "reasoningEffort", value: reasoningEffort }]),
+    ...(options?.filter(
+      (option) => option.id !== "reasoningEffort" && !CODEX_TURN_SCOPED_OPTIONS.has(option.id),
+    ) ?? []),
+  ];
+  return { ...rest, ...(loadOptions.length > 0 ? { options: loadOptions } : {}) };
 }
 
 // Reasoning-effort changes preserve the tokenizer and context window; other changes need fresh telemetry.
@@ -724,6 +765,9 @@ function permissionsResponseFromDecision(input: {
 }
 
 function answerValueToStrings(value: unknown): ReadonlyArray<string> {
+  if (isNotedUserInputAnswer(value)) {
+    return [...value.selectedOptionValues];
+  }
   if (Array.isArray(value)) {
     return value.map((item) => String(item));
   }
@@ -861,6 +905,144 @@ function codexCyberAccess(
   return descriptor?.type === "select" ? { defaultProgram: descriptor.currentValue } : undefined;
 }
 
+function codexCatalogDefaultOptionOverride(
+  models: ReadonlyArray<ServerProviderModel>,
+  model: string,
+  descriptorId: "reasoningEffort" | "serviceTier",
+  override: string | undefined,
+): string | null | undefined {
+  if (override === undefined) return undefined;
+  const catalogModel = models.find((candidate) => !candidate.isCustom && candidate.slug === model);
+  if (!catalogModel) return null;
+  const descriptor = catalogModel.capabilities?.optionDescriptors?.find(
+    (candidate) => candidate.id === descriptorId,
+  );
+  if (descriptor?.type !== "select") return null;
+  return descriptor.options.some((option) => option.id === override) ? override : null;
+}
+
+// Match turn/start effort resolution on thread load/resume/fork so Codex never pins a lower effort.
+function codexReasoningEffort(
+  models: ReadonlyArray<ServerProviderModel>,
+  modelSelection: ModelSelection,
+): string | undefined {
+  const explicit = getModelSelectionStringOptionValue(modelSelection, "reasoningEffort");
+  if (explicit !== undefined) return explicit;
+  return (
+    codexCatalogDefaultOptionOverride(
+      models,
+      modelSelection.model,
+      "reasoningEffort",
+      codexDefaultReasoningEffortOverride(modelSelection.model),
+    ) ?? undefined
+  );
+}
+
+function codexVerifiedModelCapabilities(
+  models: ReadonlyArray<ServerProviderModel>,
+  customModels: CodexSettings["customModels"],
+  model: string,
+): ModelCapabilities | undefined {
+  // Only trust capabilities verified by the live catalog or explicitly declared on a custom model
+  // entry — never bare custom aliases with borrowed fallback capabilities.
+  const catalogModel = models.find((candidate) => !candidate.isCustom && candidate.slug === model);
+  if (catalogModel !== undefined) {
+    return catalogModel.capabilities ?? undefined;
+  }
+  const customEntry = readCustomModelEntries(customModels).find(
+    (entry) => entry.slug === model && entry.capabilities !== null,
+  );
+  return customEntry?.capabilities ?? undefined;
+}
+
+function codexBoostServiceTierForModel(
+  models: ReadonlyArray<ServerProviderModel>,
+  customModels: CodexSettings["customModels"],
+  model: string,
+  requestedTier: CodexBoostTier,
+): string | undefined {
+  return (
+    resolveCodexBoostTargetTier(
+      codexVerifiedModelCapabilities(models, customModels, model),
+      requestedTier,
+    ) ?? undefined
+  );
+}
+
+interface CodexBoostElevatedBaseline {
+  readonly baselineTier: string;
+  /** Verified serviceTier option IDs cached per elevated model for partial/empty-catalog restores. */
+  readonly verifiedSupportedTiersByModel: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+function codexVerifiedServiceTierOptionIds(
+  models: ReadonlyArray<ServerProviderModel>,
+  customModels: CodexSettings["customModels"],
+  model: string,
+): ReadonlySet<string> | undefined {
+  const descriptor = codexVerifiedModelCapabilities(
+    models,
+    customModels,
+    model,
+  )?.optionDescriptors?.find((candidate) => candidate.id === "serviceTier");
+  if (descriptor?.type !== "select" || descriptor.options.length === 0) {
+    return undefined;
+  }
+  return new Set(descriptor.options.map((option) => option.id));
+}
+
+function resolveCompatibleRestoreServiceTier(
+  elevated: CodexBoostElevatedBaseline | undefined,
+  models: ReadonlyArray<ServerProviderModel>,
+  customModels: CodexSettings["customModels"],
+  model: string,
+): string | undefined {
+  if (elevated === undefined) return undefined;
+  const liveCapabilities = codexVerifiedModelCapabilities(models, customModels, model);
+  if (liveCapabilities !== undefined) {
+    const descriptor = liveCapabilities.optionDescriptors?.find(
+      (candidate) => candidate.id === "serviceTier",
+    );
+    if (descriptor?.type !== "select" || descriptor.options.length === 0) {
+      return undefined;
+    }
+    if (descriptor.options.some((option) => option.id === elevated.baselineTier)) {
+      return elevated.baselineTier;
+    }
+    if (descriptor.options.some((option) => option.id === "default")) {
+      return "default";
+    }
+    return (
+      descriptor.options.find((option) => option.isDefault)?.id ??
+      (descriptor.currentValue !== undefined &&
+      descriptor.options.some((option) => option.id === descriptor.currentValue)
+        ? descriptor.currentValue
+        : undefined)
+    );
+  }
+  // When the live catalog is temporarily empty or missing this model, check the verified tiers
+  // cached when Boost elevated this model so turning Boost off never leaves the thread accelerated.
+  const cachedModelTiers = elevated.verifiedSupportedTiersByModel.get(model);
+  if (cachedModelTiers !== undefined) {
+    if (cachedModelTiers.has(elevated.baselineTier)) {
+      return elevated.baselineTier;
+    }
+    if (cachedModelTiers.has("default")) {
+      return "default";
+    }
+    return undefined;
+  }
+  if (
+    models.length === 0 &&
+    Array.from(elevated.verifiedSupportedTiersByModel.values()).some((tiers) =>
+      tiers.has("default"),
+    )
+  ) {
+    return "default";
+  }
+  return undefined;
+}
+
 export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTurnStartParams")(
   function* (input: {
     readonly nativeThreadId: string;
@@ -868,11 +1050,22 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly modelSelection: ModelSelection;
     readonly hasT3Mcp?: boolean;
+    readonly t3Subagent?: boolean | undefined;
+    readonly t3LinkedEnvironments?: boolean | undefined;
     readonly agentFeedback?: AgentFeedbackMode;
+    readonly computeMode?: ComputeMode | undefined;
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
     /** ChatGPT token sharing does not accept service tiers. */
     readonly omitServiceTier?: boolean;
+    /** Temporary per-turn speed tier from Codex Boost mode; never mutates saved selection. */
+    readonly boostServiceTier?: string | undefined;
+    /** Pre-Boost baseline service tier to restore explicitly on a thread previously elevated by Boost. */
+    readonly restoreServiceTier?: string | undefined;
+    /** Catalog-validated fallback effort; null disables the model-family override. */
+    readonly defaultReasoningEffort?: string | null | undefined;
+    /** Catalog-validated fallback service tier; null disables the model-family override. */
+    readonly defaultServiceTier?: string | null | undefined;
     readonly appContext?: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
     /** Set only for a model that offers Cyber Access; custom models never do. */
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
@@ -898,15 +1091,25 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
             ],
           }
         : baseSandboxPolicy;
+    const fallbackEffort =
+      input.defaultReasoningEffort === undefined
+        ? codexDefaultReasoningEffortOverride(input.modelSelection.model)
+        : (input.defaultReasoningEffort ?? undefined);
     const selectedEffort =
-      getModelSelectionStringOptionValue(input.modelSelection, "reasoningEffort") ??
-      codexDefaultReasoningEffortOverride(input.modelSelection.model);
+      getModelSelectionStringOptionValue(input.modelSelection, "reasoningEffort") ?? fallbackEffort;
     const effort =
       selectedEffort === undefined ? undefined : yield* decodeTurnReasoningEffort(selectedEffort);
+    const fallbackServiceTier =
+      input.defaultServiceTier === undefined
+        ? codexDefaultServiceTierOverride(input.modelSelection.model)
+        : (input.defaultServiceTier ?? undefined);
     const serviceTier =
       input.omitServiceTier === true
         ? undefined
-        : getCodexServiceTierOptionValue(input.modelSelection);
+        : (input.boostServiceTier ??
+          getCodexServiceTierOptionValue(input.modelSelection) ??
+          fallbackServiceTier ??
+          input.restoreServiceTier);
     // A chosen program goes as is, even one the model lacks, so Codex rejects it visibly.
     const cyberAccessProgram =
       input.cyberAccess === undefined
@@ -933,6 +1136,8 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
             {
               browser: input.browserToolsAvailable ?? true,
               device: input.deviceToolsAvailable ?? false,
+              subagent: input.t3Subagent,
+              linkedEnvironments: input.t3LinkedEnvironments,
             },
           )
         : undefined;
@@ -942,12 +1147,23 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       workspaceInstructions === ""
         ? undefined
         : { t3_code_workspace: { kind: "application" as const, value: workspaceInstructions } };
+    const computeModeInstructions = buildComputeModeInstructions(input.computeMode);
+    const computeModeContext =
+      computeModeInstructions === ""
+        ? undefined
+        : {
+            t3_code_compute_mode: {
+              kind: "application" as const,
+              value: computeModeInstructions,
+            },
+          };
     const additionalContext =
       t3Context === undefined &&
       workspaceContext === undefined &&
+      computeModeContext === undefined &&
       Object.keys(appContext).length === 0
         ? undefined
-        : { ...t3Context, ...workspaceContext, ...appContext };
+        : { ...t3Context, ...workspaceContext, ...computeModeContext, ...appContext };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -1385,9 +1601,12 @@ function failureResetAt(
   );
 }
 
-interface ActiveCodexTurnContext {
+interface ActiveCodexTurnContext extends CodexSteerState {
   hookStopReason?: string;
+  /** Wire serviceTier actually sent to Codex for this turn (includes active Boost override). */
   appliedServiceTier?: string;
+  /** User's explicit mid-turn serviceTier choice (never polluted by temporary Boost). */
+  explicitServiceTier?: string | undefined;
   capacityRetryAttempt?: number;
   capacityRetryPending?: Deferred.Deferred<ActiveCodexTurnContext | undefined>;
   closedCommandItemIds?: ReadonlySet<string>;
@@ -1555,6 +1774,18 @@ const isDescendantCodexTurn = (
   return false;
 };
 
+const isSubagentOfProviderThread = (
+  candidate: ActiveCodexTurnContext,
+  providerThreadId: string,
+): boolean => {
+  let parent = candidate.subagent?.parentContext;
+  while (parent !== undefined) {
+    if (parent.providerThread.id === providerThreadId) return true;
+    parent = parent.subagent?.parentContext;
+  }
+  return false;
+};
+
 interface PendingCodexSubagentTurnStarted {
   readonly nativeTurnId: string;
   readonly startedAt: DateTime.Utc;
@@ -1606,6 +1837,7 @@ export interface CodexAppServerClientFactoryShape {
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly settings: CodexSettings;
     readonly environment: NodeJS.ProcessEnv;
+    readonly isolatedModelCatalogPath?: string | undefined;
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"],
     ProviderAdapter.ProviderAdapterOpenSessionError,
@@ -1629,6 +1861,7 @@ export const CODEX_THREAD_CONFIG = {
 
 // request_secret can wait an hour; keep Codex's MCP timeout above that.
 const CODEX_T3_MCP_TOOL_TIMEOUT_SEC = 65 * 60;
+const CODEX_T3_MCP_SERVER = "t3-code";
 // Holds T3 tools Codex must call directly, never from Code Mode. Calls arrive as
 // `t3-code-direct.<tool>`; t3McpToolPresentation.ts must keep resolving that form.
 const CODEX_T3_DIRECT_MCP_SERVER = "t3-code-direct";
@@ -1655,6 +1888,7 @@ function codexThreadRuntimeParams(input: {
   readonly stdioMcpServers?: ReadonlyArray<string>;
   readonly modelSelection?: { readonly model: string };
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly reasoningEffort?: string | undefined;
 }): {
   readonly cwd?: string;
   readonly model?: string;
@@ -1669,11 +1903,15 @@ function codexThreadRuntimeParams(input: {
           tool_timeout_sec: CODEX_T3_MCP_TOOL_TIMEOUT_SEC,
           http_headers: { Authorization: mcpSession.authorizationHeader },
         };
+  const tools = mcpSession?.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
   return {
     ...(input.runtimePolicy?.cwd == null ? {} : { cwd: input.runtimePolicy.cwd }),
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...(input.reasoningEffort === undefined
+        ? {}
+        : { model_reasoning_effort: input.reasoningEffort }),
       // One app-server serves many threads, so the id goes in per-thread shell config, not its env.
       ...(input.threadId === null
         ? {}
@@ -1690,8 +1928,13 @@ function codexThreadRuntimeParams(input: {
       ...(t3Server === undefined
         ? {}
         : {
-            // Override only T3's servers so launch-argument MCP servers survive.
-            "mcp_servers.t3-code": { ...t3Server, disabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS },
+            // Override only T3's servers so launch-argument MCP servers survive;
+            // the user's servers go in the same way, one key each.
+            ...codexUserMcpServers(tools.servers),
+            [`mcp_servers.${CODEX_T3_MCP_SERVER}`]: {
+              ...t3Server,
+              disabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
+            },
             // Code Mode runs a blocking wait or delegate wait as a nested call, and the model
             // keeps polling it. A second, direct-only registration makes it a plain tool call.
             [`mcp_servers.${CODEX_T3_DIRECT_MCP_SERVER}`]: {
@@ -1700,8 +1943,48 @@ function codexThreadRuntimeParams(input: {
               omit_tools_from: ["code_mode", "deferred"],
             },
           }),
+      // Thread config is Codex's session-flags layer, which its skill rules
+      // read alongside the user's config.toml; a later name rule wins.
+      ...(tools.disabledSkills.length === 0
+        ? {}
+        : {
+            skills: {
+              config: tools.disabledSkills.map((name) => ({ name, enabled: false })),
+            },
+          }),
     },
   };
+}
+
+/** The user's MCP servers as `mcp_servers.<name>` keys, which leave other servers alone. */
+function codexUserMcpServers(
+  servers: ReadonlyArray<ResolvedMcpServer>,
+): Record<string, Schema.Json> {
+  return Object.fromEntries(
+    servers.map((server) => [
+      `mcp_servers.${server.name}`,
+      server.transport.type === "stdio"
+        ? {
+            command: server.transport.command,
+            args: [...server.transport.args],
+            env: mcpServerVariableRecord(server.transport.env),
+          }
+        : {
+            url: server.transport.url,
+            http_headers: mcpServerVariableRecord(server.transport.headers),
+            ...(server.transport.oauth === undefined
+              ? {}
+              : {
+                  oauth: {
+                    client_id: server.transport.oauth.clientId,
+                    ...(server.transport.oauth.clientSecret?.value
+                      ? { client_secret: server.transport.oauth.clientSecret.value }
+                      : {}),
+                  },
+                }),
+          },
+    ]),
+  );
 }
 
 const decodeCodexResumeMetadata = Schema.decodeUnknownEffect(
@@ -1751,13 +2034,14 @@ export const makeCodexAppServerSpawnCommand = Effect.fn(
     ...(input.env === undefined ? {} : { env: input.env }),
     ...(input.extendEnv === undefined ? {} : { extendEnv: input.extendEnv }),
   });
-  return ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+  const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
     ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
     ...(input.env === undefined ? {} : { env: input.env }),
     ...(input.extendEnv === undefined ? {} : { extendEnv: input.extendEnv }),
     shell: spawnCommand.shell,
     forceKillAfter: CODEX_APP_SERVER_FORCE_KILL_AFTER,
   });
+  return { command, unit: launch.unit };
 });
 
 function readCodexProtocolPath(value: unknown, ...path: ReadonlyArray<string>): unknown {
@@ -1871,12 +2155,10 @@ function redactCodexProtocolValue(value: unknown): unknown {
       return "[REDACTED]";
     }
     const trimmed = value.trim();
-    if (
-      !(
-        (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-        (trimmed.startsWith("[") && trimmed.endsWith("]"))
-      )
-    ) {
+    if (!(
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    )) {
       return value;
     }
     try {
@@ -1893,9 +2175,87 @@ function redactCodexProtocolValue(value: unknown): unknown {
   return Object.fromEntries(
     Object.entries(value).map(([key, nested]) => [
       key,
-      isSensitiveCodexProtocolKey(key) ? "[REDACTED]" : redactCodexProtocolValue(nested),
+      isSensitiveCodexProtocolKey(key)
+        ? "[REDACTED]"
+        : isVariableMap(key, nested)
+          ? redactRecordValues(nested)
+          : key === "mcp_servers" && isPlainRecord(nested)
+            ? Object.fromEntries(
+                Object.entries(nested).map(([serverName, serverConfig]) => [
+                  serverName,
+                  redactCodexMcpServerValue(serverConfig),
+                ]),
+              )
+            : key.startsWith("mcp_servers.")
+              ? redactCodexMcpServerOverrideValue(key.slice("mcp_servers.".length), nested)
+              : redactCodexProtocolValue(nested),
     ]),
   );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function redactRecordValues(value: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(Object.keys(value).map((name) => [name, "[REDACTED]"]));
+}
+
+// MCP servers may expand `${ENV_VAR}` into command, args, url, env, http_headers, or oauth.
+function redactCodexMcpServerValue(value: unknown): unknown {
+  if (!isPlainRecord(value)) {
+    return redactCodexProtocolValue(value);
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([field, fieldValue]) => [
+      field,
+      field === "command" || field === "url"
+        ? "[REDACTED]"
+        : field === "args"
+          ? Array.isArray(fieldValue)
+            ? fieldValue.map(() => "[REDACTED]")
+            : "[REDACTED]"
+          : isVariableMap(field, fieldValue) || (field === "oauth" && isPlainRecord(fieldValue))
+            ? redactRecordValues(fieldValue)
+            : isSensitiveCodexProtocolKey(field)
+              ? "[REDACTED]"
+              : redactCodexProtocolValue(fieldValue),
+    ]),
+  );
+}
+
+function redactCodexMcpServerOverrideValue(suffix: string, value: unknown): unknown {
+  const firstDot = suffix.indexOf(".");
+  if (firstDot === -1) {
+    return redactCodexMcpServerValue(value);
+  }
+  const fieldPath = suffix.slice(firstDot + 1);
+  if (
+    fieldPath === "command" ||
+    fieldPath === "url" ||
+    fieldPath === "args" ||
+    fieldPath.startsWith("args.") ||
+    fieldPath === "env" ||
+    fieldPath.startsWith("env.") ||
+    fieldPath === "http_headers" ||
+    fieldPath.startsWith("http_headers.") ||
+    fieldPath === "oauth" ||
+    fieldPath.startsWith("oauth.")
+  ) {
+    if (Array.isArray(value)) {
+      return value.map(() => "[REDACTED]");
+    }
+    if (isPlainRecord(value)) {
+      return redactRecordValues(value);
+    }
+    return "[REDACTED]";
+  }
+  return redactCodexProtocolValue(value);
+}
+
+// Any value in an MCP server's env or headers may be a secret, whatever its name.
+function isVariableMap(key: string, value: unknown): value is Record<string, unknown> {
+  return (key === "env" || key === "http_headers") && isPlainRecord(value);
 }
 
 function isSensitiveCodexProtocolKey(key: string): boolean {
@@ -1930,14 +2290,17 @@ export const layerAppServerClientFactory: Layer.Layer<
           ...codexAppServerEnvironment(input.environment),
           ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
         };
-        const command = yield* makeCodexAppServerSpawnCommand({
+        const { command, unit } = yield* makeCodexAppServerSpawnCommand({
           command: input.settings.binaryPath || "codex",
           args: codexAppServerArgs(
             resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
+            { modelCatalogJsonPath: input.isolatedModelCatalogPath },
           ),
           env: environment,
           threadId: input.threadId,
         }).pipe(Effect.provideService(AgentScope, agentScope));
+        // Finalizers run in reverse order: reap detached work after terminating the app-server.
+        if (unit !== undefined) yield* Scope.addFinalizer(scope, agentScope.stop(unit));
         const handle = yield* spawner.spawn(command).pipe(
           Effect.provideService(Scope.Scope, scope),
           Effect.mapError(
@@ -1988,7 +2351,12 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   { instanceId, environment, enabled, config }: ProviderAdapterDriverCreateInput<CodexSettings>,
   hooks: Pick<
     CodexAdapterV2Options,
-    "onUsageLimits" | "resolveRuntime" | "compatibility" | "models"
+    | "resolveUsageLimitsReporter"
+    | "onUsageLimits"
+    | "resolveRuntime"
+    | "resolveIsolatedModelCatalog"
+    | "compatibility"
+    | "models"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2041,10 +2409,22 @@ export interface CodexAdapterV2Options {
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
   readonly clientFactory: CodexAppServerClientFactoryShape;
-  readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
+  readonly onUsageLimits?: ProviderUsageLimitsReporter;
+  readonly resolveUsageLimitsReporter?: (
+    client: CodexClient.CodexAppServerClient["Service"],
+  ) => Effect.Effect<
+    { readonly accountKey: string; readonly report: ProviderUsageLimitsReporter } | undefined
+  >;
   /** The provider's published models, read per turn for catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
+  /** Optional hook for reading Codex Boost mode; defaults to ServerSettingsService when present. */
+  readonly readCodexBoostMode?: Effect.Effect<CodexBoostModeLike | undefined>;
+  /** Optional hook invoked when an expired Codex Boost mode is detected on turn start. */
+  readonly onCodexBoostExpired?: Effect.Effect<void>;
   readonly resolveRuntime?: Effect.Effect<CodexEffectiveRuntime, ProviderSetupError, Scope.Scope>;
+  readonly resolveIsolatedModelCatalog?: (
+    cwd: string | null,
+  ) => Effect.Effect<CodexModelCatalogSnapshot | undefined>;
   readonly compatibility?: (
     version: string,
   ) => Effect.Effect<ServerProviderCompatibilityAdvisory | undefined>;
@@ -2066,6 +2446,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   adapterOptions: CodexAdapterV2Options,
 ) {
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+  const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const gatewaySignInRequired = (threadId: ThreadId, server: string) =>
+    mcpSessions
+      .read(threadId)
+      .pipe(
+        Effect.flatMap((session) =>
+          session?.gatewaySignInRequired === undefined
+            ? Effect.succeed(false)
+            : session.gatewaySignInRequired(server),
+        ),
+      );
   const readMcpSession = (threadId: ThreadId | null) =>
     threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
@@ -2097,13 +2488,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
+        const isolatedModelCatalog =
+          resolvedRuntime === undefined && adapterOptions.resolveIsolatedModelCatalog
+            ? yield* adapterOptions.resolveIsolatedModelCatalog(input.runtimePolicy.cwd)
+            : undefined;
+        const settings = resolvedRuntime?.config ?? adapterOptions.settings;
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
-          settings: resolvedRuntime?.config ?? adapterOptions.settings,
+          settings: isolatedModelCatalog
+            ? { ...settings, binaryPath: isolatedModelCatalog.executablePath }
+            : settings,
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
+          ...(isolatedModelCatalog
+            ? { isolatedModelCatalogPath: isolatedModelCatalog.catalogPath }
+            : {}),
         });
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
         const additionalContextByThread = yield* Ref.make(
@@ -2150,6 +2551,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ProviderAdapter.ProviderAdapterEventStreamError
         >();
         const initialized = yield* Ref.make(false);
+        let supportsRestartSteerReceipts = false;
         // After a timeout the session is retiring; waiters must not re-send to the hung app-server.
         const initializeTimeout = yield* Ref.make<
           ProviderAdapter.ProviderAdapterEventStreamError | undefined
@@ -2198,6 +2600,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 }),
               );
             const version = userAgent && /\/(\S+)/u.exec(userAgent)?.[1];
+            const parsedVersion = version ? parseSemver(version) : null;
+            if (parsedVersion) {
+              supportsRestartSteerReceipts = codexSupportsRestartSteerReceipts(parsedVersion);
+            }
             const advisory =
               version && adapterOptions.compatibility
                 ? yield* adapterOptions.compatibility(version)
@@ -2215,6 +2621,33 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             yield* Ref.set(initialized, true);
           }),
         );
+        const resolveUsageLimitsReporter = adapterOptions.resolveUsageLimitsReporter;
+        let reportUsageLimits = resolveUsageLimitsReporter
+          ? undefined
+          : adapterOptions.onUsageLimits;
+        let boundAccountKey: string | undefined;
+        let accountUpdate = 0;
+        const verifyUsageLimitsReporter = Effect.fnUntraced(function* (currentUpdate: number) {
+          if (!resolveUsageLimitsReporter || currentUpdate !== accountUpdate) return;
+          const verified = yield* resolveUsageLimitsReporter(client);
+          if (!verified || currentUpdate !== accountUpdate) return;
+          boundAccountKey ??= verified.accountKey;
+          if (verified.accountKey === boundAccountKey) reportUsageLimits = verified.report;
+        });
+        if (resolveUsageLimitsReporter) {
+          yield* client.handleServerNotification("account/updated", () =>
+            Effect.gen(function* () {
+              reportUsageLimits = undefined;
+              const currentUpdate = ++accountUpdate;
+              // Recheck off the reader fiber so it can finish the handshake and deliver replies.
+              yield* ensureInitialized.pipe(
+                Effect.andThen(verifyUsageLimitsReporter(currentUpdate)),
+                Effect.ignore,
+                Effect.forkIn(scope),
+              );
+            }),
+          );
+        }
         // A failed open is discarded, so the next turn spawns the updated binary.
         if (adapterOptions.compatibility !== undefined) yield* ensureInitialized;
         // Failing the event stream makes the session manager release this app-server.
@@ -2312,7 +2745,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ).hasSubagents = true;
         };
         const pendingRootTurns = yield* Ref.make(
-          new Map<string, ProviderAdapter.ProviderAdapterV2TurnInput>(),
+          new Map<
+            string,
+            {
+              readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
+              readonly wireServiceTier?: string | undefined;
+            }
+          >(),
         );
         const turnWaiters = yield* Ref.make(new Map<string, Deferred.Deferred<void, never>>());
         const subagentThreads = yield* Ref.make(new Map<string, CodexSubagentThreadContext>());
@@ -2320,6 +2759,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // A reroute names one turn; until new settings arrive, the thread's model is unknown.
         const reroutedTurnModels = new Map<string, string>();
         const reroutedThreads = new Set<string>();
+        // Codex's turn/start serviceTier sticks across subsequent turns on the native thread.
+        // Track the pre-Boost baseline per native thread so turning Boost off restores it explicitly.
+        const boostElevatedBaselineByThread = new Map<string, CodexBoostElevatedBaseline>();
+        const lastNonBoostServiceTierByThread = new Map<string, string>();
         const reportedTurnModel = (nativeThreadId: string, nativeTurnId: string) => {
           const rerouted = reroutedTurnModels.get(nativeTurnId);
           reroutedTurnModels.delete(nativeTurnId);
@@ -2469,6 +2912,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) =>
           Queue.offer(events, event).pipe(Effect.asVoid);
 
+        const markSteerRecorded = (
+          context: ActiveCodexTurnContext,
+          clientId: string | null | undefined,
+        ) =>
+          Effect.forEach(recordCodexSteers(context, clientId), emitProviderEvent, {
+            discard: true,
+          });
+
         const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
         // Best effort: older Codex lacks thread/sample, and a sample fails once the user sends again.
         // Delegated threads share this session but have no one typing, so they never sample.
@@ -2580,6 +3031,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (failures === undefined) return;
             mcpStartupFailures.delete(nativeThreadId);
             for (const [name, failure] of failures) {
+              // A server T3 relays fails its handshake when T3 must sign it in again; Codex can't
+              // tell that from any other failure, so the gateway says.
+              const signIn =
+                failure.signIn || (yield* gatewaySignInRequired(context.projectionThreadId, name));
               const nativeItemId = `mcp-startup-failed:${context.providerTurnId}:${name}`;
               const { ordinal, startedAt } = yield* resolveItemPosition(context, nativeItemId);
               yield* emitProviderEvent({
@@ -2602,7 +3057,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   status: "completed",
                   title: `MCP server ${name} failed to start`,
                   message: failure.message,
-                  ...(failure.signIn ? { mcpSignIn: { server: name } } : {}),
+                  ...(signIn ? { mcpSignIn: { server: name } } : {}),
                   startedAt,
                   completedAt: startedAt,
                   updatedAt: startedAt,
@@ -2649,6 +3104,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           readonly nativeTurnId: string;
           readonly startedAt: DateTime.Utc;
           readonly waitForNativeStart?: boolean;
+          readonly serviceTier?: string | undefined;
         }) {
           const existing = (yield* Ref.get(activeTurns)).get(input.nativeTurnId);
           if (existing !== undefined) {
@@ -2658,8 +3114,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             driver: CODEX_PROVIDER,
             nativeTurnId: input.nativeTurnId,
           });
+          const normalizedServiceTier = input.serviceTier?.trim();
+          const appliedServiceTier =
+            normalizedServiceTier && normalizedServiceTier.length > 0
+              ? normalizedServiceTier
+              : undefined;
           const context: ActiveCodexTurnContext = {
             ...(input.waitForNativeStart ? { nativeStartReady: yield* Deferred.make<void>() } : {}),
+            ...(appliedServiceTier === undefined ? {} : { appliedServiceTier }),
             input: input.turnInput,
             projectionAppThread: input.turnInput.appThread,
             projectionThreadId: input.turnInput.threadId,
@@ -2732,6 +3194,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               status: "running",
               startedAt: input.startedAt,
               completedAt: null,
+              ...(context.appliedServiceTier === undefined
+                ? {}
+                : { serviceTier: context.appliedServiceTier }),
             },
           });
           yield* rememberRootProviderThread(input.turnInput.providerThread);
@@ -4972,6 +5437,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             id: nonEmptyText(question.id, `question-${index + 1}`),
             header: nonEmptyText(question.header, "Question"),
             question: nonEmptyText(question.question, "Choose an answer."),
+            ...(input.responseMode === "message" ? {} : { allowOptionNote: false }),
             options:
               question.options?.map((option, optionIndex) => ({
                 label: nonEmptyText(option.label, `Option ${optionIndex + 1}`),
@@ -5141,12 +5607,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }).pipe(Effect.orDie),
         );
 
+        // Reset detection tracks the process's limits. Publication dedupes only accepted reports.
+        let acceptedRateLimits: CodexRateLimitSnapshot | undefined;
         yield* client.handleServerNotification("account/rateLimits/updated", (payload) =>
           Effect.gen(function* () {
-            const previous = yield* Ref.getAndUpdate(rateLimitSnapshot, (previous) =>
+            const snapshot = yield* Ref.updateAndGet(rateLimitSnapshot, (previous) =>
               mergeCodexRateLimits(previous, payload.rateLimits),
             );
-            const snapshot = yield* Ref.get(rateLimitSnapshot);
             for (const item of (yield* Ref.get(limitedTurnItems)).values()) {
               const resetAt = failureResetAt(item.failure, snapshot);
               if (resetAt === null || item.failure.resetAt != null) continue;
@@ -5164,13 +5631,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 turnItem: updated,
               });
             }
-            const update = codexRateLimitsToUpdate(payload.rateLimits, previous);
-            if (update && adapterOptions.onUsageLimits) {
-              const checkedAt = DateTime.formatIso(yield* DateTime.now);
-              yield* adapterOptions.onUsageLimits({ ...update, checkedAt });
+            if (reportUsageLimits) {
+              const update = codexRateLimitsToUpdate(payload.rateLimits, acceptedRateLimits);
+              if (update) {
+                const checkedAt = DateTime.formatIso(yield* DateTime.now);
+                if (yield* reportUsageLimits({ ...update, checkedAt })) {
+                  acceptedRateLimits = mergeCodexRateLimits(acceptedRateLimits, payload.rateLimits);
+                }
+              }
             }
           }).pipe(Effect.orDie),
         );
+        if (resolveUsageLimitsReporter) {
+          yield* ensureInitialized;
+          const initialUpdate = accountUpdate;
+          // A notification received during initialization already scheduled verification.
+          if (initialUpdate === 0) yield* verifyUsageLimitsReporter(initialUpdate);
+        }
 
         // A run's first request can 429 before Codex pushes a codex snapshot.
         const readUsageLimitReset = Effect.gen(function* () {
@@ -5178,7 +5655,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           const response = yield* client
             .request("account/rateLimits/read", null)
             .pipe(Effect.timeout("10 seconds"));
-          const read = response.rateLimitsByLimitId?.codex ?? response.rateLimits;
+          const read = selectCodexRateLimits({
+            snapshot: response.rateLimits,
+            rateLimitsByLimitId: response.rateLimitsByLimitId,
+          });
           // A notification that landed during the read is newer than it.
           yield* Ref.update(rateLimitSnapshot, (current) =>
             current === sent ? mergeCodexRateLimits(current, read) : current,
@@ -5226,6 +5706,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   payload.tokenUsage,
                   DateTime.formatIso(now),
                 ),
+                ...(context.appliedServiceTier === undefined
+                  ? {}
+                  : { serviceTier: context.appliedServiceTier }),
               },
             });
           }).pipe(Effect.orDie),
@@ -5308,9 +5791,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const pendingRootTurn = (yield* Ref.get(pendingRootTurns)).get(payload.threadId);
             if (pendingRootTurn !== undefined) {
               yield* registerRootTurn({
-                turnInput: pendingRootTurn,
+                turnInput: pendingRootTurn.turnInput,
                 nativeTurnId: payload.turn.id,
                 startedAt: codexTimestamp(payload.turn.startedAt),
+                serviceTier: pendingRootTurn.wireServiceTier,
               });
               yield* Ref.update(pendingRootTurns, (current) => {
                 const updated = new Map(current);
@@ -5335,6 +5819,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 },
                 nativeTurnId: payload.turn.id,
                 startedAt: codexTimestamp(payload.turn.startedAt),
+                serviceTier: goalHold.context.appliedServiceTier,
               });
               const goalRun = continuedRuns.get(goalHold.context.providerTurnId) ?? [
                 goalHold.context,
@@ -5592,6 +6077,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
 
             if (payload.item.type === "userMessage") {
+              yield* markSteerRecorded(context, payload.item.clientId);
               yield* emitSubagentUserMessage(
                 context,
                 payload.item,
@@ -5773,6 +6259,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
 
             if (payload.item.type === "userMessage") {
+              yield* markSteerRecorded(context, payload.item.clientId);
               if (yield* emitSubagentUserMessage(context, payload.item)) {
                 return;
               }
@@ -7116,6 +7603,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   executedModel,
                 ),
                 ...(executedModel === undefined ? {} : { model: executedModel }),
+                ...(input.context.appliedServiceTier === undefined
+                  ? {}
+                  : { serviceTier: input.context.appliedServiceTier }),
               };
               if (!holdsForGoal) {
                 yield* emitProviderEvent({
@@ -7481,8 +7971,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     yield* startNativeTurn(
                       {
                         ...context.input,
-                        // A speed changed during the failed attempt outlives the retry.
-                        ...(context.appliedServiceTier === undefined
+                        // Only a user's explicit mid-turn speed choice outlives the retry; temporary
+                        // Boost tiers are re-evaluated live from current codexBoostMode on retry.
+                        ...(context.explicitServiceTier === undefined
                           ? {}
                           : {
                               modelSelection: {
@@ -7492,7 +7983,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                                     (option) =>
                                       option.id !== "serviceTier" && option.id !== "fastMode",
                                   ),
-                                  { id: "serviceTier", value: context.appliedServiceTier },
+                                  { id: "serviceTier", value: context.explicitServiceTier },
                                 ],
                               },
                             }),
@@ -7781,6 +8272,40 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           );
         });
 
+        const resolveActiveBoostServiceTier = Effect.fn(
+          "CodexAdapterV2.resolveActiveBoostServiceTier",
+        )(function* (models: ReadonlyArray<ServerProviderModel>, model: string) {
+          const codexBoostMode =
+            adapterOptions.readCodexBoostMode !== undefined
+              ? yield* adapterOptions.readCodexBoostMode
+              : Option.isSome(serverSettings)
+                ? yield* serverSettings.value.getSettings.pipe(
+                    Effect.map((current) => current.codexBoostMode),
+                    Effect.orElseSucceed(() => undefined),
+                  )
+                : undefined;
+          const nowMs = yield* Clock.currentTimeMillis;
+          if (isCodexBoostExpired(codexBoostMode, nowMs)) {
+            if (adapterOptions.onCodexBoostExpired !== undefined) {
+              yield* adapterOptions.onCodexBoostExpired.pipe(Effect.ignoreCause({ log: true }));
+            } else if (Option.isSome(serverSettings)) {
+              yield* serverSettings.value
+                .disableExpiredCodexBoost(nowMs)
+                .pipe(Effect.ignoreCause({ log: true }));
+            }
+            return undefined;
+          }
+          if (!isCodexBoostActive(codexBoostMode, nowMs)) {
+            return undefined;
+          }
+          return codexBoostServiceTierForModel(
+            models,
+            adapterOptions.settings.customModels,
+            model,
+            resolveCodexBoostModeTier(codexBoostMode),
+          );
+        });
+
         const startNativeTurn = Effect.fn("CodexAdapterV2.startNativeTurn")(
           function* (
             turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
@@ -7789,15 +8314,40 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
-            const configuredReasoningSummary = yield* client
+            const boostServiceTier = yield* resolveActiveBoostServiceTier(
+              models,
+              turnInput.modelSelection.model,
+            );
+            const codexConfig = yield* client
               .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
               .pipe(
-                Effect.map((response) => response.config.model_reasoning_summary ?? undefined),
+                Effect.map((response) => ({
+                  reasoningSummary: response.config.model_reasoning_summary ?? undefined,
+                  serviceTier: response.config.service_tier?.trim() || undefined,
+                })),
                 Effect.catch(() =>
-                  Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined)),
+                  Effect.logDebug("Codex config read failed.").pipe(
+                    Effect.as({ reasoningSummary: undefined, serviceTier: undefined }),
+                  ),
                 ),
                 withAppServerDeadline("config/read"),
               );
+            const omitServiceTier = adapterOptions.resolveRuntime !== undefined;
+            const defaultServiceTier = codexCatalogDefaultOptionOverride(
+              models,
+              turnInput.modelSelection.model,
+              "serviceTier",
+              codexDefaultServiceTierOverride(turnInput.modelSelection.model),
+            );
+            const restoreServiceTier =
+              !omitServiceTier && boostServiceTier === undefined
+                ? resolveCompatibleRestoreServiceTier(
+                    boostElevatedBaselineByThread.get(threadId),
+                    models,
+                    adapterOptions.settings.customModels,
+                    turnInput.modelSelection.model,
+                  )
+                : undefined;
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               nativeThreadId: threadId,
@@ -7805,16 +8355,67 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimePolicy: turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
               hasT3Mcp: mcpSession !== undefined,
+              t3Subagent: mcpSession?.subagent,
+              t3LinkedEnvironments: mcpSession?.linkedEnvironments,
               agentFeedback: turnInput.agentFeedback ?? "off",
+              ...(turnInput.computeMode === undefined
+                ? {}
+                : { computeMode: turnInput.computeMode }),
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
-              omitServiceTier: adapterOptions.resolveRuntime !== undefined,
+              omitServiceTier,
+              ...(boostServiceTier === undefined ? {} : { boostServiceTier }),
+              ...(restoreServiceTier === undefined ? {} : { restoreServiceTier }),
+              defaultReasoningEffort: codexCatalogDefaultOptionOverride(
+                models,
+                turnInput.modelSelection.model,
+                "reasoningEffort",
+                codexDefaultReasoningEffortOverride(turnInput.modelSelection.model),
+              ),
+              defaultServiceTier,
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
-              ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
+              ...(codexConfig.reasoningSummary === undefined
+                ? {}
+                : { configuredReasoningSummary: codexConfig.reasoningSummary }),
             });
+            const wireServiceTier = turnStartParams.serviceTier ?? undefined;
+            const previousBoostBaseline = boostElevatedBaselineByThread.get(threadId);
+            const updatedBoostBaseline = !omitServiceTier && boostServiceTier !== undefined;
+            if (updatedBoostBaseline) {
+              const verifiedTiers = codexVerifiedServiceTierOptionIds(
+                models,
+                adapterOptions.settings.customModels,
+                turnInput.modelSelection.model,
+              );
+              const nextModelsMap = new Map(previousBoostBaseline?.verifiedSupportedTiersByModel);
+              if (verifiedTiers !== undefined) {
+                nextModelsMap.set(turnInput.modelSelection.model, verifiedTiers);
+              }
+              const baselineTier =
+                previousBoostBaseline?.baselineTier ??
+                getCodexServiceTierOptionValue(turnInput.modelSelection) ??
+                defaultServiceTier ??
+                lastNonBoostServiceTierByThread.get(threadId) ??
+                codexConfig.serviceTier ??
+                "default";
+              boostElevatedBaselineByThread.set(threadId, {
+                baselineTier,
+                verifiedSupportedTiersByModel: nextModelsMap,
+              });
+            } else if (
+              !omitServiceTier &&
+              boostServiceTier === undefined &&
+              wireServiceTier === undefined &&
+              !lastNonBoostServiceTierByThread.has(threadId) &&
+              codexConfig.serviceTier !== undefined
+            ) {
+              // Only seed from config.service_tier when the native thread's tier is still unknown;
+              // never overwrite a tier already confirmed on an earlier turn.
+              lastNonBoostServiceTierByThread.set(threadId, codexConfig.serviceTier);
+            }
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);
-              updated.set(threadId, turnInput);
+              updated.set(threadId, { turnInput, wireServiceTier });
               return updated;
             });
             yield* Ref.update(additionalContextByThread, (current) => {
@@ -7830,8 +8431,37 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(yield* Ref.get(activeTurns)),
             ]);
             const started = yield* client
-              .request("turn/start", turnStartParams)
-              .pipe(withAppServerDeadline("turn/start"));
+              .request("turn/start", {
+                ...turnStartParams,
+                // Retries and continuations resend no prompt, so they carry no steers to confirm.
+                ...(!supportsRestartSteerReceipts ||
+                turnInput.message.carriedSteerMessageIds === undefined ||
+                codexInput.length === 0
+                  ? {}
+                  : { clientUserMessageId: turnInput.message.messageId }),
+              })
+              .pipe(
+                withAppServerDeadline("turn/start"),
+                Effect.tapError(() =>
+                  Effect.sync(() => {
+                    if (updatedBoostBaseline) {
+                      if (previousBoostBaseline === undefined) {
+                        boostElevatedBaselineByThread.delete(threadId);
+                      } else {
+                        boostElevatedBaselineByThread.set(threadId, previousBoostBaseline);
+                      }
+                    }
+                  }),
+                ),
+              );
+            if (
+              !omitServiceTier &&
+              boostServiceTier === undefined &&
+              wireServiceTier !== undefined
+            ) {
+              boostElevatedBaselineByThread.delete(threadId);
+              lastNonBoostServiceTierByThread.set(threadId, wireServiceTier);
+            }
             const previousTurn =
               previousTurns.get(started.turn.id) ??
               (yield* Ref.get(activeTurns)).get(started.turn.id);
@@ -7846,12 +8476,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               });
             }
             // A turn/started notification may have registered and completed this turn already.
-            if ((yield* Ref.get(pendingRootTurns)).get(threadId) !== turnInput) return;
+            if ((yield* Ref.get(pendingRootTurns)).get(threadId)?.turnInput !== turnInput) return;
             yield* registerRootTurn({
               turnInput,
               nativeTurnId: started.turn.id,
               startedAt: codexTimestamp(started.turn.startedAt),
               waitForNativeStart: started.turn.startedAt === null,
+              serviceTier: wireServiceTier,
             });
           },
           (effect, turnInput) =>
@@ -7859,7 +8490,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               Effect.ensuring(
                 Effect.flatMap(getNativeThreadId(turnInput.providerThread), (threadId) =>
                   Ref.update(pendingRootTurns, (current) => {
-                    if (current.get(threadId) !== turnInput) return current;
+                    if (current.get(threadId)?.turnInput !== turnInput) return current;
                     const updated = new Map(current);
                     updated.delete(threadId);
                     return updated;
@@ -8119,9 +8750,26 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           threadId: string,
           modelSelection: ModelSelection | undefined,
         ) {
+          const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
+          const boostServiceTier =
+            modelSelection === undefined
+              ? undefined
+              : yield* resolveActiveBoostServiceTier(models, modelSelection.model);
+          const explicitServiceTier = getCodexServiceTierOptionValue(modelSelection);
+          const restoreServiceTier =
+            boostServiceTier === undefined &&
+            explicitServiceTier === undefined &&
+            modelSelection !== undefined
+              ? resolveCompatibleRestoreServiceTier(
+                  boostElevatedBaselineByThread.get(threadId),
+                  models,
+                  adapterOptions.settings.customModels,
+                  modelSelection.model,
+                )
+              : undefined;
           const serviceTier =
             adapterOptions.resolveRuntime === undefined
-              ? getCodexServiceTierOptionValue(modelSelection)
+              ? (boostServiceTier ?? explicitServiceTier ?? restoreServiceTier)
               : undefined;
           if (serviceTier === undefined) return;
           const applied = yield* client
@@ -8135,10 +8783,47 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ),
             );
           if (!applied) return;
-          for (const turn of (yield* Ref.get(activeTurns)).values()) {
-            if (turn.providerThread.nativeThreadRef?.nativeId === threadId) {
-              turn.appliedServiceTier = serviceTier;
+          const activeTurnsOnThread = Array.from((yield* Ref.get(activeTurns)).values()).filter(
+            (turn) => turn.providerThread.nativeThreadRef?.nativeId === threadId,
+          );
+          if (boostServiceTier !== undefined) {
+            const existing = boostElevatedBaselineByThread.get(threadId);
+            const model =
+              modelSelection?.model ?? activeTurnsOnThread[0]?.input.modelSelection.model ?? "";
+            const verifiedTiers = codexVerifiedServiceTierOptionIds(
+              models,
+              adapterOptions.settings.customModels,
+              model,
+            );
+            const nextModelsMap = new Map(existing?.verifiedSupportedTiersByModel);
+            if (verifiedTiers !== undefined) {
+              nextModelsMap.set(model, verifiedTiers);
             }
+            const baselineTier =
+              existing?.baselineTier ??
+              explicitServiceTier ??
+              activeTurnsOnThread[0]?.appliedServiceTier ??
+              lastNonBoostServiceTierByThread.get(threadId) ??
+              (modelSelection === undefined
+                ? undefined
+                : (codexCatalogDefaultOptionOverride(
+                    models,
+                    modelSelection.model,
+                    "serviceTier",
+                    codexDefaultServiceTierOverride(modelSelection.model),
+                  ) ?? undefined)) ??
+              "default";
+            boostElevatedBaselineByThread.set(threadId, {
+              baselineTier,
+              verifiedSupportedTiersByModel: nextModelsMap,
+            });
+          } else {
+            boostElevatedBaselineByThread.delete(threadId);
+            lastNonBoostServiceTierByThread.set(threadId, serviceTier);
+          }
+          for (const turn of activeTurnsOnThread) {
+            turn.appliedServiceTier = serviceTier;
+            turn.explicitServiceTier = explicitServiceTier;
           }
         });
 
@@ -8205,9 +8890,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 Effect.all([
                   mcpSessions.read(threadInput.threadId),
                   readStdioMcpServers(threadInput.runtimePolicy.cwd),
+                  adapterOptions.models ?? Effect.succeed([]),
                 ]),
               ),
-              Effect.flatMap(([mcpSession, stdioMcpServers]) =>
+              Effect.flatMap(([mcpSession, stdioMcpServers, models]) =>
                 client.request("thread/start", {
                   ...codexThreadRuntimeParams({
                     threadId: threadInput.threadId,
@@ -8215,6 +8901,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     stdioMcpServers,
                     modelSelection: threadInput.modelSelection,
                     runtimePolicy: threadInput.runtimePolicy,
+                    reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
                   }),
                   // Codex tags the child's MCP calls with thread_source "subagent".
                   ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
@@ -8255,7 +8942,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
                   ...(threadInput.modelSelection === undefined
                     ? {}
-                    : { modelSelection: threadInput.modelSelection }),
+                    : {
+                        modelSelection: threadInput.modelSelection,
+                        // A loaded thread runs at its load effort; a higher turn/start effort is ignored.
+                        reasoningEffort: codexReasoningEffort(
+                          adapterOptions.models === undefined ? [] : yield* adapterOptions.models,
+                          threadInput.modelSelection,
+                        ),
+                      }),
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),
@@ -8319,7 +9013,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
               yield* Ref.update(pendingRootTurns, (current) =>
-                new Map(current).set(threadId, turnInput),
+                new Map(current).set(threadId, { turnInput }),
               );
               // Clear on interruption; a late turn/started must not be adopted after an interrupted start.
               yield* client.request("thread/compact/start", { threadId }).pipe(
@@ -8373,6 +9067,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             ),
           ),
           resumeTurn: (input) => runtime.startTurn(ProviderAdapter.resumeTurnInput(input)),
+          supportsRestartSteerReceipts: () => supportsRestartSteerReceipts,
           startTurn: (turnInput) => {
             const continuation =
               turnInput.restartContinuationOfRunId !== undefined || turnInput.resume === true;
@@ -8443,17 +9138,49 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const unsentNotes = (turnInput.appContext ?? []).filter(
                 (entry) => sentContext?.[entry.key]?.value !== entry.text,
               );
-              yield* client.request("turn/steer", {
-                expectedTurnId: activeTurn.nativeTurnId,
-                input: [
-                  ...unsentNotes.map((entry) => ({
-                    type: "text" as const,
-                    text: `<external_${entry.key}>${entry.text}</external_${entry.key}>`,
-                  })),
-                  ...codexInput,
-                ],
-                threadId,
-              });
+              const steerInput = [
+                ...unsentNotes.map((entry) => ({
+                  type: "text" as const,
+                  text: `<external_${entry.key}>${entry.text}</external_${entry.key}>`,
+                })),
+                ...codexInput,
+              ];
+              if (supportsRestartSteerReceipts) {
+                // Register before sending: Codex can record the steer before it answers the request.
+                const clientUserMessageId = turnInput.message.messageId;
+                const pendingSteers = (activeTurn.pendingSteers ??= new Map());
+                const pendingSteer = {
+                  type: "steer.updated",
+                  driver: CODEX_PROVIDER,
+                  threadId: turnInput.threadId,
+                  runId: turnInput.runId,
+                  messageId: turnInput.message.messageId,
+                  status: "pending",
+                } satisfies CodexSteerUpdate;
+                pendingSteers.set(clientUserMessageId, pendingSteer);
+                yield* emitProviderEvent(pendingSteer);
+                yield* client
+                  .request("turn/steer", {
+                    clientUserMessageId,
+                    expectedTurnId: activeTurn.nativeTurnId,
+                    input: steerInput,
+                    threadId,
+                  })
+                  .pipe(
+                    // A steer Codex did not take is not waiting to be read; the caller handles the failure.
+                    Effect.onError(() =>
+                      pendingSteers.delete(clientUserMessageId)
+                        ? emitProviderEvent({ ...pendingSteer, status: "completed" })
+                        : Effect.void,
+                    ),
+                  );
+              } else {
+                yield* client.request("turn/steer", {
+                  expectedTurnId: activeTurn.nativeTurnId,
+                  input: steerInput,
+                  threadId,
+                });
+              }
               if (unsentNotes.length > 0) {
                 yield* Ref.update(additionalContextByThread, (current) => {
                   const next = new Map(current);
@@ -8507,6 +9234,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // unarchives it on the next turn.
               if (unloadInput.archive === true) {
                 yield* client.request("thread/archive", { threadId: nativeThreadId });
+                boostElevatedBaselineByThread.delete(nativeThreadId);
+                lastNonBoostServiceTierByThread.delete(nativeThreadId);
               } else {
                 // A resume may already wait on the pending entry; replacing it would strand that wait.
                 if (!threadClosings.has(nativeThreadId)) {
@@ -9027,6 +9756,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     ),
                   });
                 }
+                if (
+                  Object.values(requestInput.answers).some(
+                    (value) => isNotedUserInputAnswer(value) && value.optionNote.trim().length > 0,
+                  )
+                ) {
+                  return yield* new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+                    driver: CODEX_PROVIDER,
+                    requestId: requestInput.requestId,
+                    cause: toProtocolError(
+                      "Codex request_user_input does not support adding a note to a selected option.",
+                    ),
+                  });
+                }
                 yield* Deferred.succeed(pending.answers, requestInput.answers);
                 return;
               }
@@ -9080,6 +9822,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ),
           mcpApps,
           mcpSignIn: {
+            // Codex reconnects every loaded thread's servers from their config, the thread-level
+            // gateway entries included.
+            reconnect: Effect.fn("CodexAdapterV2.mcpSignIn.reconnect")(function* ({ server }) {
+              yield* ensureInitialized.pipe(
+                Effect.andThen(client.request("config/mcpServer/reload", undefined)),
+                Effect.mapError(
+                  () =>
+                    new ProviderMcpSignInError({
+                      server,
+                      detail: `Signed in, but ${server} didn't reconnect. Restart the agent session to use it.`,
+                    }),
+                ),
+              );
+            }),
             start: Effect.fn("CodexAdapterV2.mcpSignIn.start")(
               function* ({ providerThread, server }) {
                 const threadId = yield* getNativeThreadId(providerThread);
@@ -9256,6 +10012,103 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   cause: `Cannot roll back Codex thread ${threadId}: the thread uses legacy history, which Codex 0.156 cannot revert.`,
                 });
               }
+              // Subagents can outlive the parent turn that spawned them; reverting only the
+              // parent would leave them running commands against the restored workspace.
+              // Loop so subagents that register while interrupts are in flight are stopped too.
+              const stoppedSubagentTurns = new Set<ActiveCodexTurnContext>();
+              const markedInterruptingNativeTurns = new Set<string>();
+              yield* Effect.gen(function* () {
+                while (true) {
+                  const runningSubagentTurns = Array.from(
+                    (yield* Ref.get(activeTurns)).values(),
+                  ).filter(
+                    (context) =>
+                      !stoppedSubagentTurns.has(context) &&
+                      isSubagentOfProviderThread(context, threadInput.providerThread.id),
+                  );
+                  if (runningSubagentTurns.length === 0) return;
+                  // A child that completes before its interrupt lands must not wake the parent.
+                  yield* Ref.update(interruptingNativeTurns, (current) => {
+                    const updated = new Set(current);
+                    for (const context of runningSubagentTurns) {
+                      if (updated.has(context.nativeTurnId)) continue;
+                      updated.add(context.nativeTurnId);
+                      markedInterruptingNativeTurns.add(context.nativeTurnId);
+                    }
+                    return updated;
+                  });
+                  const interrupted = yield* Effect.forEach(
+                    runningSubagentTurns,
+                    (context) =>
+                      Effect.flatMap(
+                        getNativeThreadId(context.providerThread),
+                        (subagentThreadId) =>
+                          client.request("turn/interrupt", {
+                            threadId: subagentThreadId,
+                            turnId: context.nativeTurnId,
+                          }),
+                      ).pipe(
+                        // Codex rejects the interrupt when the turn ended on its own meanwhile.
+                        Effect.catch((cause) =>
+                          Ref.get(activeTurns).pipe(
+                            Effect.flatMap((turns) =>
+                              turns.get(context.nativeTurnId) === context
+                                ? Effect.fail(cause)
+                                : Effect.void,
+                            ),
+                          ),
+                        ),
+                      ),
+                    { concurrency: "unbounded", discard: true },
+                  ).pipe(Effect.timeoutOption("10 seconds"));
+                  if (Option.isNone(interrupted)) {
+                    return yield* toProtocolError(
+                      "Codex did not confirm stopping the thread's running subagents within 10 seconds; rollback was not applied.",
+                    );
+                  }
+                  // Codex leaves a turn's unified exec commands running after turn/interrupt.
+                  const runningItems = yield* Ref.get(runningCommandItemsByTurn);
+                  for (const context of runningSubagentTurns) {
+                    const subagentThreadId = yield* getNativeThreadId(context.providerThread);
+                    for (const item of runningItems.get(context.nativeTurnId)?.values() ?? []) {
+                      if (item.processId === undefined) continue;
+                      yield* terminateBackgroundTerminal(subagentThreadId, item.processId);
+                    }
+                  }
+                  const completedAt = yield* DateTime.now;
+                  for (const context of runningSubagentTurns) {
+                    stoppedSubagentTurns.add(context);
+                    yield* finalizeCodexTurn({
+                      context,
+                      nativeTurnId: context.nativeTurnId,
+                      status: "interrupted",
+                      completedAt,
+                    });
+                  }
+                }
+              }).pipe(
+                Effect.ensuring(
+                  Effect.all([
+                    Ref.update(interruptingNativeTurns, (current) => {
+                      const updated = new Set(current);
+                      for (const nativeTurnId of markedInterruptingNativeTurns) {
+                        updated.delete(nativeTurnId);
+                      }
+                      return updated;
+                    }),
+                    // finalizeCodexTurn keeps these while the turn is marked interrupting.
+                    Ref.update(runningCommandItemsByTurn, (current) => {
+                      const updated = new Map(current);
+                      for (const context of stoppedSubagentTurns) {
+                        if (markedInterruptingNativeTurns.has(context.nativeTurnId)) {
+                          updated.delete(context.nativeTurnId);
+                        }
+                      }
+                      return updated;
+                    }),
+                  ]),
+                ),
+              );
               // thread/revert requires the thread loaded in this app-server; resume after restart or idle release.
               // Like withLoadedThread, resume with the thread's saved model and cwd, not the session's.
               if (!loaded) {
@@ -9315,7 +10168,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
                   ...(threadInput.modelSelection === undefined
                     ? {}
-                    : { modelSelection: threadInput.modelSelection }),
+                    : {
+                        modelSelection: threadInput.modelSelection,
+                        reasoningEffort: codexReasoningEffort(
+                          adapterOptions.models === undefined ? [] : yield* adapterOptions.models,
+                          threadInput.modelSelection,
+                        ),
+                      }),
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),

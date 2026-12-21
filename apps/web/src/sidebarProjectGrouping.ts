@@ -142,6 +142,27 @@ export function buildPhysicalToLogicalProjectKeyMap(input: {
   return mapping;
 }
 
+export function buildScopedProjectIdToLogicalKeyMap(input: {
+  projects: ReadonlyArray<Project>;
+  settings: ProjectGroupingSettings;
+  primaryEnvironmentId: EnvironmentId | null;
+  groupScratchProjects?: boolean;
+}): Map<string, string> {
+  const mapping = new Map<string, string>();
+  const groups = buildProjectGroups({
+    projects: input.projects,
+    groupScratchProjects: input.groupScratchProjects ?? false,
+    settings: input.settings,
+    preferredEnvironmentId: input.primaryEnvironmentId,
+  });
+  for (const group of groups) {
+    for (const member of group.members) {
+      mapping.set(`${member.project.environmentId}:${member.project.id}`, group.key);
+    }
+  }
+  return mapping;
+}
+
 export function buildSidebarProjectSnapshots(
   input: {
     projects: ReadonlyArray<Project>;

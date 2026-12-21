@@ -6,6 +6,7 @@ import {
   authScopeRequiredResponse,
   AssetCreateUrlInput,
   AuthAccessReadScope,
+  type ServerSettings,
   ServerSettingsPatch,
   ProviderInstanceMutation,
   requiredScopesForServerSettingsPatch,
@@ -34,10 +35,12 @@ import {
   WsRpcGroup,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
 import { isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
+import * as ServerSettingsModule from "../serverSettings.ts";
 
 type WsRpcMethod = RpcGroup.Rpcs<typeof WsRpcGroup>["_tag"];
 
@@ -76,6 +79,11 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.providerConsumeResetCredit]: AuthProvidersManageScope,
   [WS_METHODS.providerAuthComplete]: AuthProvidersManageScope,
   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
+  [WS_METHODS.mcpGatewaySignInStart]: AuthProvidersManageScope,
+  [WS_METHODS.mcpGatewaySignInComplete]: AuthProvidersManageScope,
+  [WS_METHODS.mcpGatewaySignOut]: AuthProvidersManageScope,
+  [WS_METHODS.mcpGatewayServers]: AuthOrchestrationReadScope,
+  [WS_METHODS.mcpServerIcons]: AuthOrchestrationReadScope,
   [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
   [WS_METHODS.chatGptReconnectProfile]: AuthProvidersManageScope,
   [WS_METHODS.chatGptImportProfile]: AuthProvidersManageScope,
@@ -97,6 +105,9 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverGetStorageCleanupReport]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetDatabaseStorage]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetSettings]: AuthOrchestrationReadScope,
+  [WS_METHODS.toolsList]: AuthOrchestrationReadScope,
+  // Other agents' configs can name private URLs and commands; only someone who manages agents sees them.
+  [WS_METHODS.toolsAgentMcpServers]: AuthProvidersManageScope,
   [WS_METHODS.peerLinksList]: AuthAccessReadScope,
   // Names only, so a client that reads threads can open a linked environment's.
   [WS_METHODS.peerLinksNames]: AuthOrchestrationReadScope,
@@ -126,14 +137,19 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverRetryResourceTelemetry]: AuthDiagnosticsReadScope,
   [WS_METHODS.serverGetUsageSummary]: AuthDiagnosticsReadScope,
   [WS_METHODS.serverRefreshUsageRates]: AuthDiagnosticsReadScope,
+  [WS_METHODS.serverGetAntigravityUsageStatus]: AuthDiagnosticsReadScope,
+  [WS_METHODS.serverCheckAntigravityOfficialQuota]: AuthDiagnosticsReadScope,
   [WS_METHODS.serverSignalProcess]: AuthEnvironmentMaintainScope,
   [WS_METHODS.serverReportClientActivity]: AuthOrchestrationReadScope,
   [WS_METHODS.scheduledTasksSubscribe]: AuthOrchestrationReadScope,
+  [WS_METHODS.workspaceOrgGet]: AuthOrchestrationReadScope,
+  [WS_METHODS.workspaceOrgSubscribe]: AuthOrchestrationReadScope,
   [WS_METHODS.workflowsSubscribe]: AuthOrchestrationReadScope,
   [WS_METHODS.workflowsCounts]: AuthOrchestrationReadScope,
   [WS_METHODS.workflowsGet]: AuthOrchestrationReadScope,
   [WS_METHODS.workflowsGetDefinition]: AuthFilesystemReadScope,
   [WS_METHODS.secretsAnswerRequest]: AuthOrchestrationOperateScope,
+  [WS_METHODS.secretsStorePasted]: AuthOrchestrationOperateScope,
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
   // Delivery logs hold request bodies, so they need the same scope as the URL.
   [WS_METHODS.scheduledTasksListWebhookDeliveries]: AuthOrchestrationOperateScope,
@@ -272,11 +288,15 @@ const SettingsUpdate = Schema.Struct({
 // Middleware receives the payload already decoded, so it is checked against the decoded shape.
 const decodeSettingsUpdate = Schema.decodeUnknownSync(Schema.toType(SettingsUpdate));
 
-const requiredScopesForSettingsUpdate = (payload: unknown) => {
+const requiredScopesForSettingsUpdate = (payload: unknown, currentSettings?: ServerSettings) => {
   const input = decodeSettingsUpdate(payload);
-  const scopes = requiredScopesForServerSettingsPatch(input.patch);
+  const effectivePatch =
+    currentSettings === undefined
+      ? input.patch
+      : ServerSettingsModule.effectivePatchForAuthorization(currentSettings, input.patch);
+  const scopes = requiredScopesForServerSettingsPatch(effectivePatch);
   if (input.providerInstanceMutation === undefined) return scopes;
-  return Object.values(input.patch).every((value) => value === undefined)
+  return Object.values(effectivePatch).every((value) => value === undefined)
     ? [AuthProvidersManageScope]
     : [...new Set([...scopes, AuthProvidersManageScope])];
 };
@@ -313,6 +333,7 @@ const sendsProviderSignOutPrompt = (method: string, payload: unknown): boolean =
 const requiredScopesForRpcCall = (
   method: string,
   payload: unknown,
+  currentSettings?: ServerSettings,
 ): ReadonlyArray<AuthEnvironmentScope> => {
   if (method === WS_METHODS.serverRetryResourceTelemetry) {
     return [AuthEnvironmentMaintainScope, AuthDiagnosticsReadScope];
@@ -328,7 +349,9 @@ const requiredScopesForRpcCall = (
         : AuthOrchestrationReadScope,
     ];
   }
-  if (method === WS_METHODS.serverUpdateSettings) return requiredScopesForSettingsUpdate(payload);
+  if (method === WS_METHODS.serverUpdateSettings) {
+    return requiredScopesForSettingsUpdate(payload, currentSettings);
+  }
   // These send the credential they are given to a URL the caller names, as a saved setting would.
   if (
     (method === WS_METHODS.deviceSimlockIdentity ||
@@ -357,14 +380,32 @@ export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
 ) =>
-  Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
-    const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
-    const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
-    if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
-    return onAuthorized === undefined
-      ? effect
-      : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));
-  });
+  Layer.effect(
+    RpcScopeAuthorization,
+    Effect.gen(function* () {
+      const serverSettingsOption = yield* Effect.serviceOption(
+        ServerSettingsModule.ServerSettingsService,
+      );
+      return RpcScopeAuthorization.of((effect, { rpc, payload }) =>
+        Effect.gen(function* () {
+          const currentSettings =
+            rpc._tag === WS_METHODS.serverUpdateSettings && Option.isSome(serverSettingsOption)
+              ? yield* serverSettingsOption.value.getSettings.pipe(
+                  Effect.orElseSucceed(() => undefined),
+                )
+              : undefined;
+          const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload, currentSettings);
+          const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
+          if (requiredScope !== undefined) {
+            return yield* rpcAuthorizationError(requiredScope);
+          }
+          return yield* onAuthorized === undefined
+            ? effect
+            : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));
+        }),
+      );
+    }),
+  );
 
 /** Retrying can install or restart tools even though ordinary listing is readable. */
 export const requiredScopeForDeviceList = (input: DeviceListInput): AuthEnvironmentScope =>

@@ -66,6 +66,7 @@ const layerTest = (input: {
   readonly onUnref?: () => void;
   readonly spawnResult?: (command: ChildProcess.StandardCommand) => MockSpawnResult | undefined;
   readonly existingPaths?: ReadonlyArray<string>;
+  readonly existingDirectories?: ReadonlyArray<string>;
 }) => {
   const layerSpawner = Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
@@ -99,9 +100,13 @@ const layerTest = (input: {
             Effect.map(FileSystem.FileSystem, (fileSystem) => ({
               ...fileSystem,
               exists: (path: string) =>
-                input.existingPaths?.includes(path)
+                input.existingPaths?.includes(path) || input.existingDirectories?.includes(path)
                   ? Effect.succeed(true)
                   : fileSystem.exists(path),
+              stat: (path: string) =>
+                input.existingDirectories?.includes(path)
+                  ? Effect.succeed({ type: "Directory" } as FileSystem.File.Info)
+                  : fileSystem.stat(path),
             })),
           ).pipe(Layer.provide(NodeServices.layer)),
         ),
@@ -143,6 +148,11 @@ it.effect.skipIf(windowsHost)("opens home-relative targets using the server home
         layerTest({
           platform: "darwin",
           env: { PATH: bin },
+          existingPaths: [
+            "/Users/server/Applications/My App.app",
+            "/Applications/My App.app",
+            "/tmp/a:12",
+          ],
           onSpawn: (command) => spawned.push(command),
         }),
       ),
@@ -347,6 +357,7 @@ it.effect.skipIf(windowsHost)(
               layerTest({
                 platform: "linux",
                 env: { PATH: binDir },
+                existingPaths: ["/workspace"],
                 onSpawn: (command) => spawned.push(command),
                 spawnResult: (command) =>
                   command.command === "busctl" ? sessionManager : undefined,
@@ -426,6 +437,7 @@ it.effect.skipIf(windowsHost)(
               layerTest({
                 platform: "linux",
                 env: { PATH: binDir },
+                existingPaths: ["/workspace"],
                 onSpawn: (command) => spawned.push(command),
                 spawnResult: (command) =>
                   command.command === "busctl"
@@ -549,6 +561,9 @@ it.live.skipIf(!windowsHost)("opens Windows folders through the default shell ha
         layerTest({
           platform: "win32",
           env: { PATH: "C:\\Windows", PATHEXT: ".EXE" },
+          existingPaths: [
+            "C:/workspace [draft]/author's ‘left’ ‚low‛ $media/’; Write-Output injected; #",
+          ],
           onSpawn: (command) => {
             spawned = command;
           },
@@ -795,6 +810,353 @@ it.effect("does not ask Explorer to select a file that does not exist", () =>
     );
 
     assert.deepEqual(verbatim, []);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const STOCK_FOLDER_UNSET =
+  "\r\nHKEY_CLASSES_ROOT\\Folder\\shell\r\n    (Default)    REG_SZ    (value not set)\r\n\r\n";
+const STOCK_DIRECTORY_SUBKEYS =
+  "\r\nHKEY_CLASSES_ROOT\\Directory\\shell\r\n    (Default)    REG_SZ    none\r\n\r\nHKEY_CLASSES_ROOT\\Directory\\shell\\cmd\r\nHKEY_CLASSES_ROOT\\Directory\\shell\\find\r\n";
+const DIRECTORY_SUBKEYS_WITH_OPEN = `${STOCK_DIRECTORY_SUBKEYS}HKEY_CLASSES_ROOT\\Directory\\shell\\open\r\n`;
+const STOCK_DRIVE_SUBKEYS =
+  "\r\nHKEY_CLASSES_ROOT\\Drive\\shell\r\n    (Default)    REG_SZ    none\r\n\r\nHKEY_CLASSES_ROOT\\Drive\\shell\\find\r\n";
+const STOCK_FOLDER_OPEN_COMMAND =
+  "\r\nHKEY_CLASSES_ROOT\\Folder\\shell\\open\\command\r\n    (Default)    REG_EXPAND_SZ    %SystemRoot%\\Explorer.exe\r\n    DelegateExecute    REG_SZ    {11dbb47c-a525-400b-9e80-a54615a090c0}\r\n\r\n";
+const STOCK_SYSTEM_EXPLORER_ONLY_COMMAND =
+  '\r\nHKEY_CLASSES_ROOT\\Folder\\shell\\open\\command\r\n    (Default)    REG_SZ    "C:\\Windows\\explorer.exe" "%1"\r\n\r\n';
+const NON_SYSTEM_EXPLORER_COMMAND =
+  '\r\nHKEY_CLASSES_ROOT\\Folder\\shell\\open\\command\r\n    (Default)    REG_SZ    "C:\\Tools\\explorer.exe" "%1"\r\n\r\n';
+const REPLACEMENT_OPEN_COMMAND =
+  '\r\nHKEY_CLASSES_ROOT\\Folder\\shell\\open\\command\r\n    (Default)    REG_SZ    "C:\\Program Files\\GPSoftware\\Directory Opus\\dopusrt.exe" "%1"\r\n\r\n';
+
+it.effect.each([
+  [
+    "opens Windows folders directly with Explorer when Directory, Folder, and DelegateExecute open command are stock",
+    {
+      directory: { stdout: STOCK_FOLDER_VERB },
+      directorySubkeys: { stdout: STOCK_DIRECTORY_SUBKEYS },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      directoryOpen: { exitCode: 1 },
+      folderOpen: { stdout: STOCK_FOLDER_OPEN_COMMAND },
+    },
+    true,
+  ],
+  [
+    "opens Windows folders directly with Explorer when Folder open command points to system C:\\Windows\\explorer.exe",
+    {
+      directory: { stdout: STOCK_FOLDER_VERB },
+      directorySubkeys: { stdout: STOCK_DIRECTORY_SUBKEYS },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      directoryOpen: { exitCode: 1 },
+      folderOpen: { stdout: STOCK_SYSTEM_EXPLORER_ONLY_COMMAND },
+    },
+    true,
+  ],
+  [
+    "keeps PowerShell Invoke-Item when Folder open command points to a non-system explorer.exe",
+    {
+      directory: { stdout: STOCK_FOLDER_VERB },
+      directorySubkeys: { stdout: STOCK_DIRECTORY_SUBKEYS },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      directoryOpen: { exitCode: 1 },
+      folderOpen: { stdout: NON_SYSTEM_EXPLORER_COMMAND },
+    },
+    false,
+  ],
+  [
+    "keeps PowerShell Invoke-Item when a replacement file manager is registered on Directory",
+    {
+      directory: { stdout: "    (Default)    REG_SZ    openindopus\r\n" },
+      directorySubkeys: { stdout: STOCK_DIRECTORY_SUBKEYS },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      directoryOpen: { exitCode: 1 },
+      folderOpen: { stdout: STOCK_FOLDER_OPEN_COMMAND },
+    },
+    false,
+  ],
+  [
+    "keeps PowerShell Invoke-Item when a replacement file manager is registered on Folder",
+    {
+      directory: { stdout: STOCK_FOLDER_VERB },
+      directorySubkeys: { stdout: STOCK_DIRECTORY_SUBKEYS },
+      folder: { stdout: "    (Default)    REG_SZ    openindopus\r\n" },
+      directoryOpen: { exitCode: 1 },
+      folderOpen: { stdout: STOCK_FOLDER_OPEN_COMMAND },
+    },
+    false,
+  ],
+  [
+    "keeps PowerShell Invoke-Item when Folder\\shell\\open\\command points to a replacement handler",
+    {
+      directory: { stdout: STOCK_FOLDER_VERB },
+      directorySubkeys: { stdout: STOCK_DIRECTORY_SUBKEYS },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      directoryOpen: { exitCode: 1 },
+      folderOpen: { stdout: REPLACEMENT_OPEN_COMMAND },
+    },
+    false,
+  ],
+  [
+    "keeps PowerShell Invoke-Item when Directory\\shell\\open\\command points to a replacement handler",
+    {
+      directory: { stdout: STOCK_FOLDER_VERB },
+      directorySubkeys: { stdout: DIRECTORY_SUBKEYS_WITH_OPEN },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      directoryOpen: { stdout: REPLACEMENT_OPEN_COMMAND },
+      folderOpen: { stdout: STOCK_FOLDER_OPEN_COMMAND },
+    },
+    false,
+  ],
+  [
+    "keeps PowerShell Invoke-Item when Directory subkey probe fails instead of assuming open is absent",
+    {
+      directory: { stdout: STOCK_FOLDER_VERB },
+      directorySubkeys: { exitCode: 1 },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      directoryOpen: { exitCode: 1 },
+      folderOpen: { stdout: STOCK_FOLDER_OPEN_COMMAND },
+    },
+    false,
+  ],
+  [
+    "keeps PowerShell Invoke-Item when Directory\\shell\\open exists but its command query fails",
+    {
+      directory: { stdout: STOCK_FOLDER_VERB },
+      directorySubkeys: { stdout: DIRECTORY_SUBKEYS_WITH_OPEN },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      directoryOpen: { exitCode: 1 },
+      folderOpen: { stdout: STOCK_FOLDER_OPEN_COMMAND },
+    },
+    false,
+  ],
+  [
+    "keeps PowerShell Invoke-Item when Folder\\shell\\open\\command lookup fails",
+    {
+      directory: { stdout: STOCK_FOLDER_VERB },
+      directorySubkeys: { stdout: STOCK_DIRECTORY_SUBKEYS },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      directoryOpen: { exitCode: 1 },
+      folderOpen: { exitCode: 1 },
+    },
+    false,
+  ],
+] as const)("%s", ([, registries, directExplorer]) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const binDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-editors-" });
+    const folderDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-folder-" });
+    yield* fileSystem.writeFileString(path.join(binDir, "explorer.EXE"), "");
+    const spawned: ChildProcess.StandardCommand[] = [];
+    const exit = yield* Effect.gen(function* () {
+      const launcher = yield* ExternalLauncher.ExternalLauncher;
+      return yield* launcher
+        .launchEditor({
+          editor: "file-manager",
+          cwd: folderDir.replaceAll("\\", "/"),
+        })
+        .pipe(Effect.exit);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          platform: "win32",
+          env: { PATH: binDir, PATHEXT: ".COM;.EXE;.BAT;.CMD", SYSTEMROOT: "C:\\Windows" },
+          onSpawn: (command) => spawned.push(command),
+          spawnResult: (command) => {
+            if (!command.command.endsWith("reg.exe")) return undefined;
+            const key = command.args[1] ?? "";
+            const isDefaultOnly = command.args.includes("/ve");
+            if (key === "HKCR\\Directory\\shell" && isDefaultOnly) return registries.directory;
+            if (key === "HKCR\\Directory\\shell" && !isDefaultOnly) {
+              return registries.directorySubkeys;
+            }
+            if (key === "HKCR\\Folder\\shell" && isDefaultOnly) return registries.folder;
+            if (key === "HKCR\\Directory\\shell\\open\\command") return registries.directoryOpen;
+            if (key === "HKCR\\Folder\\shell\\open\\command") return registries.folderOpen;
+            return { exitCode: 1 };
+          },
+        }),
+      ),
+    );
+
+    if (directExplorer) {
+      assert.isTrue(Exit.isSuccess(exit));
+      assert.deepEqual(
+        spawned.map((command) => [command.command, command.args]),
+        [
+          ["C:\\Windows\\System32\\reg.exe", ["query", "HKCR\\Directory\\shell", "/ve"]],
+          ["C:\\Windows\\System32\\reg.exe", ["query", "HKCR\\Folder\\shell", "/ve"]],
+          ["C:\\Windows\\System32\\reg.exe", ["query", "HKCR\\Directory\\shell"]],
+          ["C:\\Windows\\System32\\reg.exe", ["query", "HKCR\\Folder\\shell\\open\\command"]],
+          ["C:\\Windows\\explorer.exe", [folderDir.replaceAll("/", "\\")]],
+        ],
+      );
+    } else if (windowsHost) {
+      assert.isTrue(Exit.isSuccess(exit));
+      assert.equal(
+        spawned.at(-1)?.command,
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      );
+      const encoded = String(spawned.at(-1)?.args.at(-1) ?? "");
+      assert.include(
+        Buffer.from(encoded, "base64").toString("utf16le"),
+        "Invoke-Item -LiteralPath",
+      );
+    } else {
+      assert.isTrue(Exit.isFailure(exit));
+      if (Exit.isFailure(exit)) {
+        const error = Cause.squash(exit.cause);
+        assert.instanceOf(error, ExternalLauncher.ExternalLauncherCommandNotFoundError);
+        assert.equal(
+          (error as ExternalLauncher.ExternalLauncherCommandNotFoundError).command,
+          "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        );
+      }
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  [
+    "opens Windows drive roots directly with Explorer when Drive, Folder, and open command are stock",
+    "C:/",
+    {
+      drive: { stdout: STOCK_FOLDER_VERB },
+      driveSubkeys: { stdout: STOCK_DRIVE_SUBKEYS },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      driveOpen: { exitCode: 1 },
+      folderOpen: { stdout: STOCK_FOLDER_OPEN_COMMAND },
+    },
+    true,
+  ],
+  [
+    "keeps PowerShell Invoke-Item for drive roots when a replacement file manager is registered on Drive",
+    "C:/",
+    {
+      drive: { stdout: "    (Default)    REG_SZ    openindopus\r\n" },
+      driveSubkeys: { stdout: STOCK_DRIVE_SUBKEYS },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      driveOpen: { exitCode: 1 },
+      folderOpen: { stdout: STOCK_FOLDER_OPEN_COMMAND },
+    },
+    false,
+  ],
+  [
+    "normalizes C:/. to drive root before checking Drive handler so replacement Drive verbs are honored",
+    "C:/.",
+    {
+      drive: { stdout: "    (Default)    REG_SZ    openindopus\r\n" },
+      driveSubkeys: { stdout: STOCK_DRIVE_SUBKEYS },
+      folder: { stdout: STOCK_FOLDER_UNSET },
+      driveOpen: { exitCode: 1 },
+      folderOpen: { stdout: STOCK_FOLDER_OPEN_COMMAND },
+    },
+    false,
+  ],
+] as const)("%s", ([, targetCwd, registries, directExplorer]) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const binDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-editors-" });
+    yield* fileSystem.writeFileString(path.join(binDir, "explorer.EXE"), "");
+    const spawned: ChildProcess.StandardCommand[] = [];
+    const exit = yield* Effect.gen(function* () {
+      const launcher = yield* ExternalLauncher.ExternalLauncher;
+      return yield* launcher
+        .launchEditor({
+          editor: "file-manager",
+          cwd: targetCwd,
+        })
+        .pipe(Effect.exit);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          platform: "win32",
+          env: { PATH: binDir, PATHEXT: ".COM;.EXE;.BAT;.CMD", SYSTEMROOT: "C:\\Windows" },
+          existingDirectories: [targetCwd],
+          onSpawn: (command) => spawned.push(command),
+          spawnResult: (command) => {
+            if (!command.command.endsWith("reg.exe")) return undefined;
+            const key = command.args[1] ?? "";
+            const isDefaultOnly = command.args.includes("/ve");
+            if (key === "HKCR\\Drive\\shell" && isDefaultOnly) return registries.drive;
+            if (key === "HKCR\\Drive\\shell" && !isDefaultOnly) return registries.driveSubkeys;
+            if (key === "HKCR\\Folder\\shell" && isDefaultOnly) return registries.folder;
+            if (key === "HKCR\\Drive\\shell\\open\\command") return registries.driveOpen;
+            if (key === "HKCR\\Folder\\shell\\open\\command") return registries.folderOpen;
+            return { exitCode: 1 };
+          },
+        }),
+      ),
+    );
+
+    if (directExplorer) {
+      assert.isTrue(Exit.isSuccess(exit));
+      assert.deepEqual(
+        spawned.map((command) => [command.command, command.args]),
+        [
+          ["C:\\Windows\\System32\\reg.exe", ["query", "HKCR\\Drive\\shell", "/ve"]],
+          ["C:\\Windows\\System32\\reg.exe", ["query", "HKCR\\Folder\\shell", "/ve"]],
+          ["C:\\Windows\\System32\\reg.exe", ["query", "HKCR\\Drive\\shell"]],
+          ["C:\\Windows\\System32\\reg.exe", ["query", "HKCR\\Folder\\shell\\open\\command"]],
+          ["C:\\Windows\\explorer.exe", ["C:\\"]],
+        ],
+      );
+    } else if (windowsHost) {
+      assert.isTrue(Exit.isSuccess(exit));
+      assert.equal(
+        spawned.at(-1)?.command,
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      );
+      const encoded = String(spawned.at(-1)?.args.at(-1) ?? "");
+      assert.include(
+        Buffer.from(encoded, "base64").toString("utf16le"),
+        "Invoke-Item -LiteralPath",
+      );
+    } else {
+      assert.isTrue(Exit.isFailure(exit));
+      if (Exit.isFailure(exit)) {
+        const error = Cause.squash(exit.cause);
+        assert.instanceOf(error, ExternalLauncher.ExternalLauncherCommandNotFoundError);
+        assert.equal(
+          (error as ExternalLauncher.ExternalLauncherCommandNotFoundError).command,
+          "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        );
+      }
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("fails fast on a missing folder in file-manager without spawning any subprocess", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const binDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-editors-" });
+    yield* fileSystem.writeFileString(path.join(binDir, "explorer.EXE"), "");
+    const missing = path.join(binDir, "deleted-worktree");
+    const spawned: ChildProcess.StandardCommand[] = [];
+    const exit = yield* Effect.gen(function* () {
+      const launcher = yield* ExternalLauncher.ExternalLauncher;
+      return yield* launcher
+        .launchEditor({ editor: "file-manager", cwd: missing })
+        .pipe(Effect.exit);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          platform: "win32",
+          env: { PATH: binDir, PATHEXT: ".COM;.EXE;.BAT;.CMD", SYSTEMROOT: "C:\\Windows" },
+          onSpawn: (command) => spawned.push(command),
+        }),
+      ),
+    );
+
+    assert.isTrue(Exit.isFailure(exit));
+    if (Exit.isFailure(exit)) {
+      const error = Cause.squash(exit.cause);
+      assert.instanceOf(error, ExternalLauncher.ExternalLauncherRevealTargetMissingError);
+      assert.equal(error.message, `No file or folder exists at ${missing}`);
+    }
+    assert.deepEqual(spawned, []);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

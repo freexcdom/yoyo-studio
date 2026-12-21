@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Tests run the native status fixture on a loopback HTTP server.
+import * as NodeHttp from "node:http";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -5,7 +8,9 @@ import {
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   type ChatAttachment,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
@@ -15,11 +20,13 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import {
   applyAntigravityAcpModelSelection,
-  antigravityClientInfo,
   antigravityPermissionDisposition,
+  antigravityServesT3Code,
   antigravitySessionMeta,
   antigravitySessionMode,
   buildAntigravityPrompt,
+  readAntigravityProfileMcpNames,
+  waitForAntigravityProfileMcpServers,
 } from "./AntigravityAcpSupport.ts";
 
 const modelConfig = {
@@ -42,51 +49,49 @@ function makeModelRuntime(
     if (failure) return yield* failure;
     selections.push(model);
   });
-  const setConfigOption = Effect.fn("AntigravityAcpSupportTest.setConfigOption")(function* (
+  const setConfigOption = (
     configId: string,
     value: string | boolean,
     options?: { readonly allowUnlistedValue?: boolean },
-  ) {
-    selections.push(
-      `${configId}=${String(value)}${options?.allowUnlistedValue === true ? " (unlisted)" : ""}`,
-    );
-    return { configOptions };
-  });
+  ) =>
+    Effect.sync(() => {
+      selections.push(
+        `${configId}=${String(value)}${options?.allowUnlistedValue === true ? " (unlisted)" : ""}`,
+      );
+      return { configOptions };
+    });
   return {
     runtime: { getConfigOptions: Effect.succeed(configOptions), setModel, setConfigOption },
     selections,
   };
 }
 
-describe("Antigravity release gates", () => {
+describe("antigravityServesT3Code", () => {
+  // The model manifest accepts the same `v` and `agy_acp_server_` prefixes.
   it.each([
-    { version: "1.5.0", ownName: false, advertisedAppend: false },
-    { version: "1.5.1", ownName: true, advertisedAppend: false },
-    { version: "1.5.7", ownName: true, advertisedAppend: true },
-    { version: undefined, ownName: false, advertisedAppend: false },
-    { version: "unknown", ownName: false, advertisedAppend: false },
-  ])(
-    "$version: advertised system append $advertisedAppend, own client name $ownName",
-    ({ version, ownName, advertisedAppend }) => {
-      const initialize = {
-        protocolVersion: 1,
-        ...(advertisedAppend
-          ? { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }
-          : {}),
-        ...(version === undefined
-          ? {}
-          : { agentInfo: { name: "Antigravity ACP Server", version } }),
-      };
-      // Helpers send no append.
-      expect(antigravitySessionMeta(initialize)).toBeUndefined();
-      expect(antigravitySessionMeta(initialize, "<pull_request_linking/>")).toEqual(
-        advertisedAppend
-          ? { antigravity: { systemPrompt: { append: "<pull_request_linking/>" } } }
-          : undefined,
-      );
-      expect(antigravityClientInfo(version).name).toBe(ownName ? "t3-code" : "zed");
-    },
-  );
+    ["1.5.0", false],
+    ["1.5.1", true],
+  ] as const)("%s → %s", (version, serves) => {
+    expect(antigravityServesT3Code(version)).toBe(serves);
+  });
+});
+
+describe("Antigravity system prompt append", () => {
+  it.each([false, true])("advertised append %s", (advertisedAppend) => {
+    const initialize = {
+      protocolVersion: 1,
+      ...(advertisedAppend
+        ? { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }
+        : {}),
+    };
+    // Helpers send no append.
+    expect(antigravitySessionMeta(initialize)).toBeUndefined();
+    expect(antigravitySessionMeta(initialize, "<pull_request_linking/>")).toEqual(
+      advertisedAppend
+        ? { antigravity: { systemPrompt: { append: "<pull_request_linking/>" } } }
+        : undefined,
+    );
+  });
 });
 
 describe("Antigravity Auto", () => {
@@ -721,5 +726,171 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
         errorMessage: "Could not read attachment 'screen.png'.",
       });
     }),
+  );
+});
+
+describe("readAntigravityProfileMcpNames", () => {
+  it.effect("waits only for servers of plugins agy loads and enabled profile servers", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fs.makeTempDirectoryScoped();
+      const configDir = path.join(profile, "config");
+      const plugins = path.join(configDir, "plugins");
+      yield* fs.makeDirectory(configDir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(configDir, "mcp_config.json"),
+        JSON.stringify({
+          mcpServers: {
+            profileSrv: { command: "x" },
+            disabledSrv: { command: "y", disabled: true },
+          },
+        }),
+      );
+      yield* fs.writeFileString(
+        path.join(configDir, "config.json"),
+        JSON.stringify({
+          plugins: {
+            forcedOn: { enabled: true },
+            forcedOff: { enabled: false },
+          },
+        }),
+      );
+      const mcpConfig = JSON.stringify({ mcpServers: { srv: { command: "x" } } });
+      const addPlugin = Effect.fn("addPlugin")(function* (
+        name: string,
+        manifest?: object | string,
+        manifestSegments: ReadonlyArray<string> = ["plugin.json"],
+      ) {
+        const directory = path.join(plugins, name);
+        yield* fs.makeDirectory(directory, { recursive: true });
+        yield* fs.writeFileString(path.join(directory, "mcp_config.json"), mcpConfig);
+        if (manifest !== undefined) {
+          const manifestPath = path.join(directory, ...manifestSegments);
+          yield* fs.makeDirectory(path.dirname(manifestPath), { recursive: true });
+          yield* fs.writeFileString(
+            manifestPath,
+            typeof manifest === "string" ? manifest : JSON.stringify(manifest),
+          );
+        }
+      });
+      yield* addPlugin("on", { name: "on" });
+      yield* addPlugin("forcedOn", { name: "forcedOn", disabled: true }, [
+        ".antigravity-plugin",
+        "plugin.json",
+      ]);
+      yield* addPlugin("forcedOff", { name: "forcedOff" });
+      yield* addPlugin("shipoff", { name: "shipoff", disabled: true });
+      yield* addPlugin("badjson", "{not-json");
+      yield* addPlugin("shadowedbad", "{not-json", [".antigravity-plugin", "plugin.json"]);
+      yield* fs.writeFileString(
+        path.join(plugins, "shadowedbad", "plugin.json"),
+        JSON.stringify({ name: "shadowedbad" }),
+      );
+      yield* addPlugin("nomanifest");
+
+      expect(yield* readAntigravityProfileMcpNames(profile)).toEqual([
+        "profileSrv",
+        "forcedOn_srv",
+        "on_srv",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("waitForAntigravityProfileMcpServers transient retries", () => {
+  it.live.each(["http_503", "truncated_json", "delayed_port_line"] as const)(
+    "retries transient %s until profile MCP servers report READY",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fs.makeTempDirectoryScoped();
+        const configDir = path.join(profile, "config");
+        yield* fs.makeDirectory(configDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(configDir, "mcp_config.json"),
+          JSON.stringify({ mcpServers: { slow: { command: "x" } } }),
+        );
+        const logFile = path.join(profile, "antigravity-acp", "log", "acp-server.log");
+        yield* fs.makeDirectory(path.dirname(logFile), { recursive: true });
+
+        let hits = 0;
+        const server = yield* Effect.acquireRelease(
+          Effect.promise(
+            () =>
+              new Promise<NodeHttp.Server>((resolve) => {
+                const httpServer = NodeHttp.createServer((_request, response) => {
+                  hits += 1;
+                  if (scenario === "http_503" && hits === 1) {
+                    response.statusCode = 503;
+                    response.end("service starting");
+                    return;
+                  }
+                  if (scenario === "truncated_json" && hits === 1) {
+                    response.setHeader("Content-Type", "application/json");
+                    response.end('{"states":[{"spec":{"serverName":"slow"');
+                    return;
+                  }
+                  response.setHeader("Content-Type", "application/json");
+                  response.end(
+                    JSON.stringify({
+                      states: [{ spec: { serverName: "slow" }, status: "MCP_SERVER_STATUS_READY" }],
+                    }),
+                  );
+                });
+                httpServer.listen(0, "127.0.0.1", () => resolve(httpServer));
+              }),
+          ),
+          (httpServer) =>
+            Effect.sync(() => {
+              httpServer.close();
+              httpServer.closeAllConnections();
+            }),
+        );
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("Expected an HTTP listener");
+
+        const portLine = `I1207 12:00:00.000000      50 server.go:1427] Language server listening on random port at ${address.port} for HTTP\n`;
+        if (scenario !== "delayed_port_line") {
+          yield* fs.writeFileString(logFile, portLine);
+        }
+
+        const firstMissingRead = yield* Deferred.make<void>();
+        const observedFs: FileSystem.FileSystem =
+          scenario === "delayed_port_line"
+            ? {
+                ...fs,
+                readFileString: (target, encoding) =>
+                  fs
+                    .readFileString(target, encoding)
+                    .pipe(
+                      Effect.tapError(() =>
+                        target === logFile
+                          ? Deferred.succeed(firstMissingRead, undefined).pipe(Effect.asVoid)
+                          : Effect.void,
+                      ),
+                    ),
+              }
+            : fs;
+
+        const waitFiber = yield* Effect.forkChild(
+          waitForAntigravityProfileMcpServers(profile, logFile, {
+            pollInterval: "25 millis",
+            timeout: "3 seconds",
+          }).pipe(Effect.provideService(FileSystem.FileSystem, observedFs)),
+          { startImmediately: true },
+        );
+
+        if (scenario === "delayed_port_line") {
+          // Write the port line only after the first poll actually observes the log file missing.
+          yield* Deferred.await(firstMissingRead);
+          yield* fs.writeFileString(logFile, portLine);
+        }
+
+        const outcome = yield* Fiber.join(waitFiber);
+        expect(outcome).toBe("ready");
+        expect(hits).toBe(scenario === "delayed_port_line" ? 1 : 2);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

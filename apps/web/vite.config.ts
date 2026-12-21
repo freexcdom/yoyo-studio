@@ -1,5 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Vite config runs before any Effect runtime.
 import * as NodeFSP from "node:fs/promises";
+import * as NodeURL from "node:url";
 import * as NodeZlib from "node:zlib";
 
 import react from "@vitejs/plugin-react";
@@ -8,7 +9,7 @@ import compression from "compression";
 import { playwright } from "vite-plus/test/browser-playwright";
 import { defineProject, type TestProjectInlineConfiguration } from "vite-plus/test/config";
 import "vite-plus/test/config";
-import { defineConfig, type Connect, type Plugin } from "vite-plus";
+import { defineConfig, normalizePath, type Connect, type Plugin } from "vite-plus";
 import * as Hash from "effect/Hash";
 import pkg from "./package.json" with { type: "json" };
 import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
@@ -84,6 +85,26 @@ const buildSourcemap: boolean | "hidden" =
       ? "hidden"
       : true;
 
+function nameStartupSharedChunk(name: string) {
+  const main = normalizePath(NodeURL.fileURLToPath(new URL("./src/main.tsx", import.meta.url)));
+  let startupDependencies: Set<string> | undefined;
+  return (
+    id: string,
+    context: { getModuleInfo: (id: string) => { importedIds: readonly string[] } | null },
+  ) => {
+    if (startupDependencies === undefined) {
+      startupDependencies = new Set([main]);
+      for (const module of startupDependencies) {
+        for (const dependency of context.getModuleInfo(module)?.importedIds ?? []) {
+          startupDependencies.add(dependency);
+        }
+      }
+      startupDependencies.delete(main);
+    }
+    return startupDependencies.has(id) ? name : null;
+  };
+}
+
 const unitTestProject = {
   extends: true,
   test: {
@@ -110,6 +131,7 @@ const browserTestProject = {
   optimizeDeps: {
     include: [
       "vite-plus/test/browser",
+      "lucide-react/dist/cjs/lucide-react.js",
       "@base-ui/react/autocomplete",
       "@effect/vitest",
       "@pierre/diffs/ssr",
@@ -286,7 +308,7 @@ function bootstrapTitlePlugin(): Plugin {
         hostedAppChannel: configuredHostedAppChannel,
         development,
       });
-      const title = formatAppDisplayName({ baseName: "T3 Code", stageLabel });
+      const title = formatAppDisplayName({ baseName: "Yoyo Studio", stageLabel });
       return html.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`);
     },
   };
@@ -341,6 +363,7 @@ export default defineConfig(({ command }) => {
     ],
     optimizeDeps: {
       include: [
+        "lucide-react/dist/cjs/lucide-react.js",
         "@clerk/clerk-js",
         "@clerk/react/internal",
         "@pierre/diffs",
@@ -431,6 +454,31 @@ export default defineConfig(({ command }) => {
       ...(builtDev ? { watch: { exclude: rolldownWatchExclude } } : {}),
       rolldownOptions: {
         output: {
+          ...(!builtDev
+            ? {
+                codeSplitting: {
+                  groups: [
+                    {
+                      name: nameStartupSharedChunk("web-react"),
+                      test: /[/\\](?:react|react-dom|scheduler)[/\\]/,
+                      priority: 30,
+                    },
+                    {
+                      name: nameStartupSharedChunk("web-effect"),
+                      test: /[/\\](?:effect|@effect)[/\\]/,
+                      minShareCount: 2,
+                      priority: 20,
+                    },
+                    {
+                      name: nameStartupSharedChunk("startup-shared"),
+                      test: /\.[cm]?[jt]sx?$/,
+                      minShareCount: 12,
+                      maxModuleSize: 8 * 1024,
+                    },
+                  ],
+                },
+              }
+            : {}),
           // PDF.js resolves decoder modules and ICC data relative to wasmUrl.
           assetFileNames: (asset) =>
             asset.originalFileNames.some((path) => /[/\\]pdfjs-dist[/\\]wasm[/\\]/.test(path))

@@ -7,6 +7,7 @@ import type { Project } from "../types";
 import {
   buildCommandPaletteProjectMetadata,
   buildProjectActionItems,
+  type CommandPaletteItemArchive,
   type CommandPaletteItemPin,
   type CommandPaletteProject,
   ITEM_ICON_CLASS,
@@ -27,6 +28,7 @@ interface ProjectItemsInput {
   readonly locationByEnvironmentId: ReadonlyMap<EnvironmentId, CommandPaletteProjectLocation>;
   readonly runProject: (project: CommandPaletteProject) => Promise<void>;
   readonly pin?: (project: CommandPaletteProject) => CommandPaletteItemPin | null;
+  readonly archive?: (project: CommandPaletteProject) => CommandPaletteItemArchive | null;
 }
 
 function projectFaviconIcon(project: Project) {
@@ -71,6 +73,7 @@ export function buildProjectSearchItems(input: ProjectItemsInput, resolve: Messa
     icon: projectFaviconIcon,
     runProject: input.runProject,
     ...(input.pin ? { pin: input.pin } : {}),
+    ...(input.archive ? { archive: input.archive } : {}),
   });
 }
 
@@ -99,6 +102,7 @@ export function buildNewThreadInProjectItems(
     icon: projectFaviconIcon,
     runProject: input.runProject,
     ...(input.pin ? { pin: input.pin } : {}),
+    ...(input.archive ? { archive: input.archive } : {}),
   });
 }
 

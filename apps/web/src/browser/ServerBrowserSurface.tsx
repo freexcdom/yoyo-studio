@@ -153,6 +153,7 @@ export function ServerBrowserSurface(props: {
   readonly followSize?: boolean;
   readonly controlPosition?: "top" | "bottom";
   readonly onFirstFrame?: () => void;
+  readonly onFrameSize?: (size: { readonly width: number; readonly height: number }) => void;
   readonly onNoFrames?: () => void;
   readonly onViewport?: (viewport: PreviewStreamViewport) => void;
   readonly onControl?: (control: PreviewStreamControl | null) => void;
@@ -169,6 +170,7 @@ export function ServerBrowserSurface(props: {
     followSize = true,
     controlPosition = "top",
     onFirstFrame,
+    onFrameSize,
     onNoFrames,
     onViewport,
     onControl,
@@ -224,6 +226,9 @@ export function ServerBrowserSurface(props: {
   const probeRef = useRef<TouchProbe | null>(null);
   const lastProbeRef = useRef<{ x: number; y: number; editable: boolean; at: number } | null>(null);
   const firstFrame = useEffectEvent(() => onFirstFrame?.());
+  const frameSizeChanged = useEffectEvent(
+    (size: { readonly width: number; readonly height: number }) => onFrameSize?.(size),
+  );
   const noFrames = useEffectEvent(() => onNoFrames?.());
   const [framesStalled, setFramesStalled] = useState(false);
   const viewportChanged = useEffectEvent((viewport: PreviewStreamViewport) =>
@@ -386,7 +391,18 @@ export function ServerBrowserSurface(props: {
       if (noFrameTimer !== null) clearTimeout(noFrameTimer);
       noFrameTimer = null;
     };
+    let lastPaintedWidth = 0;
+    let lastPaintedHeight = 0;
     const painter = createPreviewFramePainter(canvas, () => {
+      if (
+        canvas.width > 0 &&
+        canvas.height > 0 &&
+        (canvas.width !== lastPaintedWidth || canvas.height !== lastPaintedHeight)
+      ) {
+        lastPaintedWidth = canvas.width;
+        lastPaintedHeight = canvas.height;
+        frameSizeChanged({ width: canvas.width, height: canvas.height });
+      }
       if (hasFrameRef.current) return;
       hasFrameRef.current = true;
       clearNoFrameTimer();

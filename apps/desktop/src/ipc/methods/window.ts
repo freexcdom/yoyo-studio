@@ -3,7 +3,13 @@ import {
   ContextMenuSource,
   DesktopAppBrandingSchema,
   DesktopEnvironmentBootstrapSchema,
+  DesktopMainWindowRouteTargetSchema,
   DesktopMediaReadSchema,
+  DesktopOpenInFileManagerInputSchema,
+  DesktopOpenInFileManagerResultSchema,
+  DesktopRoomsWindowOpenInputSchema,
+  DesktopRoomsWindowStateSchema,
+  DesktopRoomsWindowTargetSchema,
   DesktopThemeSchema,
   EDITORS,
   EditorId,
@@ -33,6 +39,7 @@ import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
 import * as DesktopManagedPolicy from "../../app/DesktopManagedPolicy.ts";
 import * as DesktopPrimaryPaste from "../../app/DesktopPrimaryPaste.ts";
 import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
+import * as DesktopWindow from "../../window/DesktopWindow.ts";
 import * as DesktopShellEnvironment from "../../shell/DesktopShellEnvironment.ts";
 import * as DesktopWslBackend from "../../wsl/DesktopWslBackend.ts";
 import * as DesktopWslEnvironment from "../../wsl/DesktopWslEnvironment.ts";
@@ -102,9 +109,15 @@ export const installRelayTelemetryEnabled = Effect.fn("desktop.ipc.window.instal
         result: Schema.NullOr(Schema.Boolean),
         handler: () =>
           shellEnvironment.discoveryFinished.pipe(
-            Effect.map((known) =>
-              !policyAllows || !isRelayTracingEnabled(env) ? false : known ? true : null,
-            ),
+            Effect.map((known) => {
+              if (!policyAllows) return false;
+              if (!known) {
+                return env.T3CODE_TELEMETRY_ENABLED?.trim() && !isRelayTracingEnabled(env)
+                  ? false
+                  : null;
+              }
+              return isRelayTracingEnabled(env);
+            }),
           ),
       }),
     );
@@ -138,11 +151,29 @@ export const getPreferredSystemLanguages = DesktopIpc.makeSyncIpcMethod({
   }),
 });
 
+const findTrustedSenderWindow = (
+  electronWindow: ElectronWindow.ElectronWindow["Service"],
+  event: DesktopIpc.DesktopIpcInvokeEvent | undefined,
+): Effect.Effect<Option.Option<Electron.BrowserWindow>> => {
+  if (event === undefined) return Effect.succeedNone;
+  return Effect.map(electronWindow.trustedAppWindows, (windows) =>
+    Option.fromNullishOr(
+      windows.find(
+        (window) => !window.isDestroyed() && window.webContents.id === event.sender.id,
+      ) ?? null,
+    ),
+  );
+};
+
 export const getWindowFullscreenState = DesktopIpc.makeSyncIpcMethod({
   channel: IpcChannels.GET_WINDOW_FULLSCREEN_STATE_CHANNEL,
   result: Schema.Boolean,
-  handler: Effect.fn("desktop.ipc.window.getWindowFullscreenState")(function* () {
+  handler: Effect.fn("desktop.ipc.window.getWindowFullscreenState")(function* (event) {
     const electronWindow = yield* ElectronWindow.ElectronWindow;
+    const senderWindow = yield* findTrustedSenderWindow(electronWindow, event);
+    if (Option.isSome(senderWindow)) {
+      return senderWindow.value.isFullScreen();
+    }
     const window = yield* electronWindow.currentMainOrFirst;
     return Option.isSome(window) && window.value.isFullScreen();
   }),
@@ -368,6 +399,25 @@ export const openExternal = DesktopIpc.makeIpcMethod({
   }),
 });
 
+export const openInFileManager = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.OPEN_IN_FILE_MANAGER_CHANNEL,
+  payload: DesktopOpenInFileManagerInputSchema,
+  result: DesktopOpenInFileManagerResultSchema,
+  handler: Effect.fn("desktop.ipc.window.openInFileManager")(function* (input, event) {
+    const electronWindow = yield* ElectronWindow.ElectronWindow;
+    const window = yield* findTrustedSenderWindow(electronWindow, event);
+    if (Option.isNone(window)) {
+      return {
+        ok: false,
+        code: "open-failed",
+        message: "Unauthorized renderer.",
+      } as const;
+    }
+    const shell = yield* ElectronShell.ElectronShell;
+    return yield* shell.openInFileManager(input);
+  }),
+});
+
 const READ_MEDIA_MAX_BYTES = 256 * 1024 * 1024;
 
 // No URL field: media URLs can carry signed query tokens.
@@ -382,13 +432,9 @@ export const readMedia = DesktopIpc.makeIpcMethod({
   payload: Schema.String,
   result: Schema.NullOr(DesktopMediaReadSchema),
   handler: Effect.fn("desktop.ipc.window.readMedia")(function* (url, event) {
-    const window = yield* (yield* ElectronWindow.ElectronWindow).main;
-    if (
-      event === undefined ||
-      Option.isNone(window) ||
-      window.value.webContents.id !== event.sender.id ||
-      !/^https?:$/.test(URL.parse(url)?.protocol ?? "")
-    ) {
+    const electronWindow = yield* ElectronWindow.ElectronWindow;
+    const window = yield* findTrustedSenderWindow(electronWindow, event);
+    if (Option.isNone(window) || !/^https?:$/.test(URL.parse(url)?.protocol ?? "")) {
       return null;
     }
     const session = window.value.webContents.session;
@@ -465,13 +511,8 @@ export const pasteAsText = DesktopIpc.makeIpcMethod({
   result: Schema.Void,
   handler: Effect.fn("desktop.ipc.window.pasteAsText")(function* (_input, event) {
     const electronWindow = yield* ElectronWindow.ElectronWindow;
-    const window = yield* electronWindow.main;
-    if (
-      event === undefined ||
-      Option.isNone(window) ||
-      window.value.isDestroyed() ||
-      window.value.webContents.id !== event.sender.id
-    ) {
+    const window = yield* findTrustedSenderWindow(electronWindow, event);
+    if (Option.isNone(window)) {
       return;
     }
     const focused = Electron.webContents.getFocusedWebContents();
@@ -491,15 +532,38 @@ export const revealWindow = DesktopIpc.makeIpcMethod({
   result: Schema.Void,
   handler: Effect.fn("desktop.ipc.window.revealWindow")(function* (_input, event) {
     const electronWindow = yield* ElectronWindow.ElectronWindow;
+    const window = yield* findTrustedSenderWindow(electronWindow, event);
+    if (Option.isNone(window)) {
+      return;
+    }
+    yield* electronWindow.reveal(window.value);
+  }),
+});
+
+export const hideWindowToTray = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.HIDE_WINDOW_TO_TRAY_CHANNEL,
+  senderScope: "main-window",
+  payload: Schema.Undefined,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.window.hideWindowToTray")(function* (_input, event) {
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    const electronWindow = yield* ElectronWindow.ElectronWindow;
     const window = yield* electronWindow.main;
     if (
       event === undefined ||
       Option.isNone(window) ||
+      window.value.isDestroyed() ||
       window.value.webContents.id !== event.sender.id
     ) {
       return;
     }
-    yield* electronWindow.reveal(window.value);
+    yield* Effect.sync(() => {
+      if (environment.platform === "darwin") {
+        window.value.minimize();
+      } else {
+        window.value.hide();
+      }
+    });
   }),
 });
 
@@ -529,16 +593,11 @@ export const syncHtmlFullscreen = DesktopIpc.makeIpcMethod({
   result: Schema.Void,
   handler: Effect.fn("desktop.ipc.window.syncHtmlFullscreen")(function* (fullscreen, event) {
     const electronWindow = yield* ElectronWindow.ElectronWindow;
-    const main = yield* electronWindow.main;
-    if (
-      event === undefined ||
-      Option.isNone(main) ||
-      main.value.isDestroyed() ||
-      main.value.webContents.id !== event.sender.id
-    ) {
+    const senderWindow = yield* findTrustedSenderWindow(electronWindow, event);
+    if (Option.isNone(senderWindow)) {
       return;
     }
-    const window = main.value;
+    const window = senderWindow.value;
     const state = htmlFullscreenState(window);
     if (fullscreen) {
       // macOS reports fullscreen until its exit animation ends, and Electron queues the re-entry.
@@ -609,4 +668,64 @@ export const restartAudioService = DesktopIpc.makeIpcMethod({
   payload: Schema.Void,
   result: Schema.Boolean,
   handler: ElectronAudio.restart,
+});
+
+export const openRoomsWindow = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.OPEN_ROOMS_WINDOW_CHANNEL,
+  payload: Schema.UndefinedOr(DesktopRoomsWindowOpenInputSchema),
+  result: DesktopRoomsWindowStateSchema,
+  handler: Effect.fn("desktop.ipc.window.openRoomsWindow")(function* (input) {
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
+    return yield* desktopWindow.openRoomsWindow(input);
+  }),
+});
+
+export const closeRoomsWindow = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.CLOSE_ROOMS_WINDOW_CHANNEL,
+  payload: Schema.Undefined,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.window.closeRoomsWindow")(function* () {
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
+    yield* desktopWindow.closeRoomsWindow;
+  }),
+});
+
+export const dockRoomsToMainWindow = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.DOCK_ROOMS_TO_MAIN_WINDOW_CHANNEL,
+  payload: Schema.UndefinedOr(DesktopRoomsWindowTargetSchema),
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.window.dockRoomsToMainWindow")(function* (input) {
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
+    yield* desktopWindow.dockRoomsToMainWindow(input);
+  }),
+});
+
+export const setRoomsWindowAlwaysOnTop = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.SET_ROOMS_WINDOW_ALWAYS_ON_TOP_CHANNEL,
+  payload: Schema.Boolean,
+  result: DesktopRoomsWindowStateSchema,
+  handler: Effect.fn("desktop.ipc.window.setRoomsWindowAlwaysOnTop")(function* (alwaysOnTop) {
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
+    return yield* desktopWindow.setRoomsWindowAlwaysOnTop(alwaysOnTop);
+  }),
+});
+
+export const getRoomsWindowState = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.GET_ROOMS_WINDOW_STATE_CHANNEL,
+  payload: Schema.Undefined,
+  result: DesktopRoomsWindowStateSchema,
+  handler: Effect.fn("desktop.ipc.window.getRoomsWindowState")(function* () {
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
+    return yield* desktopWindow.getRoomsWindowState;
+  }),
+});
+
+export const openRouteInMainWindow = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.OPEN_ROUTE_IN_MAIN_WINDOW_CHANNEL,
+  payload: DesktopMainWindowRouteTargetSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.window.openRouteInMainWindow")(function* (target) {
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
+    yield* desktopWindow.openRouteInMainWindow(target);
+  }),
 });

@@ -8,7 +8,10 @@ export async function runCliCommand() {
   // Install the socket guard before importing code that can open outbound connections.
   const { ignoreMacosTypeOfServiceEinval } = await import("./outboundHttp.ts");
   ignoreMacosTypeOfServiceEinval();
-  if (command === "__document-text") {
+  if (command === "__remove-worktree-contents") {
+    const { removeWorktreeContents } = await import("./vcs/worktreeContentsWorker.ts");
+    await removeWorktreeContents(process.argv[3]!);
+  } else if (command === "__document-text") {
     const { extractDocumentText } = await import("./provider/documentTextWorker.ts");
     try {
       process.stdout.write(await extractDocumentText(process.argv[3]!, process.argv[4]!));
@@ -27,6 +30,11 @@ export async function runCliCommand() {
     await runAcpMcpCliFastPath(command, process.argv.slice(3));
   } else if (command === "__speech-worker") {
     const mode = process.argv[3];
+    if (mode === "synthesis") {
+      const { runLocalSynthesisWorker } = await import("./speech/localSynthesisWorker.ts");
+      await runLocalSynthesisWorker();
+      return;
+    }
     if (mode !== "discover" && mode !== "model") throw new Error("Unknown speech worker mode.");
     const { runNativeSpeechWorker } = await import("./speech/native.ts");
     await runNativeSpeechWorker(mode, process.argv[4]);

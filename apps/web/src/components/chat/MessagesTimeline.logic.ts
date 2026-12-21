@@ -375,6 +375,54 @@ export function resolveTimelineMinimapHeightStyle(itemCount: number): string {
   return `min(${naturalHeight}px, ${TIMELINE_MINIMAP_MAX_HEIGHT_CSS})`;
 }
 
+export function resolveTimelineTurnShortcutDirection(
+  event: {
+    readonly key: string;
+    readonly altKey: boolean;
+    readonly ctrlKey: boolean;
+    readonly metaKey: boolean;
+    readonly shiftKey: boolean;
+    readonly defaultPrevented?: boolean;
+    readonly isComposing?: boolean;
+    readonly keyCode?: number;
+  },
+  blocked: boolean,
+): -1 | 1 | null {
+  if (blocked || event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+    return null;
+  }
+  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return null;
+  }
+  if (event.key === "ArrowUp") return -1;
+  if (event.key === "ArrowDown") return 1;
+  return null;
+}
+
+export function resolveTimelineAdjacentTurnIndex(input: {
+  readonly currentIndex: number | null;
+  readonly itemCount: number;
+  readonly atEnd: boolean;
+  readonly direction: -1 | 1;
+}): number | null {
+  if (input.itemCount < TIMELINE_MINIMAP_MIN_ITEMS) {
+    return null;
+  }
+  if (input.currentIndex === null) {
+    if (input.direction === -1) return input.itemCount - 1;
+    return input.atEnd ? null : 0;
+  }
+  if (input.direction === -1) {
+    const previous = input.currentIndex - 1;
+    return previous >= 0 ? previous : null;
+  }
+  if (input.atEnd) {
+    return null;
+  }
+  const next = input.currentIndex + 1;
+  return next < input.itemCount ? next : null;
+}
+
 export function resolveTimelineMinimapTopPercent(index: number, itemCount: number): number {
   if (itemCount <= 1) {
     return 0;
@@ -586,6 +634,8 @@ type MessagesTimelineRowContent =
       summaryKind: ToolGroupSummaryKind;
       toolSurface?: WorkLogEntry["toolSurface"];
       toolIcon?: WorkLogEntry["toolIcon"];
+      /** The group's tool source, so a client can show an icon the provider didn't send. */
+      toolSourceKey?: string;
       hasFailure: boolean;
     }
   | {
@@ -900,7 +950,7 @@ function deriveSupersededAttemptFolds(
 }
 
 // After send, the previous turn stays active until the server creates its replacement.
-function deriveUnsettledRunId(
+export function deriveUnsettledRunId(
   latestRun: TimelineLatestRun | null,
   runningRunId: RunId | null = null,
 ): RunId | null {
@@ -2189,6 +2239,7 @@ export function deriveMessagesTimelineRows(
             summaryKind,
             ...(groupToolSurface ? { toolSurface: groupToolSurface } : {}),
             ...(groupToolIcon ? { toolIcon: groupToolIcon } : {}),
+            ...(primarySourceKey ? { toolSourceKey: primarySourceKey } : {}),
             hasFailure:
               latestToolEntry !== undefined &&
               workEntryDisplayIndicatesToolFailure(latestToolEntry),

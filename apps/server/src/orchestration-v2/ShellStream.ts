@@ -422,21 +422,20 @@ export const loadSubscriberShellSnapshot = Effect.fn("ShellStream.loadSubscriber
     readonly options: ShellSubscriberOptions;
   }) {
     const trims = input.options.omitIdleSubagents || input.options.omitOlderSettled;
-    const read = yield* input.sql
-      .withTransaction(
-        Effect.gen(function* () {
-          const index = trims ? yield* input.listShellIndex : null;
-          return {
-            index,
-            decodeThreads: yield* input.readThreads(
-              index === null ? undefined : shellSubscriberThreadIds(index, input.options),
-            ),
-            projects: yield* input.listProjects,
-            snapshotSequence: yield* input.latestSequence,
-          };
-        }),
-      )
-      .pipe(NodeSqliteClient.readOnly);
+    const read = yield* NodeSqliteClient.withReadOnlyTransaction(
+      input.sql,
+      Effect.gen(function* () {
+        const index = trims ? yield* input.listShellIndex : null;
+        return {
+          index,
+          decodeThreads: yield* input.readThreads(
+            index === null ? undefined : shellSubscriberThreadIds(index, input.options),
+          ),
+          projects: yield* input.listProjects,
+          snapshotSequence: yield* input.latestSequence,
+        };
+      }),
+    );
     const base = buildActiveShellSnapshot({
       projects: read.projects,
       threads: yield* read.decodeThreads,
@@ -466,15 +465,14 @@ export const loadShellSnapshotParts = Effect.fn("ShellStream.loadShellSnapshotPa
   readonly listProjects: Effect.Effect<ReadonlyArray<OrchestrationProjectShell>, E3>;
   readonly latestSequence: Effect.Effect<number, E4>;
 }) {
-  const read = yield* input.sql
-    .withTransaction(
-      Effect.all({
-        decodeThreads: input.readThreads,
-        projects: input.listProjects,
-        snapshotSequence: input.latestSequence,
-      }),
-    )
-    .pipe(NodeSqliteClient.readOnly);
+  const read = yield* NodeSqliteClient.withReadOnlyTransaction(
+    input.sql,
+    Effect.all({
+      decodeThreads: input.readThreads,
+      projects: input.listProjects,
+      snapshotSequence: input.latestSequence,
+    }),
+  );
   return {
     projects: read.projects,
     threads: yield* read.decodeThreads,
@@ -498,19 +496,18 @@ export const loadOlderSettledThreadsPage = Effect.fn("ShellStream.loadOlderSettl
     ) => Effect.Effect<Effect.Effect<OrchestrationV2ThreadShellSnapshot, E3>, E2>;
     readonly latestSequence: Effect.Effect<number, E4>;
   }) {
-    const read = yield* input.sql
-      .withTransaction(
-        Effect.gen(function* () {
-          const listed = yield* input.listThreads;
-          return {
-            listed,
-            decodeThreads:
-              listed.threadIds.length === 0 ? null : yield* input.readThreads(listed.threadIds),
-            snapshotSequence: yield* input.latestSequence,
-          };
-        }),
-      )
-      .pipe(NodeSqliteClient.readOnly);
+    const read = yield* NodeSqliteClient.withReadOnlyTransaction(
+      input.sql,
+      Effect.gen(function* () {
+        const listed = yield* input.listThreads;
+        return {
+          listed,
+          decodeThreads:
+            listed.threadIds.length === 0 ? null : yield* input.readThreads(listed.threadIds),
+          snapshotSequence: yield* input.latestSequence,
+        };
+      }),
+    );
     const threads = read.decodeThreads === null ? [] : (yield* read.decodeThreads).threads;
     const order = new Map(read.listed.threadIds.map((threadId, index) => [threadId, index]));
     return {

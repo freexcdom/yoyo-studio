@@ -1,3 +1,4 @@
+import { ReadAloudPreference, ReadAloudSettings } from "./readAloud.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
   AuthOrchestrationOperateScope,
@@ -16,6 +17,7 @@ import {
   EnvironmentId,
   ForwardCompatibleNullable,
   ForwardCompatibleOptional,
+  IsoDateTime,
   OmittedWhenNull,
   ProjectId,
   ThreadId,
@@ -23,6 +25,7 @@ import {
   TrimmedString,
 } from "./baseSchemas.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
+import { AntigravityLocalUsageThresholds } from "./antigravityUsage.ts";
 import { UsageModelFilter } from "./usage.ts";
 import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
 import { containsSecretReference, SettingsSecretValue } from "./settingsSecretValue.ts";
@@ -63,6 +66,14 @@ import {
   SpeechModelUnloadTimeout,
   SpeechPostProcessingPromptSettings,
 } from "./speech.ts";
+import {
+  DisabledSkills,
+  DisabledSkillsProjectOverride,
+  McpServerConfig,
+  McpServerName,
+  McpServerProjectOverrides,
+  McpServers,
+} from "./agentTools.ts";
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
@@ -363,6 +374,27 @@ export type ToolCallVisibility = typeof ToolCallVisibility.Type;
 export const ScreenReaderAnnouncements = Schema.Literals(["status", "messages", "everything"]);
 export type ScreenReaderAnnouncements = typeof ScreenReaderAnnouncements.Type;
 
+export const ThoughtTranslationMode = Schema.Literals(["bilingual", "immersion"]);
+export type ThoughtTranslationMode = typeof ThoughtTranslationMode.Type;
+const DEFAULT_THOUGHT_TRANSLATION_MODE: ThoughtTranslationMode = "bilingual";
+
+export const ReplyStyleMode = Schema.Literals(["standard", "plain", "boss"]);
+export type ReplyStyleMode = typeof ReplyStyleMode.Type;
+const DEFAULT_REPLY_STYLE_MODE: ReplyStyleMode = "standard";
+
+const THOUGHT_TRANSLATION_ENDPOINT_MAX_LENGTH = 512;
+export const ThoughtTranslationEndpoint = Schema.String.check(
+  Schema.isMaxLength(THOUGHT_TRANSLATION_ENDPOINT_MAX_LENGTH),
+);
+const THOUGHT_TRANSLATION_MODEL_MAX_LENGTH = 160;
+export const ThoughtTranslationModel = Schema.String.check(
+  Schema.isMaxLength(THOUGHT_TRANSLATION_MODEL_MAX_LENGTH),
+);
+const THOUGHT_TRANSLATION_API_KEY_MAX_LENGTH = 512;
+export const ThoughtTranslationApiKey = Schema.String.check(
+  Schema.isMaxLength(THOUGHT_TRANSLATION_API_KEY_MAX_LENGTH),
+);
+
 export const ModelFavorite = Schema.Struct({
   provider: ProviderInstanceId,
   model: TrimmedNonEmptyString,
@@ -398,7 +430,7 @@ export const VoiceTranscriptionDestination = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("cloud"),
     environmentId: EnvironmentId,
-    provider: Schema.Literals(["openai", "xai"]),
+    provider: Schema.Literals(["openai", "xai", "elevenlabs"]),
   }),
   Schema.Struct({
     kind: Schema.Literal("cloud"),
@@ -411,9 +443,12 @@ export type VoiceTranscriptionDestination = typeof VoiceTranscriptionDestination
 
 export const ClientSettingsSchema = Schema.Struct({
   notificationMode: NotificationMode.pipe(
-    Schema.withDecodingDefault(Effect.succeed("off" as const)),
+    Schema.withDecodingDefault(Effect.succeed("sound" as const)),
   ),
   inAppNotificationsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  muteAgentTriggeredCompletions: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(true)),
+  ),
   diffColorScheme: DiffColorScheme.pipe(
     Schema.withDecodingDefault(Effect.succeed("red-green" as const)),
   ),
@@ -513,6 +548,7 @@ export const ClientSettingsSchema = Schema.Struct({
   persistComposerContextStrip: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
+  sharedPanelWidth: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 
   favorites: ModelFavorites.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   providerModelPreferences: ProviderModelPreferences.pipe(
@@ -555,7 +591,19 @@ export const ClientSettingsSchema = Schema.Struct({
   threadDetailsItems: Schema.Record(Schema.String, Schema.Boolean).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
-  sidebarWorkingShelfEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  // Thread details card section ids, top first. Sections missing here take their default place,
+  // so new sections appear and unknown ids survive a downgrade. Empty means the default order.
+  threadDetailsOrder: Schema.Array(Schema.String).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  // Sidebar thread row item ids per line ("top", "title", "bottom", "hidden"). Ids missing from
+  // every line use the client's default line, so new items appear and unknown ids survive a downgrade.
+  sidebarRowLayout: Schema.Record(Schema.String, Schema.Array(Schema.String)).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  sidebarWorkingShelfEnabled: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
   sidebarProjectGroupingMode: SidebarProjectGroupingMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE)),
   ),
@@ -579,6 +627,7 @@ export const ClientSettingsSchema = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
   voiceShortcutMode: VoiceShortcutMode.pipe(Schema.withDecodingDefault(Effect.succeed("auto"))),
+  readAloud: ReadAloudPreference,
   speechLanguage: SpeechLanguage.pipe(Schema.withDecodingDefault(Effect.succeed("auto"))),
   speechTranslateToEnglish: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   speechCustomWords: SpeechCustomWords.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
@@ -607,9 +656,34 @@ export const ClientSettingsSchema = Schema.Struct({
   snapShotFlash: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   snapShotAnimations: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   wordWrap: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  broadcastMode: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   // Opt-in TeX typesetting in rendered Markdown. Off keeps math parsing and
   // KaTeX out of the render path entirely.
   mathRenderingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  closeToTray: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  globalSummonShortcut: Schema.String.check(Schema.isMaxLength(64)).pipe(
+    Schema.withDecodingDefault(Effect.succeed("Alt+Z")),
+  ),
+  thoughtTranslationEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  thoughtTranslationMode: ThoughtTranslationMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_THOUGHT_TRANSLATION_MODE)),
+  ),
+  thoughtTranslationEndpoint: ThoughtTranslationEndpoint.pipe(
+    Schema.withDecodingDefault(Effect.succeed("")),
+  ),
+  thoughtTranslationModel: ThoughtTranslationModel.pipe(
+    Schema.withDecodingDefault(Effect.succeed("")),
+  ),
+  thoughtTranslationApiKey: ThoughtTranslationApiKey.pipe(
+    Schema.withDecodingDefault(Effect.succeed("")),
+  ),
+  replyStyleMode: ReplyStyleMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_REPLY_STYLE_MODE)),
+  ),
+  roomCompactWorkflowView: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  codexBoostAutoDisableAtReset: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(true)),
+  ),
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 
@@ -772,6 +846,17 @@ export const CodexSettings = makeProviderSettingsSchema(
 export type CodexSettings = typeof CodexSettings.Type;
 
 const CLAUDE_AUTO_COMPACT_WINDOW_PATTERN = /^(?:|[1-9]\d{5}|1000000)$/;
+
+export const DEFAULT_AUTO_LIGHTEN_ITEM_THRESHOLD = 3_000;
+export const AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS = [1500, 3000, 5000, 10000] as const;
+const MIN_AUTO_LIGHTEN_ITEM_THRESHOLD = 500;
+const MAX_AUTO_LIGHTEN_ITEM_THRESHOLD = 50_000;
+const AutoLightenItemThreshold = Schema.Int.check(
+  Schema.isBetween({
+    minimum: MIN_AUTO_LIGHTEN_ITEM_THRESHOLD,
+    maximum: MAX_AUTO_LIGHTEN_ITEM_THRESHOLD,
+  }),
+);
 
 export const IDLE_COMPACTION_MODES = [
   { value: "onReturn", label: "When you return" },
@@ -1100,7 +1185,7 @@ export interface BranchNamingOptions {
   instructions: string;
 }
 
-export const DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL = Duration.seconds(30);
+export const DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL = Duration.minutes(5);
 export const DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL = Duration.minutes(5);
 
 export const BackgroundActivityProfile = Schema.Literals([
@@ -1147,6 +1232,11 @@ export type ResponseStreamingMode = typeof ResponseStreamingMode.Type;
 /** `on-request`: agents report only when the user asks. `auto`: they also report on their own. */
 export const AgentFeedbackMode = Schema.Literals(["off", "on-request", "auto"]);
 export type AgentFeedbackMode = typeof AgentFeedbackMode.Type;
+
+/** Global compute routing mode injected silently into provider runtime instructions. */
+export const ComputeMode = Schema.Literals(["mixed", "google_only", "codex_only"]);
+export type ComputeMode = typeof ComputeMode.Type;
+const DEFAULT_COMPUTE_MODE: ComputeMode = "mixed";
 
 const StorageRetentionDays = Schema.NullOr(
   Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3650 })),
@@ -1212,6 +1302,8 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "continueThreadsAfterServerUpdate",
   "responseStreamingMode",
   "speechProjectCustomWords",
+  "mcpServers",
+  "disabledSkills",
 ] as const;
 export type ProjectScopedServerSettingKey = (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number];
 
@@ -1253,6 +1345,9 @@ export const ProjectSettingsOverrides = Schema.Struct({
   providerInstances: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, ProjectProviderInstanceOverride),
   ),
+  // Sparse: merged per name over the environment's value, not a replacement.
+  mcpServers: ForwardCompatibleOptional(McpServerProjectOverrides),
+  disabledSkills: ForwardCompatibleOptional(DisabledSkillsProjectOverride),
 } satisfies Record<ProjectScopedServerSettingKey | "providerInstances", unknown>);
 export type ProjectSettingsOverrides = typeof ProjectSettingsOverrides.Type;
 
@@ -1375,7 +1470,30 @@ export const CloudSpeechCredentials = Schema.Struct({
   openai: CloudSpeechCredential,
   xai: CloudSpeechCredential,
   openrouter: CloudSpeechCredential,
+  elevenlabs: CloudSpeechCredential,
 });
+
+export const CodexBoostTier = Schema.Literals(["fast", "ultrafast"]);
+export type CodexBoostTier = typeof CodexBoostTier.Type;
+export const DEFAULT_CODEX_BOOST_TIER: CodexBoostTier = "ultrafast";
+
+export const CodexBoostModeSettings = Schema.Struct({
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  tier: CodexBoostTier.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_CODEX_BOOST_TIER))),
+  autoDisableAt: Schema.NullOr(IsoDateTime).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+});
+export type CodexBoostModeSettings = typeof CodexBoostModeSettings.Type;
+
+const DEFAULT_CODEX_BOOST_MODE: CodexBoostModeSettings = Schema.decodeSync(CodexBoostModeSettings)(
+  {},
+);
+
+export const CodexBoostModeSettingsPatch = Schema.Struct({
+  enabled: Schema.optionalKey(Schema.Boolean),
+  tier: Schema.optionalKey(CodexBoostTier),
+  autoDisableAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+});
+export type CodexBoostModeSettingsPatch = typeof CodexBoostModeSettingsPatch.Type;
 
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
@@ -1411,12 +1529,16 @@ export const ServerSettings = Schema.Struct({
   requireConnectDeviceApproval: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
+  /** Forces the T3 Connect relay client (`cloudflared`) onto HTTP/2 instead of auto/QUIC. */
+  relayForceHttp2: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 
   enableAgentBrowserAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Lets clients reach this machine's loopback ports over `/api/preview/tunnel`. */
   enablePreviewTunnel: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   cloudSpeechCredentials: CloudSpeechCredentials.pipe(
-    Schema.withDecodingDefault(Effect.succeed({ openai: "", xai: "", openrouter: "" })),
+    Schema.withDecodingDefault(
+      Effect.succeed({ openai: "", xai: "", openrouter: "", elevenlabs: "" }),
+    ),
   ),
   speechModelId: Schema.String.pipe(
     Schema.withDecodingDefault(Effect.succeed("handy-computer/parakeet-unified-en-0.6b-gguf")),
@@ -1477,6 +1599,20 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
   idleCompaction: Schema.optionalKey(IdleCompactionMode),
+  autoLightenLongThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  autoLightenItemThreshold: AutoLightenItemThreshold.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_AUTO_LIGHTEN_ITEM_THRESHOLD)),
+  ),
+  /** Default-off incremental distillation of recent thread conclusions into MEMORY.md before idle auto-lighten. */
+  roleMemoryAutoDistill: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Normalized skill names disabled globally across all projects on this environment. */
+  disabledGlobalSkillNames: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Normalized skill names disabled per project id to prevent cross-domain prompt pollution. */
+  disabledSkillsByProject: Schema.Record(ProjectId, Schema.Array(TrimmedNonEmptyString)).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   snoozeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   autoResumeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   snoozePresets: SnoozePresetSettings.pipe(
@@ -1505,6 +1641,8 @@ export const ServerSettings = Schema.Struct({
   workflowsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Beta: Claude and Codex predict the next prompt after completed turns. Codex follows a change at once; open Claude threads after they restart. */
   promptSuggestionsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Beta: agents reach HTTP MCP servers T3 signed in to through T3, which adds the sign-in. */
+  mcpGatewayEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   sidebarAutoSettleKeepPullRequests: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
@@ -1624,6 +1762,23 @@ export const ServerSettings = Schema.Struct({
 
   /** Sent by the Usage tab with each summary request to this environment; edit in settings.json. Invalid values are ignored. */
   usageModelFilter: ForwardCompatibleOptional(UsageModelFilter),
+  /** Optional local rolling 5h / 7d token warning thresholds for Antigravity offline usage. */
+  antigravityLocalUsageThresholds: AntigravityLocalUsageThresholds.pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+
+  /** Temporary global Codex speed boost override; auto-disables at `autoDisableAt` when set. */
+  codexBoostMode: CodexBoostModeSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_CODEX_BOOST_MODE)),
+  ),
+
+  /** Global compute routing mode injected silently into provider runtime instructions. */
+  computeMode: ComputeMode.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_COMPUTE_MODE))),
+
+  /** MCP servers T3 adds to every provider session, keyed by server name. */
+  mcpServers: McpServers.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Skill names hidden from every agent on this environment. */
+  disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -1879,6 +2034,7 @@ export const ServerSettingsPatch = Schema.Struct({
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
   requireConnectDeviceApproval: Schema.optionalKey(Schema.Boolean),
+  relayForceHttp2: Schema.optionalKey(Schema.Boolean),
   enableAgentBrowserAccess: Schema.optionalKey(Schema.Boolean),
   enablePreviewTunnel: Schema.optionalKey(Schema.Boolean),
   cloudSpeechCredentials: Schema.optionalKey(
@@ -1886,6 +2042,7 @@ export const ServerSettingsPatch = Schema.Struct({
       openai: Schema.optionalKey(SettingsSecretValue),
       xai: Schema.optionalKey(SettingsSecretValue),
       openrouter: Schema.optionalKey(SettingsSecretValue),
+      elevenlabs: Schema.optionalKey(SettingsSecretValue),
     }),
   ),
   speechModelId: Schema.optionalKey(Schema.String),
@@ -1931,6 +2088,13 @@ export const ServerSettingsPatch = Schema.Struct({
   sidebarAutoSettleAfterDays: Schema.optionalKey(Schema.NullOr(SidebarAutoSettleAfterDays)),
   compactIdleThreads: Schema.optionalKey(LegacyCompactIdleThreads),
   idleCompaction: Schema.optionalKey(IdleCompactionMode),
+  autoLightenLongThreads: Schema.optionalKey(Schema.Boolean),
+  autoLightenItemThreshold: Schema.optionalKey(AutoLightenItemThreshold),
+  roleMemoryAutoDistill: Schema.optionalKey(Schema.Boolean),
+  disabledGlobalSkillNames: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  disabledSkillsByProject: Schema.optionalKey(
+    Schema.Record(ProjectId, Schema.Array(TrimmedNonEmptyString)),
+  ),
   sidebarAutoSettleKeepPullRequests: Schema.optionalKey(Schema.Boolean),
   sidebarAutoSettleOnMerge: Schema.optionalKey(Schema.Boolean),
   autoResumeLimitedThreads: Schema.optionalKey(Schema.Boolean),
@@ -1942,6 +2106,7 @@ export const ServerSettingsPatch = Schema.Struct({
   linkedEnvironmentsEnabled: Schema.optionalKey(Schema.Boolean),
   workflowsEnabled: Schema.optionalKey(Schema.Boolean),
   promptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),
+  mcpGatewayEnabled: Schema.optionalKey(Schema.Boolean),
   backgroundActivity: Schema.optionalKey(
     Schema.Struct({
       schemaVersion: Schema.optionalKey(Schema.Literal(1)),
@@ -2014,6 +2179,18 @@ export const ServerSettingsPatch = Schema.Struct({
   usageModelAliases: Schema.optionalKey(
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(TrimmedNonEmptyString)),
   ),
+  antigravityLocalUsageThresholds: Schema.optionalKey(AntigravityLocalUsageThresholds),
+
+  codexBoostMode: Schema.optionalKey(CodexBoostModeSettingsPatch),
+
+  computeMode: Schema.optionalKey(ComputeMode),
+
+  /**
+   * Each entry replaces one server; `null` removes it. A sensitive variable
+   * sent back with `valueRedacted` and no value keeps its stored secret.
+   */
+  mcpServers: Schema.optionalKey(Schema.Record(McpServerName, Schema.NullOr(McpServerConfig))),
+  disabledSkills: Schema.optionalKey(DisabledSkills),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
@@ -2030,14 +2207,20 @@ export function requiredScopesForServerSettingsPatch(
   let changesAccess = false;
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;
-    if (key === "requireConnectDeviceApproval" || key === "enablePreviewTunnel") {
+    if (
+      key === "requireConnectDeviceApproval" ||
+      key === "relayForceHttp2" ||
+      key === "enablePreviewTunnel"
+    ) {
       changesAccess = true;
     } else if (
       key === "providers" ||
       key === "providerInstances" ||
       key === "usageLimitSources" ||
       key === "textGenerators" ||
-      key === "secretProviders"
+      key === "secretProviders" ||
+      // A server is a command T3 runs for every agent, like a provider binary.
+      key === "mcpServers"
     ) {
       changesProviders = true;
     } else {
@@ -2049,6 +2232,14 @@ export function requiredScopesForServerSettingsPatch(
   // Removing a secret provider also clears the settings fields that read from it.
   if (Object.values(patch.secretProviders ?? {}).some((entry) => entry === null)) {
     changesSettings = true;
+  }
+  // A project's own server is a command too. Switching an inherited one on or off is a setting.
+  if (
+    Object.values(patch.projectSettingsOverrides ?? {}).some((entry) =>
+      Object.values(entry?.mcpServers ?? {}).some((server) => server.transport !== undefined),
+    )
+  ) {
+    changesProviders = true;
   }
   return [
     ...(changesSettings || (!changesProviders && !changesAccess) ? [AuthSettingsWriteScope] : []),
@@ -2073,6 +2264,7 @@ export function requiredScopesForProjectMutation(
 export const ClientSettingsPatch = Schema.Struct({
   notificationMode: Schema.optionalKey(NotificationMode),
   inAppNotificationsEnabled: Schema.optionalKey(Schema.Boolean),
+  muteAgentTriggeredCompletions: Schema.optionalKey(Schema.Boolean),
   diffColorScheme: Schema.optionalKey(DiffColorScheme),
   chatWidth: Schema.optionalKey(ChatWidth),
   effortDisplay: Schema.optionalKey(EffortDisplay),
@@ -2113,6 +2305,7 @@ export const ClientSettingsPatch = Schema.Struct({
   fontFamilyTerminal: Schema.optionalKey(FontFamilyPreference),
   fontSmoothing: Schema.optionalKey(Schema.Boolean),
   persistComposerContextStrip: Schema.optionalKey(Schema.Boolean),
+  sharedPanelWidth: Schema.optionalKey(Schema.Boolean),
   favorites: Schema.optionalKey(ModelFavorites),
   providerModelPreferences: Schema.optionalKey(ProviderModelPreferences),
   pullRequestMergeMethodOverrides: Schema.optionalKey(
@@ -2127,11 +2320,14 @@ export const ClientSettingsPatch = Schema.Struct({
   showSkillsInSlashMenu: Schema.optionalKey(Schema.Boolean),
   boringSidebarEnabled: Schema.optionalKey(Schema.Boolean),
   boringSidebarMultilineRows: Schema.optionalKey(Schema.Boolean),
+  broadcastMode: Schema.optionalKey(Schema.Boolean),
   toolCallVisibility: Schema.optionalKey(ToolCallVisibility),
   screenReaderAnnouncements: Schema.optionalKey(ScreenReaderAnnouncements),
   screenReaderWindowTitle: Schema.optionalKey(Schema.Boolean),
   threadDetailsUsageEnabled: Schema.optionalKey(Schema.Boolean),
   threadDetailsItems: Schema.optionalKey(Schema.Record(Schema.String, Schema.Boolean)),
+  threadDetailsOrder: Schema.optionalKey(Schema.Array(Schema.String)),
+  sidebarRowLayout: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
   sidebarWorkingShelfEnabled: Schema.optionalKey(Schema.Boolean),
   sidebarProjectGroupingMode: Schema.optionalKey(SidebarProjectGroupingMode),
   sidebarProjectGroupingOverrides: Schema.optionalKey(
@@ -2143,6 +2339,7 @@ export const ClientSettingsPatch = Schema.Struct({
   voiceMicrophone: Schema.optionalKey(Schema.String),
   voiceMicrophones: Schema.optionalKey(Schema.Array(VoiceMicrophoneEntry)),
   voiceShortcutMode: Schema.optionalKey(VoiceShortcutMode),
+  readAloud: Schema.optionalKey(ReadAloudSettings),
   speechLanguage: Schema.optionalKey(SpeechLanguage),
   speechTranslateToEnglish: Schema.optionalKey(Schema.Boolean),
   speechCustomWords: Schema.optionalKey(SpeechCustomWords),
@@ -2161,5 +2358,15 @@ export const ClientSettingsPatch = Schema.Struct({
   snapShotAnimations: Schema.optionalKey(Schema.Boolean),
   wordWrap: Schema.optionalKey(Schema.Boolean),
   mathRenderingEnabled: Schema.optionalKey(Schema.Boolean),
+  closeToTray: Schema.optionalKey(Schema.Boolean),
+  globalSummonShortcut: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+  thoughtTranslationEnabled: Schema.optionalKey(Schema.Boolean),
+  thoughtTranslationMode: Schema.optionalKey(ThoughtTranslationMode),
+  thoughtTranslationEndpoint: Schema.optionalKey(ThoughtTranslationEndpoint),
+  thoughtTranslationModel: Schema.optionalKey(ThoughtTranslationModel),
+  thoughtTranslationApiKey: Schema.optionalKey(ThoughtTranslationApiKey),
+  replyStyleMode: Schema.optionalKey(ReplyStyleMode),
+  roomCompactWorkflowView: Schema.optionalKey(Schema.Boolean),
+  codexBoostAutoDisableAtReset: Schema.optionalKey(Schema.Boolean),
 });
 export type ClientSettingsPatch = typeof ClientSettingsPatch.Type;

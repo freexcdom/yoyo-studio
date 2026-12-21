@@ -8,7 +8,16 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
-import { hasPendingMigrations, runMigrations } from "./Migrations.ts";
+import { BUILD_MIGRATION_HEAD, checkMigrations, runMigrations } from "./Migrations.ts";
+import {
+  acquireReadOnlyMigrationGuard,
+  assertNoActiveRemoveLock,
+  clearStaleReadOnlyWalGuard,
+  makeReadOnlyWalPinGuard,
+  missingDatabaseError,
+  noopMigrationGuard,
+  type ReadOnlyMigrationGuard,
+} from "./databaseMigrationHead.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
@@ -52,8 +61,6 @@ const damagedDatabaseError = (dbPath: string, cause: SqlError.SqlError) =>
 
 // CLI commands open the server's database from another process; migrating behind its owner changes the schema it runs on.
 const runMigrationsAsOwner = Effect.fn("SqlitePersistence.runMigrationsAsOwner")(function* () {
-  // With nothing pending, runMigrations only validates the recorded history and writes nothing.
-  if (!(yield* hasPendingMigrations())) return yield* runMigrations();
   const { serverRuntimeStatePath } = yield* ServerConfig.ServerConfig;
   yield* ServerOwnership.holdServerOwnershipLock(serverRuntimeStatePath).pipe(
     Effect.catchTags({
@@ -64,19 +71,75 @@ const runMigrationsAsOwner = Effect.fn("SqlitePersistence.runMigrationsAsOwner")
   yield* runMigrations();
 }, Effect.scoped);
 
-const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
+const releaseExclusiveLock = (sql: SqlClient.SqlClient) =>
+  sql`PRAGMA main.locking_mode = NORMAL`.pipe(
+    Effect.andThen(sql`BEGIN`),
+    Effect.andThen(sql`SELECT 1 FROM sqlite_master LIMIT 1`),
+    Effect.andThen(sql`COMMIT`),
+    Effect.ignore,
+  );
+
+const makeLayerSetup = <E, R>(
+  migrate: Effect.Effect<unknown, E, R>,
+  guard: ReadOnlyMigrationGuard = noopMigrationGuard,
+  dbPath?: string,
+) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       // CLI and server write from separate processes; wait rather than fail with SQLITE_BUSY.
       yield* sql`PRAGMA busy_timeout = 5000;`;
+      let { latest } = yield* checkMigrations();
       yield* sql`PRAGMA foreign_keys = ON;`;
+      const [journalRow] = yield* sql<{ readonly journal_mode: string }>`PRAGMA journal_mode`;
+      const isWal = journalRow?.journal_mode?.toLowerCase() === "wal";
       // Existing databases need doctor's offline VACUUM to add pointer maps for this mode.
       const tables = yield* sql<{
         readonly count: number;
       }>`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table'`;
-      if (tables[0]?.count === 0) yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
-      yield* sql`PRAGMA journal_mode = WAL;`;
+      const isEmpty = tables[0]?.count === 0;
+      if (isEmpty || !isWal) {
+        // Hold an exclusive lock (zero bytes written) before mutating auto_vacuum or journal_mode
+        // so an external upgrade cannot race between guard release and pragma writes.
+        yield* guard.release;
+        yield* sql`PRAGMA main.locking_mode = EXCLUSIVE`;
+        yield* sql`BEGIN EXCLUSIVE`;
+        yield* sql`COMMIT`;
+        if (dbPath !== undefined) {
+          yield* assertNoActiveRemoveLock(dbPath).pipe(
+            Effect.tapError(() =>
+              releaseExclusiveLock(sql).pipe(Effect.andThen(guard.pinBeforeClose)),
+            ),
+          );
+        }
+        ({ latest } = yield* checkMigrations().pipe(
+          Effect.tapError(() =>
+            releaseExclusiveLock(sql).pipe(Effect.andThen(guard.pinBeforeClose)),
+          ),
+        ));
+        const lockedTables = yield* sql<{
+          readonly count: number;
+        }>`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table'`;
+        const lockedIsEmpty = lockedTables[0]?.count === 0;
+        const [lockedJournalRow] = yield* sql<{
+          readonly journal_mode: string;
+        }>`PRAGMA journal_mode`;
+        const lockedIsWal = lockedJournalRow?.journal_mode?.toLowerCase() === "wal";
+        if (lockedIsEmpty) {
+          const [autoVacuumRow] = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`;
+          if (autoVacuumRow?.auto_vacuum !== 2) {
+            yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
+            yield* sql`VACUUM;`;
+          }
+        }
+        if (!lockedIsWal) {
+          // Reset locking_mode to NORMAL first so WAL enters normal mode while still holding the exclusive lock.
+          yield* sql`PRAGMA main.locking_mode = NORMAL`;
+          yield* sql`PRAGMA journal_mode = WAL;`;
+        } else {
+          yield* releaseExclusiveLock(sql);
+        }
+      }
       // FULL fsyncs every event commit; NORMAL syncs only at WAL checkpoints.
       // App crashes lose nothing; OS crashes or power loss can roll back post-checkpoint commits without corruption.
       yield* sql`PRAGMA synchronous = NORMAL;`;
@@ -85,34 +148,85 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
       // Keep statement journals and sort spills off the disk.
       // Large statements and open savepoints can increase peak memory use.
       yield* sql`PRAGMA temp_store = MEMORY;`;
+      yield* sql`PRAGMA cache_size = -32768;`;
       // PASSIVE checkpoints retain peak WAL size until the last connection closes.
       yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
-      yield* migrate;
+      if (latest < BUILD_MIGRATION_HEAD) {
+        yield* checkMigrations();
+        yield* guard.release;
+        yield* migrate;
+      }
       // Collecting stats scans every page, and stale small-table stats cause scans after growth; use indexes by default.
       // Connections cache stats; reload after deleting them.
       const statTables = yield* sql`SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'`;
-      if (statTables.length > 0) {
-        yield* sql`DELETE FROM sqlite_stat1;`;
-        yield* sql`ANALYZE sqlite_schema;`;
-      }
-    }).pipe(Effect.withSpan("Sqlite.setup")),
+      // Hold a write lock (BEGIN IMMEDIATE) across the final migration check and optional stat cleanup.
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* checkMigrations();
+          if (statTables.length > 0) {
+            yield* sql`DELETE FROM sqlite_stat1;`;
+            yield* sql`ANALYZE sqlite_schema;`;
+          }
+          yield* guard.release;
+        }),
+      );
+      yield* NodeSqliteClient.resumeCheckpoints(sql);
+    }).pipe(
+      Effect.tapError((error) =>
+        Predicate.isTagged(error, "MigrationError") ? guard.pinBeforeClose : Effect.void,
+      ),
+      Effect.withSpan("Sqlite.setup"),
+    ),
   );
 
 const layerSetup = makeLayerSetup(runMigrations());
 
-const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<never, E, R>) =>
+const makeLayerFromPath = <E, R>(
+  makeSetup: (dbPath: string, guard: ReadOnlyMigrationGuard) => Layer.Layer<never, E, R>,
+  memoryMap = false,
+) =>
   Effect.fn("makeSqlitePersistenceLive")(function* (dbPath: string) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
 
+    const openError = <A>(error: A) =>
+      SqlError.isSqlError(error) && isDamagedDatabase(error)
+        ? damagedDatabaseError(dbPath, error)
+        : error;
+    yield* assertNoActiveRemoveLock(dbPath);
+    const resolved = yield* fs.realPath(dbPath).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.undefined,
+      ),
+    );
+    if (resolved !== undefined && resolved !== dbPath) {
+      yield* assertNoActiveRemoveLock(resolved);
+    }
+    if (resolved !== undefined) {
+      yield* clearStaleReadOnlyWalGuard(resolved);
+    }
+    if (resolved === undefined || resolved !== dbPath) {
+      yield* clearStaleReadOnlyWalGuard(dbPath);
+    }
+    let guard: ReadOnlyMigrationGuard;
+    if (resolved === undefined) {
+      const error = missingDatabaseError(dbPath);
+      if (error) return yield* error;
+      guard = yield* makeReadOnlyWalPinGuard(dbPath);
+    } else {
+      guard = yield* acquireReadOnlyMigrationGuard(dbPath).pipe(Effect.mapError(openError));
+    }
     return Layer.provideMerge(
-      makeSetup(dbPath),
+      makeSetup(dbPath, guard),
       NodeSqliteClient.layer({
         filename: dbPath,
         readerWorker: true,
         // A slow disk then delays writes instead of freezing every client.
         writerWorker: true,
+        checkpointPaused: true,
+        memoryMap,
         spanAttributes: {
           "db.name": path.basename(dbPath),
           "service.name": "t3code-server",
@@ -120,19 +234,15 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
       }),
     ).pipe(
       Layer.catchTag("SqlError", (error) =>
-        Layer.effect(
-          SqlClient.SqlClient,
-          Effect.fail(
-            SqlError.isSqlError(error) && isDamagedDatabase(error)
-              ? damagedDatabaseError(dbPath, error)
-              : error,
-          ),
-        ),
+        Layer.effect(SqlClient.SqlClient, Effect.fail(openError(error))),
       ),
     );
   }, Layer.unwrap);
 
-export const layerFromPath = makeLayerFromPath(() => layerSetup);
+export const layerFromPath = makeLayerFromPath(
+  (dbPath, guard) => makeLayerSetup(runMigrations(), guard, dbPath),
+  true,
+);
 
 export const layerMemory = Layer.provideMerge(
   layerSetup,
@@ -154,5 +264,5 @@ export const layerConfig = makeLayerConfig(layerFromPath);
 
 /** For CLI commands: pending migrations run only while no server owns the T3 home. */
 export const layerCliConfig = makeLayerConfig(
-  makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner())),
+  makeLayerFromPath((dbPath, guard) => makeLayerSetup(runMigrationsAsOwner(), guard, dbPath)),
 );

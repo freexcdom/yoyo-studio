@@ -11,7 +11,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, Var } from "gt-react";
-import { ChevronDownIcon } from "lucide-react";
+import { BookOpenIcon, ChevronDownIcon } from "lucide-react";
 import {
   memo,
   useEffect,
@@ -22,6 +22,7 @@ import {
 } from "react";
 import { isTrailingDoubleClick } from "../Sidebar.logic";
 import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
@@ -43,6 +44,9 @@ import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
+import { useServerConfigs } from "../../state/entities";
+import { ProjectFlowCardButton } from "../computeMode/ProjectFlowCard";
+import { openRoleProfileDialog } from "../roles/roleProfileDialogState";
 import { GuestShareIndicator } from "./GuestShareControls";
 
 interface ChatHeaderProps {
@@ -52,6 +56,7 @@ interface ChatHeaderProps {
   activeThreadLinkOrigin?: string | null | undefined;
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
+  activeWorkspaceRoot?: string | null | undefined;
   parentThreadLink: { threadId: ThreadId; title: string } | null;
   onOpenThread: (threadId: ThreadId) => void;
   rightPanelOpen: boolean;
@@ -77,6 +82,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadLinkOrigin,
   isServerThread,
   activeProject,
+  activeWorkspaceRoot,
   parentThreadLink,
   onOpenThread,
   rightPanelOpen,
@@ -87,6 +93,9 @@ export const ChatHeader = memo(function ChatHeader({
   const gt = useGT();
   const activeProjectName = activeProject?.isScratch ? gt("No project") : activeProject?.title;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
+  const flowWorkspaceRoot = activeProject?.isScratch
+    ? null
+    : (activeWorkspaceRoot ?? activeProjectCwd);
   const interfaceFont = useClientSettings((settings) => settings.fontFamilySans);
   const breadcrumbContainerRef = useRef<HTMLDivElement>(null);
   const [collapseParentTitle, setCollapseParentTitle] = useState(false);
@@ -96,6 +105,9 @@ export const ChatHeader = memo(function ChatHeader({
     AuthOrchestrationOperateScope,
   );
   const canShareWithGuest = useAtomValue(canShareWithGuestAtom(activeThreadEnvironmentId));
+  const serverConfigs = useServerConfigs();
+  const supportsRoleProfiles =
+    serverConfigs.get(activeThreadEnvironmentId)?.environment.capabilities.roleProfiles === true;
   const updateThreadMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
@@ -151,14 +163,7 @@ export const ChatHeader = memo(function ChatHeader({
       document.fonts.removeEventListener("loadingdone", measure);
       stopObserving();
     };
-  }, [
-    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Title, font and rename changes resize the breadcrumb text without resizing the list, so it re-measures.
-    activeProjectName,
-    activeThreadTitle,
-    parentThreadLink,
-    interfaceFont,
-    isRenamingTitle,
-  ]);
+  }, [activeProjectName, activeThreadTitle, parentThreadLink, interfaceFont, isRenamingTitle]);
   const renameCommittedRef = useRef(false);
   const startRename = () => {
     if (
@@ -411,6 +416,37 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
+      <ProjectFlowCardButton
+        environmentId={activeThreadEnvironmentId}
+        threadRef={activeThreadRef}
+        projectName={activeProject?.isScratch ? null : activeProjectName}
+        workspaceRoot={flowWorkspaceRoot}
+      />
+      {isServerThread && supportsRoleProfiles ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                data-testid="chat-header-role-profile"
+                aria-label={gt("Role profile & memory (SOUL / MEMORY)")}
+                onClick={() =>
+                  openRoleProfileDialog({
+                    threadRef: activeThreadRef,
+                    threadTitle: activeThreadTitle,
+                  })
+                }
+              />
+            }
+          >
+            <BookOpenIcon aria-hidden className="size-3.5" />
+          </TooltipTrigger>
+          <TooltipPopup side="bottom">
+            <T>Role profile & memory (SOUL / MEMORY)</T>
+          </TooltipPopup>
+        </Tooltip>
+      ) : null}
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
     </div>
   );

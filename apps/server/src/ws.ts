@@ -1,4 +1,8 @@
-import { GitCommandError, OrchestrationDispatchCommandError } from "@t3tools/contracts";
+import {
+  AgentToolsListError,
+  GitCommandError,
+  OrchestrationDispatchCommandError,
+} from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
@@ -6,6 +10,8 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
+import { listAgentTools } from "./mcp/resolveAgentTools.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
@@ -22,6 +28,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -34,7 +41,10 @@ import {
   AuthAccessStreamError,
   type AuthAccessStreamEvent,
   AuthOrchestrationOperateScope,
+  SecretRequestError,
+  type SecretStorePastedInput,
   AuthProvidersManageScope,
+  requiredScopesForServerSettingsPatch,
   type AuthEnvironmentScope,
   type ScheduledTaskListResult,
   WorkflowRequestError,
@@ -221,6 +231,7 @@ import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/Atta
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
+import * as WorkspaceOrganization from "./workspaceOrganization.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
@@ -237,7 +248,7 @@ import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts
 import * as ProjectService from "./project/ProjectService.ts";
 import { threadWorkspaceRoot } from "./project/threadWorkspaceRoot.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
-import * as ScratchThreadPromotion from "./project/ScratchThreadPromotion.ts";
+import * as ThreadWorkspaceService from "./project/ThreadWorkspaceService.ts";
 import { mutateProjectWithClone } from "./project/ProjectMutation.ts";
 import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
@@ -259,6 +270,12 @@ import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { commandFeatureUsage, featureUsage } from "./telemetry/FeatureUsage.ts";
 import type { TelemetryOwner } from "./telemetry/Identify.ts";
+import * as AgentRulesService from "./rules/AgentRulesService.ts";
+import * as AgentSkillsService from "./skills/AgentSkillsService.ts";
+import * as RoleProfileService from "./roles/RoleProfileService.ts";
+import * as WorkflowGraphService from "./workflows/WorkflowGraphService.ts";
+import * as ThreadLightenService from "./orchestration-v2/ThreadLightenService.ts";
+import * as AntigravityQuotaService from "./usage/AntigravityQuotaService.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as TriageService from "./triage/TriageService.ts";
@@ -273,6 +290,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as SourceControlDiscovery from "./sourceControl/SourceControlDiscovery.ts";
 import * as OtlpEndpointCheck from "./observability/OtlpEndpointCheck.ts";
+import * as ThoughtTranslationService from "./thoughtTranslation/ThoughtTranslationService.ts";
 import * as TextGenerators from "./textGeneration/TextGenerators.ts";
 import * as SourceControlRepositoryService from "./sourceControl/SourceControlRepositoryService.ts";
 import * as SourceControlSignIn from "./sourceControl/SourceControlSignIn.ts";
@@ -292,6 +310,7 @@ import {
   splitLargeSocketFrames,
 } from "@t3tools/shared/socketFrameParts";
 import { isTelemetryIdHash } from "@t3tools/shared/telemetryId";
+import { copySnapshotProvenance } from "@t3tools/provider-core/server/driver";
 import {
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
@@ -415,8 +434,46 @@ export const withLateConfigDiscovery = <E, R>(
             return [{ ...current, ...event.payload }, [event]];
           case "providerStatuses":
             return [{ ...current, providers: event.payload.providers }, [event]];
-          case "settingsUpdated":
-            return [{ ...current, settings: event.payload.settings }, [event]];
+          case "settingsUpdated": {
+            const sameBoot =
+              event.payload.usageAccessRevocationBootId === undefined ||
+              current.usageAccessRevocationBootId === undefined ||
+              event.payload.usageAccessRevocationBootId === current.usageAccessRevocationBootId;
+            if (
+              sameBoot &&
+              ((event.payload.settingsRevision !== undefined &&
+                current.settingsRevision !== undefined &&
+                event.payload.settingsRevision <= current.settingsRevision) ||
+                (event.payload.settingsRevision === undefined &&
+                  event.payload.usageAccessRevocationGeneration !== undefined &&
+                  current.usageAccessRevocationGeneration !== undefined &&
+                  event.payload.usageAccessRevocationGeneration <
+                    current.usageAccessRevocationGeneration))
+            ) {
+              return [current, []];
+            }
+            return [
+              {
+                ...current,
+                settings: event.payload.settings,
+                ...(event.payload.settingsRevision === undefined
+                  ? {}
+                  : { settingsRevision: event.payload.settingsRevision }),
+                ...(event.payload.usageAccessRevocationBootId === undefined
+                  ? {}
+                  : {
+                      usageAccessRevocationBootId: event.payload.usageAccessRevocationBootId,
+                    }),
+                ...(event.payload.usageAccessRevocationGeneration === undefined
+                  ? {}
+                  : {
+                      usageAccessRevocationGeneration:
+                        event.payload.usageAccessRevocationGeneration,
+                    }),
+              },
+              [event],
+            ];
+          }
           // Themes and usage-limit sources survive snapshots because snapshots never include them.
           default:
             return [current, [event]];
@@ -488,6 +545,88 @@ const machineCatalogDigest = (provider: Pick<ServerProvider, "slashCommands" | "
     .digest("hex")
     .slice(0, 16);
 
+function hasUsageAccessSettingsChanged(
+  previous: {
+    readonly providerInstances?: Readonly<
+      Record<
+        string,
+        { readonly driver?: string; readonly usageAccess?: string; readonly enabled?: boolean }
+      >
+    >;
+  },
+  next: {
+    readonly providerInstances?: Readonly<
+      Record<
+        string,
+        { readonly driver?: string; readonly usageAccess?: string; readonly enabled?: boolean }
+      >
+    >;
+  },
+): boolean {
+  const prevInstances = previous.providerInstances ?? {};
+  const nextInstances = next.providerInstances ?? {};
+  const prevKeys = Object.keys(prevInstances);
+  const nextKeys = Object.keys(nextInstances);
+  if (prevKeys.length !== nextKeys.length) return true;
+  for (const id of prevKeys) {
+    const prevEntry = prevInstances[id];
+    const nextEntry = nextInstances[id];
+    if (!nextEntry) return true;
+    if (prevEntry?.driver !== nextEntry.driver) return true;
+    if (prevEntry?.usageAccess !== nextEntry.usageAccess) return true;
+    if (prevEntry?.enabled !== nextEntry.enabled) return true;
+  }
+  return false;
+}
+
+function failClosedProvidersForUsageAccess(
+  providers: ReadonlyArray<ServerProvider>,
+): ReadonlyArray<ServerProvider> {
+  return providers.map((provider) => {
+    const { email: _email, workspaceId: _workspaceId, ...restAuth } = provider.auth;
+    const nextUsageLimits =
+      provider.usageLimits === undefined
+        ? undefined
+        : provider.usageLimits.unavailable?.reason === "unsupported"
+          ? {
+              checkedAt: provider.usageLimits.checkedAt,
+              windows: [],
+              unavailable: provider.usageLimits.unavailable,
+            }
+          : {
+              checkedAt: provider.usageLimits.checkedAt,
+              windows: [],
+              needsUsageAccess: true as const,
+            };
+    const { usageLimits: _previousLimits, ...restProvider } = provider;
+    return copySnapshotProvenance(
+      provider,
+      nextUsageLimits === undefined
+        ? { ...restProvider, auth: restAuth }
+        : { ...restProvider, auth: restAuth, usageLimits: nextUsageLimits },
+    );
+  });
+}
+
+function copyProvidersProvenance(
+  source: ReadonlyArray<ServerProvider>,
+  next: ReadonlyArray<ServerProvider>,
+): ReadonlyArray<ServerProvider> {
+  return next.map((provider, index) => {
+    const origin = source[index];
+    return origin && origin.instanceId === provider.instanceId
+      ? copySnapshotProvenance(origin, provider)
+      : provider;
+  });
+}
+
+function withUsageLimitsCommandsPreservingProvenance(
+  providers: ReadonlyArray<ServerProvider>,
+  sources: Parameters<typeof withUsageLimitsCommands>[1],
+): ReadonlyArray<ServerProvider> {
+  return copyProvidersProvenance(providers, withUsageLimitsCommands(providers, sources));
+}
+
 // Names, or the digest that stands for them, still change the config when the machine catalog
 // does, so the client refetches its cwd snapshot.
 function withoutWorkspaceSnapshots(
@@ -495,16 +634,22 @@ function withoutWorkspaceSnapshots(
   catalogsPerCwd: ReadonlySet<string> = new Set(),
   catalogDigests = false,
 ): ServerProvider[] {
-  return providers.map(({ workspaceSnapshots: _workspaceSnapshots, ...provider }) => {
-    if (!catalogsPerCwd.has(provider.instanceId)) return provider;
-    return catalogDigests
-      ? {
-          ...provider,
-          slashCommands: [],
-          skills: [],
-          catalogDigest: machineCatalogDigest(provider),
-        }
-      : { ...provider, ...machineCatalogNames(provider) };
+  return providers.map((original) => {
+    const { workspaceSnapshots: _workspaceSnapshots, ...provider } = original;
+    if (!catalogsPerCwd.has(provider.instanceId)) {
+      return copySnapshotProvenance(original, provider);
+    }
+    return copySnapshotProvenance(
+      original,
+      catalogDigests
+        ? {
+            ...provider,
+            slashCommands: [],
+            skills: [],
+            catalogDigest: machineCatalogDigest(provider),
+          }
+        : { ...provider, ...machineCatalogNames(provider) },
+    );
   });
 }
 
@@ -1009,6 +1154,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           ? threadManagement.getThreadSnapshotWindow(input.threadId, {
               rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
               deferWork: input.acceptDeferredWork === true,
+              projectForWire: true,
               userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
             })
           : threadManagement.getThreadSnapshot(input.threadId)
@@ -1026,6 +1172,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       const snapshotItem = useBoundedSnapshot
         ? buildBoundedThreadStreamSnapshot({
             ...snapshot,
+            projectionIsWire: true,
             compactTurnItems: input.acceptCompactTurnItems === true,
             dedupeBodies,
             compactIds: input.acceptCompactIds === true,
@@ -1466,13 +1613,14 @@ export const layerWsRpc = (
       const projectStore = yield* ProjectStore.ProjectStoreV2;
       const projectService = yield* ProjectService.ProjectService;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
-      const scratchThreadPromotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
+      const threadWorkspace = yield* ThreadWorkspaceService.ThreadWorkspaceService;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
       const threadSearch = yield* ThreadSearch.ThreadSearch;
 
       const providerSessionsV2 = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const mcpAppRequests = yield* McpAppRequests.McpAppRequests;
       const mcpSignIn = yield* McpSignIn.McpSignIn;
+      const agentMcpServers = yield* AgentMcpServers.AgentMcpServers;
       const analytics = yield* AnalyticsService.AnalyticsService;
       const originProps = clientAnalyticsProps;
       const recordClientCommandAnalytics = (command: OrchestrationV2Command) => {
@@ -1535,6 +1683,12 @@ export const layerWsRpc = (
               Effect.orElseSucceed(() => null),
             );
       const usage = yield* UsageService.UsageService;
+      const antigravityQuota = yield* AntigravityQuotaService.AntigravityQuotaService;
+      const agentRules = yield* AgentRulesService.AgentRulesService;
+      const agentSkills = yield* AgentSkillsService.AgentSkillsService;
+      const roleProfiles = yield* RoleProfileService.RoleProfileService;
+      const workflowGraphs = yield* WorkflowGraphService.WorkflowGraphService;
+      const threadLighten = yield* ThreadLightenService.ThreadLightenService;
       const usageLimitSources = yield* UsageLimitSources.UsageLimitSources;
       const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
       const projectCloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
@@ -1585,6 +1739,7 @@ export const layerWsRpc = (
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
       const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+      const workspaceOrganization = yield* WorkspaceOrganization.WorkspaceOrganizationService;
       const taskFolders = yield* TaskFolders.TaskFolders;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
@@ -1608,6 +1763,7 @@ export const layerWsRpc = (
       const sourceControlDiscovery = yield* SourceControlDiscovery.SourceControlDiscovery;
       const secretCheck = yield* SecretCheck.SecretCheck;
       const otlpEndpointCheck = yield* OtlpEndpointCheck.OtlpEndpointCheck;
+      const thoughtTranslation = yield* ThoughtTranslationService.ThoughtTranslationService;
       const textGenerators = yield* TextGenerators.TextGenerators;
       const sourceControlRepositories =
         yield* SourceControlRepositoryService.SourceControlRepositoryService;
@@ -1843,6 +1999,122 @@ export const layerWsRpc = (
           ),
         );
 
+      const sanitizeProvidersForLiveUsageAccess = (providers: ReadonlyArray<ServerProvider>) => {
+        if (
+          Object.hasOwn(providerRegistry, "sanitizeProvidersForLiveUsageAccess") &&
+          providerRegistry.sanitizeProvidersForLiveUsageAccess
+        ) {
+          return providerRegistry.sanitizeProvidersForLiveUsageAccess(providers);
+        }
+        return Effect.succeed(providers);
+      };
+      const readUsageAccessRevocationGeneration = () =>
+        Object.hasOwn(serverSettings, "usageAccessRevocationGeneration") &&
+        serverSettings.usageAccessRevocationGeneration
+          ? serverSettings.usageAccessRevocationGeneration
+          : Effect.succeed(0);
+      const readUsageAccessRevocationBootId = () =>
+        Object.hasOwn(serverSettings, "usageAccessRevocationBootId")
+          ? serverSettings.usageAccessRevocationBootId
+          : undefined;
+      const readSettingsRevision = () =>
+        Object.hasOwn(serverSettings, "settingsRevision") && serverSettings.settingsRevision
+          ? serverSettings.settingsRevision
+          : Effect.succeed(0);
+      const readVersionedSettingsSnapshot = () =>
+        Object.hasOwn(serverSettings, "getVersionedSettingsSnapshot") &&
+        serverSettings.getVersionedSettingsSnapshot
+          ? serverSettings.getVersionedSettingsSnapshot
+          : undefined;
+
+      const MAX_REVOCATION_CONSISTENCY_ATTEMPTS = 8;
+      // Pair initialSettings with a settingsRevision / revocation generation that cannot exceed
+      // the version actually read by getSettings, so concurrent ordinary updates are never dropped.
+      const readInitialVersionedSettings = Effect.fn("ws.readInitialVersionedSettings")(
+        function* () {
+          for (let attempt = 0; attempt < MAX_REVOCATION_CONSISTENCY_ATTEMPTS; attempt += 1) {
+            const revBefore = yield* readSettingsRevision();
+            const genBefore = yield* readUsageAccessRevocationGeneration();
+            const settings = yield* serverSettings.getSettings;
+            const revAfter = yield* readSettingsRevision();
+            const genAfter = yield* readUsageAccessRevocationGeneration();
+            if (revAfter === revBefore && genAfter === genBefore) {
+              return {
+                settings,
+                settingsRevision: revBefore,
+                usageAccessRevocationGeneration: genBefore,
+              } as const;
+            }
+          }
+          const versionedSnapshot = readVersionedSettingsSnapshot();
+          if (versionedSnapshot !== undefined) {
+            const snapshot = yield* versionedSnapshot;
+            return {
+              settings: snapshot.settings,
+              settingsRevision: snapshot.settingsRevision,
+              usageAccessRevocationGeneration: snapshot.usageAccessRevocationGeneration,
+            } as const;
+          }
+          const revBefore = yield* readSettingsRevision();
+          const genBefore = yield* readUsageAccessRevocationGeneration();
+          const settings = yield* serverSettings.getSettings;
+          return {
+            settings,
+            settingsRevision: revBefore,
+            usageAccessRevocationGeneration: genBefore,
+          } as const;
+        },
+      );
+      // Read settings before sanitizing providers and verify the revocation generation/bootId
+      // did not change across both operations so returned settings, providers, and metadata match.
+      const readConsistentSettingsAndProviders = Effect.fn("ws.readConsistentSettingsAndProviders")(
+        function* (candidateProviders: ReadonlyArray<ServerProvider>) {
+          for (let attempt = 0; attempt < MAX_REVOCATION_CONSISTENCY_ATTEMPTS; attempt += 1) {
+            const gen1 = yield* readUsageAccessRevocationGeneration();
+            const boot1 = readUsageAccessRevocationBootId();
+            const rev1 = yield* readSettingsRevision();
+            const liveSettings = yield* serverSettings.getSettings;
+            const providers = yield* sanitizeProvidersForLiveUsageAccess(candidateProviders);
+            const gen2 = yield* readUsageAccessRevocationGeneration();
+            const boot2 = readUsageAccessRevocationBootId();
+            const rev2 = yield* readSettingsRevision();
+            if (gen2 === gen1 && boot2 === boot1 && rev2 === rev1) {
+              return {
+                liveSettings,
+                providers,
+                settingsRevision: rev2,
+                usageAccessRevocationGeneration: gen2,
+                usageAccessRevocationBootId: boot2,
+              } as const;
+            }
+          }
+          // Fail closed when revocation generation never stabilizes within bounded retries:
+          // strip all usageAccess-gated quota and account fields first, then atomically read
+          // the paired (settings, revision, generation, bootId) with zero async gap between them.
+          const sanitizedProviders = yield* sanitizeProvidersForLiveUsageAccess(candidateProviders);
+          const failClosedProviders = failClosedProvidersForUsageAccess(sanitizedProviders);
+          const versionedSnapshot = readVersionedSettingsSnapshot();
+          if (versionedSnapshot !== undefined) {
+            const snapshot = yield* versionedSnapshot;
+            return {
+              liveSettings: snapshot.settings,
+              providers: failClosedProviders,
+              settingsRevision: snapshot.settingsRevision,
+              usageAccessRevocationGeneration: snapshot.usageAccessRevocationGeneration,
+              usageAccessRevocationBootId: snapshot.usageAccessRevocationBootId,
+            } as const;
+          }
+          const liveSettings = yield* serverSettings.getSettings;
+          return {
+            liveSettings,
+            providers: failClosedProviders,
+            settingsRevision: yield* readSettingsRevision(),
+            usageAccessRevocationGeneration: yield* readUsageAccessRevocationGeneration(),
+            usageAccessRevocationBootId: readUsageAccessRevocationBootId(),
+          } as const;
+        },
+      );
+
       const loadServerConfig = Effect.fn("ws.loadServerConfig")(function* (options: {
         readonly usageLimitsCommand: boolean;
         readonly workspaceSnapshotsOnDemand: boolean;
@@ -1852,22 +2124,17 @@ export const layerWsRpc = (
       }) {
         const keybindingsConfig = yield* keybindings.loadConfigState;
         const currentProviders = yield* providerRegistry.getProviders;
-        const commandProviders = options.usageLimitsCommand
-          ? withUsageLimitsCommands(currentProviders, yield* usageLimitSources.current)
-          : currentProviders;
-        const providers = options.workspaceSnapshotsOnDemand
-          ? withoutWorkspaceSnapshots(
-              commandProviders,
-              options.catalogsPerCwd,
-              options.catalogDigests,
-            )
-          : commandProviders;
-        const settings = ServerSettings.redactServerSettingsForClient(
-          yield* serverSettings.getSettings,
-          settingsClient,
-        );
+        const currentUsageLimitSources = options.usageLimitsCommand
+          ? yield* usageLimitSources.current
+          : undefined;
+        const {
+          settings: initialSettings,
+          settingsRevision: initialSettingsRevision,
+          usageAccessRevocationGeneration: initialRevocationGeneration,
+        } = yield* readInitialVersionedSettings();
         const environment = yield* serverEnvironment.getDescriptor;
         const auth = yield* serverAuth.getDescriptor();
+        const hostname = yield* HostProcess.Hostname;
         const scratchWorkspaceRoot = yield* managedFolders.scratchRoot;
         const lastEventLoopStall = yield* eventLoopMonitor.latestNoticeableStall;
         const discovery = yield* resolveOpenDiscoveryForConfig({
@@ -1880,12 +2147,44 @@ export const layerWsRpc = (
             ? directEndpoints.resolveAvailable()
             : directEndpoints.resolve(),
         });
+        // Re-sanitize providers and align settings + revocation metadata in a single consistent generation.
+        const {
+          liveSettings,
+          providers: sanitizedProviders,
+          settingsRevision: liveSettingsRevision,
+          usageAccessRevocationGeneration,
+          usageAccessRevocationBootId,
+        } = yield* readConsistentSettingsAndProviders(currentProviders);
+        const commandProviders =
+          currentUsageLimitSources !== undefined
+            ? withUsageLimitsCommandsPreservingProvenance(
+                sanitizedProviders,
+                currentUsageLimitSources,
+              )
+            : sanitizedProviders;
+        const providers = options.workspaceSnapshotsOnDemand
+          ? withoutWorkspaceSnapshots(
+              commandProviders,
+              options.catalogsPerCwd,
+              options.catalogDigests,
+            )
+          : commandProviders;
+        const useLiveSettings =
+          !options.deferNetworkDiscovery ||
+          usageAccessRevocationGeneration !== initialRevocationGeneration ||
+          hasUsageAccessSettingsChanged(initialSettings, liveSettings);
+        const resolvedSettings = useLiveSettings ? liveSettings : initialSettings;
+        const settingsRevision = useLiveSettings ? liveSettingsRevision : initialSettingsRevision;
+        const settings = ServerSettings.redactServerSettingsForClient(
+          resolvedSettings,
+          settingsClient,
+        );
 
         return {
           environment,
           auth,
           cwd: config.cwd,
-          hostname: yield* HostProcess.Hostname,
+          hostname,
           keybindingsConfigPath: config.keybindingsConfigPath,
           keybindings: keybindingsConfig.keybindings,
           issues: keybindingsConfig.issues,
@@ -1920,6 +2219,9 @@ export const layerWsRpc = (
             otlpLogsEnabled: config.otlpLogsUrl !== undefined,
           },
           settings,
+          ...(usageAccessRevocationBootId === undefined ? {} : { usageAccessRevocationBootId }),
+          usageAccessRevocationGeneration,
+          settingsRevision,
           ...(serverSettings.managedPolicy === undefined
             ? {}
             : { managedPolicy: serverSettings.managedPolicy }),
@@ -1934,6 +2236,7 @@ export const layerWsRpc = (
           secretProviderSettings: true,
           secretReferences: true,
           secretRequestReferences: true,
+          pastedSecretFiles: true,
           featureFlags: {
             secretProviders: featureFlags.secretProviders,
             tanstackSource: featureFlags.tanstackSource,
@@ -1984,12 +2287,14 @@ export const layerWsRpc = (
       // Rows the shell can omit, read with the same snapshot sequence the shell uses.
       const readOmittableShellRows = Effect.fn("ws.orchestrationV2.readOmittableShellRows")(
         function* (
-          options: { readonly familyOf: ThreadId } | { readonly worktreePath: string },
+          options:
+            | { readonly location: "active"; readonly familyOf: ThreadId }
+            | { readonly worktreePath: string; readonly insideWorktreePath: true },
           message: string,
         ) {
           const { threads, snapshotSequence } = yield* loadShellSnapshotParts({
             sql,
-            readThreads: threadManagement.readShellSnapshot({ location: "active", ...options }),
+            readThreads: threadManagement.readShellSnapshot(options),
             listProjects: Effect.succeed([]),
             latestSequence: applicationEvents.latestApplicationSequence,
           }).pipe(
@@ -1997,7 +2302,7 @@ export const layerWsRpc = (
               (cause) => new OrchestrationV2GetShellSnapshotError({ message, cause }),
             ),
           );
-          return { snapshotSequence, threads: threads.threads };
+          return { snapshotSequence, threads: [...threads.threads, ...threads.archivedThreads] };
         },
       );
 
@@ -2142,7 +2447,10 @@ export const layerWsRpc = (
         [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]: (_input) =>
           getOrchestrationV2ArchivedShellSnapshot,
         [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input) =>
-          readOmittableShellRows({ familyOf: input.threadId }, "Failed to load the thread family"),
+          readOmittableShellRows(
+            { location: "active", familyOf: input.threadId },
+            "Failed to load the thread family",
+          ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata]: (input) =>
           threadManagement.getThreadLinkMetadata(input.threadIds).pipe(
             Effect.mapError(
@@ -2179,11 +2487,37 @@ export const layerWsRpc = (
                 }),
             ),
           ),
-        [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: (input) =>
-          readOmittableShellRows(
-            { worktreePath: input.worktreePath },
-            "Failed to load the worktree's threads",
-          ).pipe(Effect.map(({ threads }) => ({ threadIds: threads.map((thread) => thread.id) }))),
+        [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: Effect.fn(
+          "ws.orchestrationV2.getWorktreeThreadIds",
+        )(function* (input) {
+          // Archived threads still own their checkout, and removing a task folder or worktree
+          // removes every folder and repository worktree inside its scope too.
+          const path = yield* Path.Path;
+          const target = path.resolve(input.worktreePath);
+          const found = yield* taskFolders.find(target).pipe(Effect.orElseSucceed(() => null));
+          const scopePaths =
+            found !== null && (target === found.root || target === found.projectPath)
+              ? [
+                  ...new Set([
+                    input.worktreePath,
+                    found.root,
+                    found.projectPath,
+                    ...found.repositories.map((entry) => entry.worktreePath),
+                  ]),
+                ]
+              : [input.worktreePath];
+          const threadIds = new Set<ThreadId>();
+          for (const scopePath of scopePaths) {
+            const { threads } = yield* readOmittableShellRows(
+              { worktreePath: scopePath, insideWorktreePath: true },
+              "Failed to load the worktree's threads",
+            );
+            for (const thread of threads) {
+              threadIds.add(thread.id);
+            }
+          }
+          return { threadIds: [...threadIds] };
+        }),
         [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
@@ -2191,12 +2525,13 @@ export const layerWsRpc = (
               threadManagement
                 .getThreadSnapshotWindow(input.threadId, {
                   rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+                  projectForWire: true,
                 })
                 .pipe(
                   Effect.map(
                     (snapshot) =>
                       buildBoundedThreadProjection({
-                        projection: projectThreadProjectionForWire(snapshot.projection),
+                        projection: snapshot.projection,
                         snapshotSequence: snapshot.snapshotSequence,
                       }).projection,
                   ),
@@ -2417,6 +2752,23 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(secretRequests.answer(input)),
           ),
+        [WS_METHODS.secretsStorePasted]: Effect.fn("ws.secretsStorePasted")(function* (
+          input: SecretStorePastedInput,
+        ) {
+          yield* Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId });
+          const value = Redacted.value(input.value);
+          if (!value || value.length > 4096 || value !== value.trim()) {
+            return yield* new SecretRequestError({ reason: "store_failed" });
+          }
+          const requestKey = yield* random.uuidV4().pipe(Effect.orDie);
+          const file = yield* secretRequests.savePasted({
+            threadId: input.threadId,
+            requestNamespace: "composer",
+            requestKey,
+            value,
+          });
+          return { file };
+        }),
         [WS_METHODS.agentFeedbackAnswerRequest]: (input) => feedbackStore.answer(input),
         [WS_METHODS.scheduledTasksListWebhookDeliveries]: (input) =>
           Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
@@ -2426,6 +2778,19 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
             Effect.andThen(scheduledTasks.getWebhookDelivery(input)),
           ),
+        [WS_METHODS.workspaceOrgGet]: (_input) => workspaceOrganization.getSnapshot(),
+        [WS_METHODS.workspaceOrgSubscribe]: (_input) => workspaceOrganization.subscribe(),
+        [WS_METHODS.workspaceOrgUpsertRoom]: (input) => workspaceOrganization.upsertRoom(input),
+        [WS_METHODS.workspaceOrgDeleteRoom]: (input) => workspaceOrganization.deleteRoom(input),
+        [WS_METHODS.workspaceOrgUpdateRoomMeta]: (input) =>
+          workspaceOrganization.updateRoomMeta(input),
+        [WS_METHODS.workspaceOrgUpsertDepartment]: (input) =>
+          workspaceOrganization.upsertDepartment(input),
+        [WS_METHODS.workspaceOrgUpsertDepartments]: (input) =>
+          workspaceOrganization.upsertDepartments(input),
+        [WS_METHODS.workspaceOrgDeleteDepartment]: (input) =>
+          workspaceOrganization.deleteDepartment(input),
+        [WS_METHODS.workspaceOrgMergeImport]: (input) => workspaceOrganization.mergeImport(input),
         [WS_METHODS.serverProbe]: (_input) =>
           Effect.map(DateTime.now, (now) => ({ serverTime: DateTime.formatIso(now) })),
         [WS_METHODS.serverGetConfig]: (_input) =>
@@ -2542,6 +2907,18 @@ export const layerWsRpc = (
               yield* providerRegistry.refreshModelCatalog;
               return { providers: [] };
             }
+            if (input.limitsOnly === true) {
+              yield* Effect.all(
+                [
+                  input.instanceId === undefined ? usageLimitSources.refresh : Effect.void,
+                  providerRegistry.refreshUsageLimits(input.instanceId, {
+                    fresh: input.fresh === true,
+                  }),
+                ],
+                { concurrency: "unbounded", discard: true },
+              );
+              return { providers: [] };
+            }
             if (input.refreshModels) {
               yield* providerRegistry.invalidateModelCaches({
                 instanceId: input.instanceId,
@@ -2638,6 +3015,11 @@ export const layerWsRpc = (
         [WS_METHODS.mcpAppsReadResource]: (input) => mcpAppRequests.readResource(input),
         [WS_METHODS.providerMcpSignInStart]: (input) => mcpSignIn.start(input),
         [WS_METHODS.providerMcpSignInComplete]: (input) => mcpSignIn.complete(input),
+        [WS_METHODS.mcpGatewayServers]: () => mcpSignIn.gatewayServers,
+        [WS_METHODS.mcpServerIcons]: () => mcpSignIn.serverIcons,
+        [WS_METHODS.mcpGatewaySignInStart]: (input) => mcpSignIn.gatewaySignInStart(input),
+        [WS_METHODS.mcpGatewaySignInComplete]: (input) => mcpSignIn.gatewaySignInComplete(input),
+        [WS_METHODS.mcpGatewaySignOut]: (input) => mcpSignIn.gatewaySignOut(input),
         [WS_METHODS.providerUploadFeedback]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(
@@ -2783,6 +3165,55 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerLinkRequests.answer(input)),
           ),
+        [WS_METHODS.toolsAgentMcpServers]: () => agentMcpServers.list,
+        [WS_METHODS.toolsList]: Effect.fnUntraced(function* (input) {
+          const thread =
+            input.threadId === undefined
+              ? undefined
+              : (yield* threadManagement.getThreadRecords(input.threadId, []).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new AgentToolsListError({
+                        message: `Couldn't read thread ${input.threadId}.`,
+                        cause,
+                      }),
+                  ),
+                )).thread;
+          const projectId = thread?.projectId ?? input.projectId ?? null;
+          // Some providers (Claude) scan skills per folder: the thread's worktree or project root.
+          const cwd =
+            thread?.worktreePath ??
+            (projectId === null
+              ? undefined
+              : Option.getOrUndefined(
+                  Option.map(
+                    yield* projectService
+                      .getById(projectId)
+                      .pipe(Effect.orElseSucceed(() => Option.none())),
+                    (project) => project.workspaceRoot,
+                  ),
+                ));
+          if (cwd !== undefined) {
+            const scanCwd = yield* projectService.workspaceScanDirectory(cwd);
+            yield* Effect.forEach(
+              (yield* providerRegistry.getProviders).filter((provider) => provider.enabled),
+              (provider) =>
+                providerRegistry.refreshWorkspaceSnapshot({
+                  instanceId: provider.instanceId,
+                  cwd,
+                  scanCwd,
+                }),
+              { concurrency: "unbounded", discard: true },
+            );
+          }
+          return listAgentTools({
+            settings: yield* serverSettings.getSettings,
+            projectId,
+            overrides: thread?.toolOverrides,
+            providers: yield* providerRegistry.getProviders,
+            cwd,
+          });
+        }),
         [WS_METHODS.serverGetSettings]: (_input) =>
           Effect.map(serverSettings.getSettings, (settings) =>
             ServerSettings.redactServerSettingsForClient(settings, settingsClient),
@@ -2797,7 +3228,18 @@ export const layerWsRpc = (
               : undefined;
             const nextPatch = { ...patch, ...(deviceHosts ? { deviceHosts } : {}) };
             const settings = yield* providerInstanceMutation === undefined
-              ? serverSettings.updateSettings(nextPatch)
+              ? serverSettings.updateSettings(nextPatch, {
+                  beforeCommit: (current) =>
+                    Effect.sync(() => {
+                      const effectivePatch = ServerSettings.effectivePatchForAuthorization(
+                        current,
+                        nextPatch,
+                      );
+                      return requiredScopesForServerSettingsPatch(effectivePatch).every((scope) =>
+                        currentSession.scopes.includes(scope),
+                      );
+                    }),
+                })
               : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
             return ServerSettings.redactServerSettingsForClient(settings, settingsClient);
           }),
@@ -2816,8 +3258,32 @@ export const layerWsRpc = (
           resourceTelemetry.readHistory(input),
         [WS_METHODS.serverGetUsageSummary]: (input) => usage.readSummary(input),
         [WS_METHODS.serverRefreshUsageRates]: (_input) => usage.refreshRates,
+        [WS_METHODS.serverGetAntigravityUsageStatus]: (input) => antigravityQuota.getStatus(input),
+        [WS_METHODS.serverCheckAntigravityOfficialQuota]: (input) =>
+          antigravityQuota.checkOfficialQuota(input),
+        [WS_METHODS.serverListAgentRules]: (input) => agentRules.listRules(input),
+        [WS_METHODS.serverReadAgentRule]: (input) => agentRules.readRule(input),
+        [WS_METHODS.serverWriteAgentRule]: (input) => agentRules.writeRule(input),
+        [WS_METHODS.serverSyncGlobalAgentRules]: (input) => agentRules.syncGlobalRules(input),
+        [WS_METHODS.agentSkillsList]: (input) => agentSkills.listSkills(input),
+        [WS_METHODS.agentSkillsRead]: (input) => agentSkills.readSkill(input),
+        [WS_METHODS.agentSkillsWrite]: (input) => agentSkills.writeSkill(input),
+        [WS_METHODS.agentSkillsDelete]: (input) => agentSkills.deleteSkill(input),
+        [WS_METHODS.roleProfileRead]: (input) => roleProfiles.readProfile(input),
+        [WS_METHODS.roleProfileWrite]: (input) => roleProfiles.writeDocument(input),
+        [WS_METHODS.roleProfileDelete]: (input) => roleProfiles.deleteDocument(input),
+        [WS_METHODS.roleProfileDistill]: (input) => roleProfiles.distillMemory(input),
+        [WS_METHODS.roleProfileAutoDraftSoul]: (input) => roleProfiles.autoDraftSoul(input),
+        [WS_METHODS.workflowGraphGet]: (input) => workflowGraphs.getGraph(input),
+        [WS_METHODS.workflowGraphList]: (input) => workflowGraphs.listGraphs(input),
+        [WS_METHODS.workflowGraphSave]: (input) => workflowGraphs.saveGraph(input),
+        [WS_METHODS.workflowGraphRollback]: (input) => workflowGraphs.rollbackGraph(input),
+        [WS_METHODS.threadLightenNow]: (input) => threadLighten.lightenNow(input),
         [WS_METHODS.serverRetryResourceTelemetry]: (_input) => resourceTelemetry.retry,
         [WS_METHODS.serverCheckOtlpEndpoint]: (input) => otlpEndpointCheck.check(input),
+        [WS_METHODS.serverTranslateThought]: (input) => thoughtTranslation.translate(input),
+        [WS_METHODS.serverTestThoughtTranslation]: (input) =>
+          thoughtTranslation.testConnection(input),
         [WS_METHODS.serverListTextGeneratorModels]: (input) => textGenerators.listModels(input),
         [WS_METHODS.serverPrepareTriage]: (input) => triage.prepare(input),
         [WS_METHODS.serverSignalProcess]: (input) => processDiagnostics.signal(input),
@@ -3014,8 +3480,16 @@ export const layerWsRpc = (
                 (cause) => new OrchestrationDispatchCommandError({ message: cause.message, cause }),
               ),
             ),
+        [WS_METHODS.threadsMoveWorkspace]: (input) =>
+          threadWorkspace
+            .moveWorkspace(input)
+            .pipe(
+              Effect.mapError(
+                (cause) => new OrchestrationDispatchCommandError({ message: cause.message, cause }),
+              ),
+            ),
         [WS_METHODS.projectsCreateFromThread]: (input) =>
-          scratchThreadPromotion
+          threadWorkspace
             .promote(input)
             .pipe(
               Effect.mapError(
@@ -3238,7 +3712,10 @@ export const layerWsRpc = (
             .cancel(input.threadId)
             .pipe(Effect.map((cancelled) => ({ cancelled }))),
         [WS_METHODS.vcsRefreshStatus]: (input) =>
-          vcsStatusBroadcaster.refreshStatus(input.cwd, { localOnly: input.localOnly ?? false }),
+          vcsStatusBroadcaster.refreshStatus(input.cwd, {
+            localOnly: input.localOnly ?? false,
+            passive: input.passive ?? false,
+          }),
         [WS_METHODS.vcsPull]: (input) =>
           gitWorkflow.pullCurrentBranch(input.cwd).pipe(
             Effect.matchCauseEffect({
@@ -3323,29 +3800,32 @@ export const layerWsRpc = (
             Effect.tap(() => refreshGitStatus(input.cwd)),
           ),
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
-          // A thread's worktree may be a task folder: its repositories' worktrees go with it.
-          taskFolders.removeIfTaskFolder({ path: input.path, force: input.force === true }).pipe(
-            Effect.mapError(
-              (cause) =>
-                new GitCommandError({
-                  operation: "TaskFolders.remove",
-                  command: "git worktree remove",
-                  cwd: input.cwd,
-                  detail: cause.detail,
-                }),
+          taskFolders
+            .removeWorktree({
+              cwd: input.cwd,
+              path: input.path,
+              force: input.force === true,
+            })
+            .pipe(
+              Effect.mapError((cause) =>
+                cause._tag === "TaskFolderError"
+                  ? new GitCommandError({
+                      operation: "TaskFolders.remove",
+                      command: "git worktree remove",
+                      cwd: input.cwd,
+                      detail: cause.detail,
+                    })
+                  : cause,
+              ),
+              // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
+              // second refresh would queue behind this one and reread an unchanged repository.
+              // Subscribers of the removed checkout learn it is no longer a repository.
+              Effect.tap(() =>
+                vcsStatusBroadcaster
+                  .refreshLocalStatus(input.path)
+                  .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
+              ),
             ),
-            Effect.flatMap((removed) =>
-              removed ? Effect.void : gitWorkflow.removeWorktree(input),
-            ),
-            // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
-            // second refresh would queue behind this one and reread an unchanged repository.
-            // Subscribers of the removed checkout learn it is no longer a repository.
-            Effect.tap(() =>
-              vcsStatusBroadcaster
-                .refreshLocalStatus(input.path)
-                .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
-            ),
-          ),
         [WS_METHODS.vcsCreateRef]: (input) =>
           (input.switchRef
             ? assertCheckoutIdle("GitWorkflowService.createRef", input.cwd)
@@ -3527,9 +4007,18 @@ export const layerWsRpc = (
                     usageLimitsCommand ? sameUsageLimitCommandCoverage : () => true,
                   ),
                 ),
-                (providers, sources) =>
-                  usageLimitsCommand ? withUsageLimitsCommands(providers, sources) : providers,
+                (providers, sources) => ({ providers, sources }),
               ).pipe(
+                // Re-sanitize before pairing commands so reused providers from zipLatestWith never leak revoked data.
+                Stream.mapEffect(({ providers, sources }) =>
+                  sanitizeProvidersForLiveUsageAccess(providers).pipe(
+                    Effect.map((sanitized) =>
+                      usageLimitsCommand
+                        ? withUsageLimitsCommandsPreservingProvenance(sanitized, sources)
+                        : sanitized,
+                    ),
+                  ),
+                ),
                 // Stripped before the de-dupe below, so snapshot-only changes send nothing.
                 Stream.mapEffect((commandProviders) =>
                   workspaceSnapshotsOnDemand
@@ -3550,12 +4039,13 @@ export const layerWsRpc = (
                   (previous, next) => JSON.stringify(previous) === JSON.stringify(next),
                 ),
                 Stream.drop(1),
+                Stream.debounce(Duration.millis(PROVIDER_STATUS_DEBOUNCE_MS)),
+                Stream.mapEffect(sanitizeProvidersForLiveUsageAccess),
                 Stream.map((providers) => ({
                   version: 1 as const,
                   type: "providerStatuses" as const,
                   payload: { providers },
                 })),
-                Stream.debounce(Duration.millis(PROVIDER_STATUS_DEBOUNCE_MS)),
               );
               // Gate capability-specific events; older clients reject them and lose their config subscription.
               const environmentThemeUpdates =
@@ -3579,14 +4069,47 @@ export const layerWsRpc = (
                     )
                   : Stream.empty;
               const settingsUpdates = settingsChanges.pipe(
-                Stream.map((settings) =>
-                  ServerSettings.redactServerSettingsForClient(settings, settingsClient),
-                ),
-                Stream.map((settings) => ({
-                  version: 1 as const,
-                  type: "settingsUpdated" as const,
-                  payload: { settings },
-                })),
+                Stream.mapEffect((settings) => {
+                  const version = ServerSettings.readSettingsChangeVersion(settings);
+                  if (version !== undefined) {
+                    return Effect.succeed({
+                      version: 1 as const,
+                      type: "settingsUpdated" as const,
+                      payload: {
+                        settings: ServerSettings.redactServerSettingsForClient(
+                          settings,
+                          settingsClient,
+                        ),
+                        usageAccessRevocationBootId: version.usageAccessRevocationBootId,
+                        usageAccessRevocationGeneration: version.usageAccessRevocationGeneration,
+                        settingsRevision: version.settingsRevision,
+                      },
+                    });
+                  }
+                  return Effect.all({
+                    usageAccessRevocationGeneration: readUsageAccessRevocationGeneration(),
+                    settingsRevision: readSettingsRevision(),
+                  }).pipe(
+                    Effect.map(({ usageAccessRevocationGeneration, settingsRevision }) => {
+                      const usageAccessRevocationBootId = readUsageAccessRevocationBootId();
+                      return {
+                        version: 1 as const,
+                        type: "settingsUpdated" as const,
+                        payload: {
+                          settings: ServerSettings.redactServerSettingsForClient(
+                            settings,
+                            settingsClient,
+                          ),
+                          ...(usageAccessRevocationBootId === undefined
+                            ? {}
+                            : { usageAccessRevocationBootId }),
+                          usageAccessRevocationGeneration,
+                          settingsRevision,
+                        },
+                      };
+                    }),
+                  );
+                }),
               );
 
               const liveUpdates = Stream.merge(
@@ -3605,6 +4128,235 @@ export const layerWsRpc = (
                 remoteResult?._tag === "Success"
                   ? { ...config, remoteOpenTargets: remoteResult.value }
                   : config;
+              let latestEmittedSettings: ClientServerConfig["settings"] | undefined;
+              let latestEmittedRevocationBootId: string | undefined;
+              let latestEmittedRevocationGeneration = -1;
+              let latestEmittedSettingsRevision = -1;
+              const recordEmittedSettingsState = (
+                settings: ClientServerConfig["settings"],
+                bootId: string | undefined,
+                generation: number | undefined,
+                revision: number | undefined,
+              ) => {
+                if (bootId !== undefined && bootId !== latestEmittedRevocationBootId) {
+                  latestEmittedSettings = settings;
+                  latestEmittedRevocationBootId = bootId;
+                  latestEmittedRevocationGeneration = generation ?? -1;
+                  latestEmittedSettingsRevision = revision ?? -1;
+                  return;
+                }
+                const nextGen = generation ?? -1;
+                const nextRev = revision ?? -1;
+                const isNewerOrEqualRevision =
+                  revision !== undefined &&
+                  (latestEmittedSettingsRevision < 0 || nextRev >= latestEmittedSettingsRevision);
+                const isNewerOrEqualGenOnly =
+                  revision === undefined &&
+                  generation !== undefined &&
+                  nextGen >= latestEmittedRevocationGeneration;
+                if (
+                  latestEmittedSettings === undefined ||
+                  isNewerOrEqualRevision ||
+                  isNewerOrEqualGenOnly
+                ) {
+                  latestEmittedSettings = settings;
+                }
+                if (bootId !== undefined && latestEmittedRevocationBootId === undefined) {
+                  latestEmittedRevocationBootId = bootId;
+                }
+                if (generation !== undefined && generation > latestEmittedRevocationGeneration) {
+                  latestEmittedRevocationGeneration = generation;
+                }
+                if (revision !== undefined && revision > latestEmittedSettingsRevision) {
+                  latestEmittedSettingsRevision = revision;
+                }
+              };
+              const isOlderSnapshotSettings = (
+                snapshotConfig: ClientServerConfig,
+                bootId: string | undefined,
+              ) => {
+                const sameBootAsEmitted =
+                  bootId === undefined ||
+                  latestEmittedRevocationBootId === undefined ||
+                  bootId === latestEmittedRevocationBootId;
+                return (
+                  sameBootAsEmitted &&
+                  latestEmittedSettings !== undefined &&
+                  ((snapshotConfig.settingsRevision !== undefined &&
+                    latestEmittedSettingsRevision >= 0 &&
+                    snapshotConfig.settingsRevision < latestEmittedSettingsRevision) ||
+                    (snapshotConfig.usageAccessRevocationGeneration !== undefined &&
+                      latestEmittedRevocationGeneration >= 0 &&
+                      snapshotConfig.usageAccessRevocationGeneration <
+                        latestEmittedRevocationGeneration))
+                );
+              };
+              const sanitizeStreamEvent = (
+                event: ServerConfigStreamEvent,
+              ): Effect.Effect<ServerConfigStreamEvent | null> =>
+                event.type === "snapshot"
+                  ? readConsistentSettingsAndProviders(event.config.providers).pipe(
+                      Effect.option,
+                      Effect.flatMap((consistent) => {
+                        if (Option.isNone(consistent)) {
+                          return sanitizeProvidersForLiveUsageAccess(event.config.providers).pipe(
+                            Effect.map((providers): ServerConfigStreamEvent => {
+                              const preserveEmitted = isOlderSnapshotSettings(
+                                event.config,
+                                event.config.usageAccessRevocationBootId,
+                              );
+                              const nextSettings =
+                                preserveEmitted && latestEmittedSettings !== undefined
+                                  ? latestEmittedSettings
+                                  : event.config.settings;
+                              const nextSettingsRevision =
+                                preserveEmitted && latestEmittedSettingsRevision >= 0
+                                  ? latestEmittedSettingsRevision
+                                  : event.config.settingsRevision;
+                              const nextRevocationGeneration =
+                                preserveEmitted && latestEmittedRevocationGeneration >= 0
+                                  ? latestEmittedRevocationGeneration
+                                  : event.config.usageAccessRevocationGeneration;
+                              const nextRevocationBootId =
+                                preserveEmitted && latestEmittedRevocationBootId !== undefined
+                                  ? latestEmittedRevocationBootId
+                                  : event.config.usageAccessRevocationBootId;
+                              recordEmittedSettingsState(
+                                nextSettings,
+                                nextRevocationBootId,
+                                nextRevocationGeneration,
+                                nextSettingsRevision,
+                              );
+                              return {
+                                ...event,
+                                config: {
+                                  ...event.config,
+                                  providers,
+                                  settings: nextSettings,
+                                  ...(nextRevocationBootId === undefined
+                                    ? {}
+                                    : { usageAccessRevocationBootId: nextRevocationBootId }),
+                                  ...(nextRevocationGeneration === undefined
+                                    ? {}
+                                    : {
+                                        usageAccessRevocationGeneration: nextRevocationGeneration,
+                                      }),
+                                  ...(nextSettingsRevision === undefined
+                                    ? {}
+                                    : { settingsRevision: nextSettingsRevision }),
+                                },
+                              };
+                            }),
+                          );
+                        }
+                        const {
+                          liveSettings,
+                          providers,
+                          settingsRevision: liveSettingsRevision,
+                          usageAccessRevocationGeneration,
+                          usageAccessRevocationBootId,
+                        } = consistent.value;
+                        const preserveEmitted = isOlderSnapshotSettings(
+                          event.config,
+                          usageAccessRevocationBootId,
+                        );
+                        const baselineSettings =
+                          preserveEmitted && latestEmittedSettings !== undefined
+                            ? latestEmittedSettings
+                            : event.config.settings;
+                        const baselineSettingsRevision =
+                          preserveEmitted && latestEmittedSettingsRevision >= 0
+                            ? latestEmittedSettingsRevision
+                            : event.config.settingsRevision;
+                        const baselineRevocationGeneration =
+                          preserveEmitted && latestEmittedRevocationGeneration >= 0
+                            ? latestEmittedRevocationGeneration
+                            : (event.config.usageAccessRevocationGeneration ?? 0);
+                        const sameBootAsEmitted =
+                          usageAccessRevocationBootId === undefined ||
+                          latestEmittedRevocationBootId === undefined ||
+                          usageAccessRevocationBootId === latestEmittedRevocationBootId;
+                        const liveIsNotOlderThanEmitted = !(
+                          sameBootAsEmitted &&
+                          latestEmittedSettingsRevision >= 0 &&
+                          liveSettingsRevision < latestEmittedSettingsRevision
+                        );
+                        const useLiveSettings =
+                          liveIsNotOlderThanEmitted &&
+                          (usageAccessRevocationGeneration !== baselineRevocationGeneration ||
+                            hasUsageAccessSettingsChanged(baselineSettings, liveSettings));
+                        const nextSettings = useLiveSettings
+                          ? ServerSettings.redactServerSettingsForClient(
+                              liveSettings,
+                              settingsClient,
+                            )
+                          : baselineSettings;
+                        const nextSettingsRevision = useLiveSettings
+                          ? liveSettingsRevision
+                          : baselineSettingsRevision;
+                        const nextRevocationGeneration = useLiveSettings
+                          ? usageAccessRevocationGeneration
+                          : Math.max(baselineRevocationGeneration, usageAccessRevocationGeneration);
+                        recordEmittedSettingsState(
+                          nextSettings,
+                          usageAccessRevocationBootId,
+                          nextRevocationGeneration,
+                          nextSettingsRevision,
+                        );
+                        return Effect.succeed<ServerConfigStreamEvent>({
+                          ...event,
+                          config: {
+                            ...event.config,
+                            providers,
+                            settings: nextSettings,
+                            ...(usageAccessRevocationBootId === undefined
+                              ? {}
+                              : { usageAccessRevocationBootId }),
+                            usageAccessRevocationGeneration: nextRevocationGeneration,
+                            ...(nextSettingsRevision === undefined
+                              ? {}
+                              : { settingsRevision: nextSettingsRevision }),
+                          },
+                        });
+                      }),
+                    )
+                  : event.type === "settingsUpdated"
+                    ? Effect.sync(() => {
+                        const incomingBootId = event.payload.usageAccessRevocationBootId;
+                        const incomingGen = event.payload.usageAccessRevocationGeneration;
+                        const incomingRev = event.payload.settingsRevision;
+                        const sameBoot =
+                          incomingBootId === undefined ||
+                          latestEmittedRevocationBootId === undefined ||
+                          incomingBootId === latestEmittedRevocationBootId;
+                        if (
+                          sameBoot &&
+                          ((incomingRev !== undefined &&
+                            latestEmittedSettingsRevision >= 0 &&
+                            incomingRev <= latestEmittedSettingsRevision) ||
+                            (incomingRev === undefined &&
+                              incomingGen !== undefined &&
+                              latestEmittedRevocationGeneration >= 0 &&
+                              incomingGen < latestEmittedRevocationGeneration))
+                        ) {
+                          return null;
+                        }
+                        recordEmittedSettingsState(
+                          event.payload.settings,
+                          incomingBootId,
+                          incomingGen,
+                          incomingRev,
+                        );
+                        return event;
+                      })
+                    : event.type === "providerStatuses"
+                      ? sanitizeProvidersForLiveUsageAccess(event.payload.providers).pipe(
+                          Effect.map((providers): ServerConfigStreamEvent => ({
+                            ...event,
+                            payload: { providers },
+                          })),
+                        )
+                      : Effect.succeed(event);
               const updates = withLateConfigDiscovery(
                 initialConfig,
                 liveUpdates,
@@ -3614,14 +4366,18 @@ export const layerWsRpc = (
                 },
                 { resolve: () => Fiber.join(directResult) },
               );
-              return Stream.concat(
+              const sanitizedEvents = Stream.concat(
                 rpcInitialItems([
                   { version: 1 as const, type: "snapshot" as const, config: initialConfig },
                 ]),
-                input.providerStatusDeltas === true
-                  ? updates.pipe(withProviderStatusDeltas(initialConfig.providers))
-                  : updates,
+                updates,
+              ).pipe(
+                Stream.mapEffect(sanitizeStreamEvent),
+                Stream.filter((event): event is ServerConfigStreamEvent => event !== null),
               );
+              return input.providerStatusDeltas === true
+                ? sanitizedEvents.pipe(withProviderStatusDeltas(initialConfig.providers))
+                : sanitizedEvents;
             }),
           ),
         [WS_METHODS.subscribeServerLifecycle]: (_input) =>
@@ -3838,6 +4594,7 @@ export const layer = Layer.unwrap(
                 Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
               ),
               Layer.provide(OtlpEndpointCheck.layer),
+              Layer.provide(ThoughtTranslationService.layer),
               Layer.provide(
                 Layer.succeed(
                   PullRequestReviewGuideService.PullRequestReviewGuideService,

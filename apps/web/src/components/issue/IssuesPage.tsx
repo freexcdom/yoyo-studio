@@ -100,6 +100,16 @@ import { useEnvironments, useIssuesSupported } from "~/state/environments";
 import { issueEnvironment, useIssueList } from "~/state/issues";
 import { useDebouncedValue } from "~/state/queries";
 import { primaryServerKeybindingsAtom } from "~/state/server";
+import {
+  isForkUpstreamRepository,
+  resolveEffectiveWatchlistProjects,
+  useSourceControlWatchlist,
+  watchlistProjectKey,
+} from "~/state/sourceControlWatchlist";
+import {
+  SourceControlWatchlistEmptyState,
+  SourceControlWatchlistMenu,
+} from "~/components/SourceControlWatchlistControl";
 
 export interface IssuesSearch extends IssueListPreferences {
   readonly selectedEnvironmentId?: EnvironmentId | undefined;
@@ -203,13 +213,38 @@ export function IssuesPage() {
     (environment) => environment.serverConfig?.environment.capabilities.issues === true,
   );
   const environmentLabels = new Map(environments.map((e) => [e.environmentId, e.label] as const));
-  const filterProjects = issueFilterProjects(
-    projects.filter((project) =>
-      capableEnvironments.some((e) => e.environmentId === project.environmentId),
-    ),
-    environmentLabels,
+  const capableProjects = projects.filter((project) =>
+    capableEnvironments.some((e) => e.environmentId === project.environmentId),
   );
+  const projectByKey = new Map(
+    capableProjects.map((project) => [watchlistProjectKey(project), project] as const),
+  );
+  const filterProjects = issueFilterProjects(capableProjects, environmentLabels);
+  const remoteWatchableProjects = capableProjects.filter(
+    (project) =>
+      !project.isScratch &&
+      project.repositoryIdentity != null &&
+      project.repositoryIdentity.provider !== "unknown",
+  );
+  const watchableProjects =
+    remoteWatchableProjects.length > 0
+      ? remoteWatchableProjects
+      : capableProjects.filter((project) => !project.isScratch);
+  const watchlist = useSourceControlWatchlist();
+  const watchedFilterProjects = resolveEffectiveWatchlistProjects(filterProjects, watchlist.state);
+  const watchedKeys = new Set(watchedFilterProjects.map(pullRequestProjectKey));
+  const watchlistEmpty =
+    watchlist.state.mode === "watched" &&
+    resolveEffectiveWatchlistProjects(watchableProjects, watchlist.state).length === 0;
   const hiddenProjects = issueProjectKeys(search.hideProjects);
+  const effectiveHiddenPairs: ReadonlyArray<readonly [EnvironmentId, ProjectId]> =
+    filterProjects.flatMap((project) => {
+      const key = pullRequestProjectKey(project);
+      return hiddenProjects.has(key) || !watchedKeys.has(key)
+        ? [[project.environmentId, project.id] as const]
+        : [];
+    });
+  const effectiveHiddenKeys = issueProjectKeys(effectiveHiddenPairs);
 
   const debouncedQuery = useDebouncedValue(search.q ?? "", 300);
   const listInput: IssueListInput = {
@@ -223,16 +258,18 @@ export function IssuesPage() {
     ...(search.order ? { sort: search.order } : {}),
   };
   const everyProjectHidden =
-    filterProjects.length > 0 &&
-    filterProjects.every((project) => hiddenProjects.has(pullRequestProjectKey(project)));
-  const targets = everyProjectHidden
-    ? []
-    : issueListTargets(
-        capableEnvironments.map((e) => e.environmentId),
-        filterProjects,
-        search.hideProjects,
-        listInput,
-      );
+    !watchlistEmpty &&
+    watchedFilterProjects.length > 0 &&
+    watchedFilterProjects.every((project) => hiddenProjects.has(pullRequestProjectKey(project)));
+  const targets =
+    watchlistEmpty || everyProjectHidden
+      ? []
+      : issueListTargets(
+          capableEnvironments.map((e) => e.environmentId),
+          filterProjects,
+          effectiveHiddenPairs,
+          listInput,
+        );
   const list = useIssueList(targets);
   // Refreshing a list still loading would cancel it and start over, losing the scopes already read.
   useLiveRefresh(
@@ -280,34 +317,43 @@ export function IssuesPage() {
   // would be, and each tracker's rows carry on from their own cursors.
   // The server names every tracker so the menu can switch hosts, but reads only the chosen one.
   const chosenHost = search.host?.toLowerCase();
-  // A server older than `excludeProjectIds` still answers for hidden projects.
+  const hideUpstream = !watchlist.state.includeUpstream;
+  // A server older than `excludeProjectIds` still answers for hidden projects, and forks return
+  // both upstream and origin scopes so upstream noise is filtered here when disabled.
   const shown =
-    chosenHost || hiddenProjects.size > 0
+    chosenHost || effectiveHiddenKeys.size > 0 || hideUpstream
       ? new Map(
           [...held].map(([environmentId, page]) => [
             environmentId,
             {
               ...page,
-              entries: page.entries.filter(
-                (entry) =>
-                  !hiddenProjects.has(
-                    pullRequestProjectKey({ environmentId, id: entry.projectId }),
-                  ),
-              ),
+              entries: page.entries.filter((entry) => {
+                const key = pullRequestProjectKey({ environmentId, id: entry.projectId });
+                if (effectiveHiddenKeys.has(key)) return false;
+                if (hideUpstream && isForkUpstreamRepository(projectByKey.get(key), entry.scope)) {
+                  return false;
+                }
+                return true;
+              }),
               errors: page.errors.filter(
                 (error) =>
-                  !hiddenProjects.has(
+                  !effectiveHiddenKeys.has(
                     pullRequestProjectKey({ environmentId, id: error.projectId }),
                   ),
               ),
               answer: {
                 ...page.answer,
-                scopes: page.answer.scopes?.filter(
-                  (scope) =>
-                    !hiddenProjects.has(
-                      pullRequestProjectKey({ environmentId, id: scope.projectId }),
-                    ),
-                ),
+                scopes: page.answer.scopes?.filter((scope) => {
+                  const key = pullRequestProjectKey({ environmentId, id: scope.projectId });
+                  if (effectiveHiddenKeys.has(key)) return false;
+                  if (
+                    hideUpstream &&
+                    isForkUpstreamRepository(projectByKey.get(key), scope.scope)
+                  ) {
+                    return false;
+                  }
+                  return true;
+                }),
                 trackers: chosenHost
                   ? page.answer.trackers.filter(
                       (tracker) => tracker.host.toLowerCase() === chosenHost,
@@ -508,6 +554,14 @@ export function IssuesPage() {
     <PullRequestsUnavailableState
       title={gt("Issues unavailable")}
       error={gt("Update this environment's T3 Code server to browse issues.")}
+    />
+  ) : watchlistEmpty ? (
+    <SourceControlWatchlistEmptyState
+      projects={watchableProjects}
+      environmentLabels={environmentLabels}
+      includeUpstream={watchlist.state.includeUpstream}
+      onToggleProject={watchlist.toggleProject}
+      onShowAll={() => watchlist.setMode("all")}
     />
   ) : noneAnswered && list.isPending ? (
     <PullRequestListGhost />
@@ -725,6 +779,14 @@ export function IssuesPage() {
                   onChange={(order) =>
                     updateSearch({ order: order === "created" ? "created" : undefined })
                   }
+                />
+                <SourceControlWatchlistMenu
+                  projects={watchableProjects}
+                  environmentLabels={environmentLabels}
+                  watchlist={watchlist.state}
+                  onToggleProject={watchlist.toggleProject}
+                  onSetMode={watchlist.setMode}
+                  onSetIncludeUpstream={watchlist.setIncludeUpstream}
                 />
                 <IssueFiltersMenu
                   state={search.status}

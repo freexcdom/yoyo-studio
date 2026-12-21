@@ -7,7 +7,7 @@ import "./index.css";
 import { trackKeyboardLayout } from "./keyboardLayout";
 import { hasCloudPublicConfig } from "./cloud/publicConfig";
 import { isElectron } from "./env";
-import { startAppServices } from "./appInit";
+import { startAppServices, startPostCommitAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
 import { whenLocaleReady } from "./i18n/runtime";
 import { chunkLoadState } from "./lib/chunkReloadGuard";
@@ -16,6 +16,12 @@ const stopTrackingKeyboardLayout = trackKeyboardLayout();
 import.meta.hot?.dispose(stopTrackingKeyboardLayout);
 
 const router = startAppServices();
+
+function PostCommitAppServices() {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts external app subscriptions only after the first React commit
+  React.useEffect(() => startPostCommitAppServices(router), []);
+  return null;
+}
 
 const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
 
@@ -44,6 +50,7 @@ export const startup = Promise.all([
         ) : (
           app
         )}
+        <PostCommitAppServices />
       </React.StrictMode>,
     );
   })

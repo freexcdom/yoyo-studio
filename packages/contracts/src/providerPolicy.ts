@@ -76,6 +76,14 @@ export const ProviderApprovalOption = Schema.Struct({
 });
 export type ProviderApprovalOption = typeof ProviderApprovalOption.Type;
 
+export const NotedUserInputAnswer = Schema.Struct({
+  selectedOptionValues: Schema.NonEmptyArray(Schema.String),
+  optionNote: Schema.String,
+});
+export type NotedUserInputAnswer = typeof NotedUserInputAnswer.Type;
+
+export const isNotedUserInputAnswer = Schema.is(NotedUserInputAnswer);
+
 export const ProviderUserInputAnswers = Schema.Record(Schema.String, Schema.Unknown);
 export type ProviderUserInputAnswers = typeof ProviderUserInputAnswers.Type;
 

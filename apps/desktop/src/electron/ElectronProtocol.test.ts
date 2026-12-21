@@ -5,15 +5,20 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { beforeEach, vi } from "vite-plus/test";
 
-const { handleMock, netFetchMock, unhandleMock } = vi.hoisted(() => ({
+const { handleMock, netFetchMock, registerMock, unhandleMock } = vi.hoisted(() => ({
   handleMock: vi.fn(),
   netFetchMock: vi.fn(),
+  registerMock: vi.fn(),
   unhandleMock: vi.fn(),
 }));
 
 vi.mock("electron", () => ({
   net: { fetch: netFetchMock },
-  protocol: { handle: handleMock, unhandle: unhandleMock },
+  protocol: {
+    handle: handleMock,
+    registerSchemesAsPrivileged: registerMock,
+    unhandle: unhandleMock,
+  },
 }));
 
 import * as ElectronProtocol from "./ElectronProtocol.ts";
@@ -24,8 +29,22 @@ describe("ElectronProtocol", () => {
   beforeEach(() => {
     handleMock.mockReset();
     netFetchMock.mockReset();
+    registerMock.mockReset();
     unhandleMock.mockReset();
   });
+
+  it.effect("enables V8 code caching for the bundled renderer scheme only", () =>
+    Effect.gen(function* () {
+      yield* Layer.build(ElectronProtocol.layerSchemePrivileges);
+      assert.equal(registerMock.mock.calls.length, 1);
+      const [production, development] = registerMock.mock.calls[0]![0];
+      assert.equal(production.scheme, "t3code");
+      assert.isTrue(production.privileges.standard);
+      assert.isTrue(production.privileges.codeCache);
+      assert.equal(development.scheme, "t3code-dev");
+      assert.isUndefined(development.privileges.codeCache);
+    }),
+  );
 
   it.effect("serves the bundled client from disk without a backend", () =>
     Effect.gen(function* () {
@@ -33,6 +52,12 @@ describe("ElectronProtocol", () => {
       const directory = yield* fileSystem.makeTempDirectoryScoped();
       yield* fileSystem.writeFileString(`${directory}/index.html`, "<html>app</html>");
       yield* fileSystem.writeFileString(`${directory}/app.js`, "export default 1;");
+      yield* fileSystem.makeDirectory(`${directory}/assets`);
+      yield* fileSystem.writeFileString(
+        `${directory}/assets/main-B5q_aE9x.js`,
+        "export default 2;",
+      );
+      yield* fileSystem.writeFileString(`${directory}/assets/runtime.js`, "export default 3;");
       let handler: ((request: Request) => Promise<Response>) | undefined;
       handleMock.mockImplementation((_scheme, nextHandler) => {
         handler = nextHandler;
@@ -49,6 +74,8 @@ describe("ElectronProtocol", () => {
       const page = yield* request("/settings/connections");
       assert.equal(yield* Effect.promise(() => page.text()), "<html>app</html>");
       assert.include(page.headers.get("content-security-policy") ?? "", "default-src 'self'");
+      assert.equal(page.headers.get("cache-control"), "no-cache");
+      assert.equal((yield* request("/index.html")).headers.get("cache-control"), "no-cache");
       const dottedRoute = yield* request("/environment/thread.with.dots", {
         headers: { accept: "text/html" },
       });
@@ -57,6 +84,21 @@ describe("ElectronProtocol", () => {
       const script = yield* request("/app.js?v=1");
       assert.equal(yield* Effect.promise(() => script.text()), "export default 1;");
       assert.include(script.headers.get("content-type") ?? "", "javascript");
+
+      const hashedPath = "/assets/main-B5q_aE9x.js";
+      const immutable = "public, max-age=31536000, immutable";
+      const hashed = yield* request(hashedPath);
+      assert.equal(yield* Effect.promise(() => hashed.text()), "export default 2;");
+      assert.equal(hashed.headers.get("cache-control"), immutable);
+      assert.equal(
+        hashed.headers.get("content-security-policy"),
+        page.headers.get("content-security-policy"),
+      );
+      const head = yield* request(hashedPath, { method: "HEAD" });
+      assert.equal(head.status, 200);
+      assert.isNull(head.body);
+      assert.equal(head.headers.get("cache-control"), immutable);
+      assert.equal((yield* request("/assets/runtime.js")).headers.get("cache-control"), "no-cache");
 
       assert.equal((yield* request("/missing.js")).status, 404);
       assert.equal((yield* request("/%2e%2e%2fsecret.txt")).status, 404);

@@ -8,6 +8,11 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { discardResponseBody, responsePayloads } from "@t3tools/shared/mcpResponsePayloads";
+import {
+  MCP_TOOL_EXPOSURE_ENV,
+  MCP_TOOL_EXPOSURE_HEADER,
+  type McpToolExposureMode,
+} from "@t3tools/provider-core/server/mcpSession";
 
 /** ACP mandates stdio MCP support; HTTP/SSE support varies. */
 
@@ -49,6 +54,7 @@ const MCP_PROTOCOL_VERSION = "2025-06-18";
 export interface AcpMcpStdioBridgeOptions {
   readonly endpoint: string;
   readonly authorization: string;
+  readonly toolExposure?: McpToolExposureMode;
   readonly input: NodeJS.ReadableStream;
   readonly output: { write(chunk: string): unknown };
   readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
@@ -76,6 +82,7 @@ function replyToServerRequest(envelope: JsonRpcEnvelope): unknown {
 export interface McpToolSessionOptions {
   readonly endpoint: string;
   readonly authorization: string;
+  readonly toolExposure?: McpToolExposureMode;
   readonly clientName: string;
   readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
 }
@@ -103,6 +110,9 @@ export const mcpToolSession = (
   const headers = () => ({
     accept: "application/json, text/event-stream",
     authorization: options.authorization,
+    ...(options.toolExposure === undefined
+      ? {}
+      : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
     ...(sessionId === null ? {} : { "mcp-session-id": sessionId }),
     ...(protocolVersion === null ? {} : { "mcp-protocol-version": protocolVersion }),
   });
@@ -191,12 +201,12 @@ export const mcpToolSession = (
  * `session/new` but fail to expose those tools to their model. Compliant ACP
  * agents continue to use the stdio bridge above.
  */
-function callAcpMcpTool(options: {
-  readonly endpoint: string;
-  readonly authorization: string;
-  readonly tool: string;
-  readonly arguments: Readonly<Record<string, unknown>>;
-}): Effect.Effect<unknown, AcpMcpBridgeError> {
+function callAcpMcpTool(
+  options: Omit<McpToolSessionOptions, "clientName"> & {
+    readonly tool: string;
+    readonly arguments: Readonly<Record<string, unknown>>;
+  },
+): Effect.Effect<unknown, AcpMcpBridgeError> {
   return mcpToolSession({ ...options, clientName: "t3-code-acp-cli" }).pipe(
     Effect.flatMap((session) => session.call(options.tool, options.arguments)),
     Effect.scoped,
@@ -247,6 +257,9 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
                 "content-type": "application/json",
                 accept: "application/json, text/event-stream",
                 authorization: options.authorization,
+                ...(options.toolExposure === undefined
+                  ? {}
+                  : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
                 ...(sessionId === null ? {} : { "mcp-session-id": sessionId }),
                 ...(protocolVersion === null ? {} : { "mcp-protocol-version": protocolVersion }),
               },
@@ -373,11 +386,15 @@ export async function runAcpMcpCliFastPath(
     process.exitCode = 2;
     return;
   }
+  const exposure = process.env[MCP_TOOL_EXPOSURE_ENV];
+  const toolExposure =
+    exposure === "compact" || exposure === "deferred" ? { toolExposure: exposure } : {};
   if (command === "acp-mcp-bridge") {
     await Effect.runPromise(
       runAcpMcpStdioBridge({
         endpoint,
         authorization,
+        ...toolExposure,
         input: process.stdin,
         output: process.stdout,
       }),
@@ -411,6 +428,7 @@ export async function runAcpMcpCliFastPath(
     callAcpMcpTool({
       endpoint,
       authorization,
+      ...toolExposure,
       tool,
       arguments: parsed as Record<string, unknown>,
     }),

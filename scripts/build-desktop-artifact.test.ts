@@ -42,6 +42,9 @@ import {
   resolveMacFileExclusions,
   resolveMacWebAuthnEntitlements,
   resolveMacPasskeySigningConfiguration,
+  resolveDesktopAppId,
+  resolveDesktopProductName,
+  resolveStagePackageName,
   resolveMergedStageDependencies,
   resolveBuildOptions,
   stageWslRuntimeArchive,
@@ -552,6 +555,73 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "uses independent Windows Yoyo Studio appId and staged package name while preserving macOS/Linux signing identity",
+    () =>
+      Effect.gen(function* () {
+        assert.equal(resolveDesktopProductName("0.1.11"), "Yoyo Studio");
+        assert.equal(
+          resolveDesktopProductName("0.1.12-nightly.20261129.1"),
+          "Yoyo Studio (Nightly)",
+        );
+        assert.equal(resolveDesktopAppId("win"), "com.yoyostudio.desktop");
+        assert.equal(resolveDesktopAppId("mac"), "com.t3tools.t3code");
+        assert.equal(resolveDesktopAppId("linux"), "com.t3tools.t3code");
+        assert.equal(resolveStagePackageName("win"), "yoyo-studio");
+        assert.equal(resolveStagePackageName("mac"), "t3code");
+        assert.equal(resolveStagePackageName("linux"), "t3code");
+
+        const winStable = yield* createBuildConfig(
+          "win",
+          "nsis",
+          "0.1.11",
+          false,
+          false,
+          undefined,
+          undefined,
+        );
+        assert.equal(winStable.appId, "com.yoyostudio.desktop");
+        assert.equal(winStable.productName, "Yoyo Studio");
+        assert.equal(winStable.artifactName, "Yoyo-Studio-${version}-${arch}.${ext}");
+
+        const winNightly = yield* createBuildConfig(
+          "win",
+          "nsis",
+          "0.1.12-nightly.20261129.1",
+          false,
+          false,
+          undefined,
+          undefined,
+        );
+        assert.equal(winNightly.appId, "com.yoyostudio.desktop");
+        assert.equal(winNightly.productName, "Yoyo Studio (Nightly)");
+
+        const macStable = yield* createBuildConfig(
+          "mac",
+          "dmg",
+          "0.1.11",
+          false,
+          false,
+          undefined,
+          undefined,
+        );
+        assert.equal(macStable.appId, "com.t3tools.t3code");
+        assert.equal(macStable.productName, "Yoyo Studio");
+
+        const linuxStable = yield* createBuildConfig(
+          "linux",
+          "AppImage",
+          "0.1.11",
+          false,
+          false,
+          undefined,
+          undefined,
+        );
+        assert.equal(linuxStable.appId, "com.t3tools.t3code");
+        assert.equal(linuxStable.productName, "Yoyo Studio");
+      }),
   );
 
   it.effect("names the Electron window class in the Linux desktop entry", () =>
@@ -1386,6 +1456,79 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         assert.isAbove(error.fileCount ?? 0, 2);
       }),
     ),
+  );
+
+  it.effect(
+    "excludes resources/server-compile-cache from the Windows file limit so packaged runtime smoke checks still run",
+    () => {
+      const commands: Array<{
+        readonly command: string;
+        readonly options: {
+          readonly env?: Readonly<Record<string, string | undefined>>;
+        };
+      }> = [];
+      const spawnerLayer = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          commands.push(command as unknown as (typeof commands)[number]);
+          return Effect.succeed(mockProcess(0));
+        }),
+      );
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const fixture = yield* makeWindowsPayloadFixture({ copyUnpackedNatives: true });
+          const compileCacheDir = path.join(
+            fixture.packagedAppDir,
+            "resources",
+            "server-compile-cache",
+            "nested",
+          );
+          yield* fs.makeDirectory(compileCacheDir, { recursive: true });
+          for (let index = 0; index < 50; index += 1) {
+            yield* fs.writeFileString(
+              path.join(compileCacheDir, `chunk-${String(index)}.cache`),
+              "x",
+            );
+          }
+
+          const result = yield* validateWindowsPackagedPayload({
+            stageDistDir: fixture.stageDistDir,
+            appExecutableName: fixture.appExecutableName,
+            targetArch: "x64",
+            appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+            fileLimit: 40,
+          });
+
+          assert.equal(result.compileCacheFileCount, 50);
+          assert.isAtMost(result.fileCount, 40);
+          // Smoke check must have run both the native probe and the self-contained bundle check.
+          assert.isTrue(
+            commands.some(
+              (command) =>
+                command.command ===
+                NodePath.join(fixture.packagedAppDir, fixture.appExecutableName),
+            ),
+          );
+          assert.isTrue(
+            commands.some(
+              (command) =>
+                command.command === process.execPath && command.options.env?.NODE_PATH === "",
+            ),
+          );
+        }),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            spawnerLayer,
+            Layer.succeed(HostProcess.Platform, "win32"),
+            Layer.succeed(HostProcess.Architecture, "x64"),
+          ),
+        ),
+      );
+    },
   );
 
   it.effect("rejects a sidecar whose extracted server bundle cannot resolve", () =>

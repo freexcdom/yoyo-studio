@@ -14,10 +14,12 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderHost from "./ProviderHost.ts";
+import { tagSnapshotUsageAccountKey } from "./driver.ts";
 import { makeManagedServerProvider } from "./managedProvider.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
@@ -101,6 +103,7 @@ function layerProviderHost(input: {
   readonly runBackgroundWork: boolean;
   readonly settings?: Pick<ProviderHost.ProviderHost["Service"], "settings">["settings"];
   readonly awaitServerReady?: Effect.Effect<void>;
+  readonly startupProbeSlots?: Semaphore.Semaphore;
 }) {
   return Layer.succeed(
     ProviderHost.ProviderHost,
@@ -121,6 +124,7 @@ function layerProviderHost(input: {
       },
       shouldRunBackgroundWork: () => Effect.succeed(input.runBackgroundWork),
       ...(input.awaitServerReady ? { awaitServerReady: input.awaitServerReady } : {}),
+      ...(input.startupProbeSlots ? { startupProbeSlots: input.startupProbeSlots } : {}),
       resolveAttachmentPath: () => null,
       credentials: () => Effect.die("unused"),
     }),
@@ -187,12 +191,12 @@ describe("makeManagedServerProvider", () => {
         });
         yield* provider.streamChanges.pipe(Stream.take(1), Stream.runDrain);
         assert.strictEqual(yield* Ref.get(calls), 1);
-        const refresh = yield* provider.refreshUsage!.pipe(Effect.forkChild);
+        const refresh = yield* provider.refreshUsage!().pipe(Effect.forkChild);
         yield* Deferred.await(probeStarted);
-        const queued = yield* provider.refreshUsage!.pipe(
+        const queued = yield* provider.refreshUsage!().pipe(
           Effect.forkChild({ startImmediately: true }),
         );
-        yield* provider.refreshUsage!;
+        yield* provider.refreshUsage!();
         assert.strictEqual(yield* Ref.get(calls), 2);
         assert.strictEqual((yield* provider.getSnapshot).usageLimits?.windows[0]?.usedPercent, 20);
         yield* Deferred.succeed(releaseProbe, undefined);
@@ -234,15 +238,15 @@ describe("makeManagedServerProvider", () => {
           refreshOnInterval: false,
         });
         yield* provider.streamChanges.pipe(Stream.take(1), Stream.runDrain);
-        const running = yield* provider.refreshUsage!.pipe(Effect.forkChild);
+        const running = yield* provider.refreshUsage!().pipe(Effect.forkChild);
         yield* Deferred.await(usageProbeStarted);
         const status = yield* provider.refresh.pipe(Effect.forkChild({ startImmediately: true }));
-        const waiting = yield* provider.refreshUsage!.pipe(
+        const waiting = yield* provider.refreshUsage!().pipe(
           Effect.forkChild({ startImmediately: true }),
         );
         yield* Fiber.interrupt(running);
         yield* Deferred.await(statusProbeStarted);
-        const extra = yield* provider.refreshUsage!.pipe(
+        const extra = yield* provider.refreshUsage!().pipe(
           Effect.forkChild({ startImmediately: true }),
         );
         yield* Deferred.succeed(releaseStatusProbe, undefined);
@@ -335,6 +339,77 @@ describe("makeManagedServerProvider", () => {
             }),
             TestClock.layer(),
           ),
+        ),
+      );
+    }),
+  );
+
+  it.effect("prioritizes the default provider and limits concurrent startup probes", () =>
+    Effect.gen(function* () {
+      const serverReady = yield* Deferred.make<void>();
+      const releaseProbes = yield* Deferred.make<void>();
+      const startupProbeSlots = yield* Semaphore.make(2);
+      const started = yield* Ref.make<readonly string[]>([]);
+      const defaultId = ProviderInstanceId.make("default-provider");
+      const settings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        defaultModelSelection: { instanceId: defaultId, model: "preferred" },
+      };
+      yield* Effect.gen(function* () {
+        for (const [id, driver] of [
+          ["other-first", "other"],
+          ["other-second", "other"],
+          ["codex", "codex"],
+          [defaultId, "other"],
+        ] as const) {
+          const snapshot = {
+            ...initialSnapshot,
+            instanceId: ProviderInstanceId.make(id),
+            driver: ProviderDriverKind.make(driver),
+          };
+          yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(snapshot),
+            checkProvider: Ref.update(started, (ids) => [...ids, id]).pipe(
+              Effect.andThen(Deferred.await(releaseProbes)),
+              Effect.as(snapshot),
+            ),
+            refreshInterval: "1 hour",
+          });
+        }
+        yield* TestClock.adjust("2 seconds");
+        assert.deepStrictEqual(yield* Ref.get(started), []);
+        yield* Deferred.succeed(serverReady, undefined);
+        yield* TestClock.adjust("349 millis");
+        assert.deepStrictEqual(yield* Ref.get(started), [defaultId]);
+        yield* TestClock.adjust("1 millis");
+        assert.deepStrictEqual(yield* Ref.get(started), [defaultId, "codex"]);
+        yield* TestClock.adjust("2 seconds");
+        assert.deepStrictEqual(yield* Ref.get(started), [defaultId, "codex"]);
+        yield* Deferred.succeed(releaseProbes, undefined);
+        yield* TestClock.adjust("1 millis");
+        assert.sameMembers(Array.from(yield* Ref.get(started)), [
+          defaultId,
+          "codex",
+          "other-first",
+          "other-second",
+        ]);
+      }).pipe(
+        Effect.provide(
+          layerProviderHost({
+            runBackgroundWork: false,
+            awaitServerReady: Deferred.await(serverReady),
+            startupProbeSlots,
+            settings: {
+              get: Effect.succeed(settings),
+              withSnapshot: (use) => use(settings),
+              changes: Stream.empty,
+              subscribe: Effect.succeed(Stream.empty),
+            },
+          }),
         ),
       );
     }),
@@ -1029,5 +1104,824 @@ describe("makeManagedServerProvider", () => {
         assert.deepStrictEqual((yield* provider.refresh).usageLimits, completeLimits);
       }),
     ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "publishes authoritative probed limits across unsupported, missing, failed, and valid states",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const unsupported = {
+            checkedAt: "2026-04-10T00:00:01.000Z",
+            windows: [],
+            unavailable: { reason: "unsupported" as const, message: "Sign in to view limits." },
+          };
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.succeed({ ...refreshedSnapshot, usageLimits: unsupported }),
+            refreshOnInterval: false,
+          });
+          yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+          assert.deepStrictEqual((yield* provider.getSnapshot).usageLimits, unsupported);
+
+          // Driver-ordered windows (e.g. Antigravity family grouping) are preserved verbatim.
+          const orderedLimits = {
+            checkedAt: "2026-04-10T00:00:02.000Z",
+            windows: [
+              {
+                id: "gemini-5h",
+                kind: "session" as const,
+                label: "Gemini Models · 5-hour",
+                usedPercent: 40,
+              },
+              {
+                id: "gemini-weekly",
+                kind: "weekly" as const,
+                label: "Gemini Models · Weekly",
+                usedPercent: 25,
+              },
+              {
+                id: "3p-5h",
+                kind: "session" as const,
+                label: "Claude and GPT models · 5-hour",
+                usedPercent: 10,
+              },
+            ],
+          };
+          yield* provider.applyUsageLimits({
+            checkedAt: orderedLimits.checkedAt,
+            windows: orderedLimits.windows,
+            probed: orderedLimits,
+          });
+          const afterValid = yield* provider.getSnapshot;
+          assert.deepStrictEqual(afterValid.usageLimits, orderedLimits);
+
+          // A probeFailed reading preserves the windows and records credit invalidation separately.
+          const probeFailed = {
+            checkedAt: "2026-04-10T00:00:03.000Z",
+            windows: [],
+            unavailable: { reason: "probeFailed" as const },
+          };
+          yield* provider.applyUsageLimits({
+            checkedAt: probeFailed.checkedAt,
+            windows: probeFailed.windows,
+            probed: probeFailed,
+          });
+          assert.deepStrictEqual((yield* provider.getSnapshot).usageLimits, {
+            ...orderedLimits,
+            creditsUnavailableAt: probeFailed.checkedAt,
+          });
+
+          // An explicit unsupported reading replaces valid limits.
+          const revoked = {
+            checkedAt: "2026-04-10T00:00:04.000Z",
+            windows: [],
+            unavailable: { reason: "unsupported" as const },
+          };
+          yield* provider.applyUsageLimits({
+            checkedAt: revoked.checkedAt,
+            windows: revoked.windows,
+            probed: revoked,
+          });
+          assert.deepStrictEqual((yield* provider.getSnapshot).usageLimits, revoked);
+
+          // Revoking usage access clears limits and deduplicates repeated needsUsageAccess reports.
+          yield* provider.applyUsageLimits({
+            checkedAt: orderedLimits.checkedAt,
+            windows: orderedLimits.windows,
+            probed: orderedLimits,
+          });
+          yield* provider.applyUsageLimits({
+            checkedAt: "2026-04-10T00:00:05.000Z",
+            windows: [],
+            needsUsageAccess: true,
+          });
+          const afterDenied = yield* provider.getSnapshot;
+          assert.deepStrictEqual(afterDenied.usageLimits, {
+            checkedAt: "2026-04-10T00:00:05.000Z",
+            windows: [],
+            needsUsageAccess: true,
+          });
+          yield* provider.applyUsageLimits({
+            checkedAt: "2026-04-10T00:00:06.000Z",
+            windows: [],
+            needsUsageAccess: true,
+          });
+          assert.strictEqual(yield* provider.getSnapshot, afterDenied);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "acknowledges account-scoped credits only when the verified snapshot accepts them",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const checkedAt = refreshedSnapshot.checkedAt;
+          const usageLimits = {
+            checkedAt,
+            windows: [],
+            credits: { hasCredits: true, unlimited: false, balance: "75" },
+          };
+          const next = yield* Ref.make(
+            tagSnapshotUsageAccountKey({ ...refreshedSnapshot, usageLimits }, "workspace-a"),
+          );
+          const provider = yield* makeManagedServerProvider({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Ref.get(next),
+            refreshOnInterval: false,
+          });
+          const report = provider.usageLimitsReporterForAccount("workspace-b");
+          const credits = {
+            checkedAt: refreshedSnapshotSecond.checkedAt,
+            windows: [],
+            credits: { hasCredits: true, unlimited: false, balance: "74" },
+          };
+          assert.isFalse(yield* report(credits));
+          yield* provider.refresh;
+          assert.isFalse(yield* report(credits));
+          assert.strictEqual((yield* provider.getSnapshot).usageLimits?.credits?.balance, "75");
+
+          yield* Ref.set(next, { ...refreshedSnapshot, usageLimits });
+          yield* provider.refresh;
+          assert.isFalse(yield* report(credits));
+
+          yield* Ref.set(
+            next,
+            tagSnapshotUsageAccountKey({ ...refreshedSnapshot, usageLimits }, "workspace-b"),
+          );
+          yield* provider.refresh;
+          assert.isTrue(yield* report(credits));
+          assert.strictEqual((yield* provider.getSnapshot).usageLimits?.credits?.balance, "74");
+          assert.isFalse(yield* report({ ...credits, checkedAt }));
+        }),
+      ).pipe(Effect.provide(layerProviderHost({ runBackgroundWork: false }))),
+  );
+
+  it.effect(
+    "clears usage immediately on revocation and drops stale in-flight probes across revoke and re-grant",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let allowed = true;
+          let generation = 0;
+          const probe0Release = yield* Deferred.make<void>();
+          const probe1Started = yield* Deferred.make<void>();
+          const probe1Release = yield* Deferred.make<void>();
+          const probe2Started = yield* Deferred.make<void>();
+          const probe2Release = yield* Deferred.make<void>();
+          let probeCalls = 0;
+
+          const makeLimitsSnapshot = (checkedAt: string, usedPercent: number): ServerProvider => ({
+            ...refreshedSnapshot,
+            checkedAt,
+            usageLimits: {
+              checkedAt,
+              windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent }],
+            },
+          });
+
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            usageAccess: Effect.sync(() => allowed),
+            usageAccessGeneration: Effect.sync(() => generation),
+            usageAccessPolicy: "needsUsageAccess",
+            checkProvider: Effect.gen(function* () {
+              probeCalls += 1;
+              if (probeCalls === 1) {
+                yield* Deferred.await(probe0Release);
+                return makeLimitsSnapshot("2026-04-10T00:00:01.000Z", 25);
+              }
+              if (probeCalls === 2) {
+                yield* Deferred.succeed(probe1Started, undefined);
+                yield* Deferred.await(probe1Release);
+                return makeLimitsSnapshot("2026-04-10T00:00:02.000Z", 88);
+              }
+              if (probeCalls === 3) {
+                yield* Deferred.succeed(probe2Started, undefined);
+                yield* Deferred.await(probe2Release);
+                return makeLimitsSnapshot("2026-04-10T00:00:03.000Z", 99);
+              }
+              return makeLimitsSnapshot("2026-04-10T00:00:04.000Z", 15);
+            }),
+            refreshInterval: "1 hour",
+          });
+
+          // Initial probe populates valid limits.
+          const firstPublish = yield* Stream.take(provider.streamChanges, 1).pipe(
+            Stream.runHead,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(probe0Release, undefined);
+          yield* Fiber.join(firstPublish);
+          assert.strictEqual(
+            (yield* provider.getSnapshot).usageLimits?.windows[0]?.usedPercent,
+            25,
+          );
+
+          // Case 1: Revoke while probe #2 is hanging -> needsUsageAccess publishes immediately and probe #2 is dropped.
+          const hangingRefresh = yield* provider.refresh.pipe(Effect.forkChild);
+          yield* Deferred.await(probe1Started);
+
+          allowed = false;
+          generation += 1;
+          yield* provider.onUsageAccessChanged!(false);
+          const immediateDenied = yield* provider.getSnapshot;
+          assert.strictEqual(immediateDenied.usageLimits?.needsUsageAccess, true);
+          assert.deepStrictEqual(immediateDenied.usageLimits?.windows, []);
+
+          // Stale runtime tick while revoked must be ignored.
+          yield* provider.applyUsageLimits({
+            checkedAt: "2026-04-10T00:00:02.500Z",
+            windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 77 }],
+          });
+          assert.strictEqual((yield* provider.getSnapshot).usageLimits?.needsUsageAccess, true);
+
+          yield* Deferred.succeed(probe1Release, undefined);
+          yield* Fiber.join(hangingRefresh);
+          const afterStaleProbe = yield* provider.getSnapshot;
+          assert.strictEqual(afterStaleProbe.usageLimits?.needsUsageAccess, true);
+          assert.deepStrictEqual(afterStaleProbe.usageLimits?.windows, []);
+
+          // Case 2: Re-grant, start probe #3, then revoke -> immediately re-grant while probe #3 is in flight.
+          allowed = true;
+          generation += 1;
+          const regrantFiber = yield* provider.onUsageAccessChanged!(true).pipe(Effect.forkChild);
+          yield* Deferred.await(probe2Started);
+
+          // Revoke then immediately re-grant before probe #3 finishes.
+          allowed = false;
+          generation += 1;
+          yield* provider.onUsageAccessChanged!(false);
+          assert.strictEqual((yield* provider.getSnapshot).usageLimits?.needsUsageAccess, true);
+
+          allowed = true;
+          generation += 1;
+          const freshFiber = yield* provider.onUsageAccessChanged!(true).pipe(Effect.forkChild);
+
+          // Release probe #3 (pre-revocation usedPercent=99): must NEVER be committed; probe #4 (15) must win.
+          const publishedDuringRegrant = yield* Stream.take(provider.streamChanges, 2).pipe(
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(probe2Release, undefined);
+          yield* Fiber.join(regrantFiber);
+          yield* Fiber.join(freshFiber);
+
+          const publishedSnapshots = Array.from(yield* Fiber.join(publishedDuringRegrant));
+          assert.isFalse(
+            publishedSnapshots.some((snap) => snap.usageLimits?.windows[0]?.usedPercent === 99),
+          );
+          assert.strictEqual(
+            (yield* provider.getSnapshot).usageLimits?.windows[0]?.usedPercent,
+            15,
+          );
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "strips restricted workspaceId, reset credits and balances immediately on revocation and blocks stale writeback",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let allowed = true;
+          let generation = 0;
+          const probe0Release = yield* Deferred.make<void>();
+          const probeStarted = yield* Deferred.make<void>();
+          const probeRelease = yield* Deferred.make<void>();
+          let probeCalls = 0;
+
+          const restrictedSnapshot: ServerProvider = {
+            ...refreshedSnapshot,
+            auth: { status: "authenticated", workspaceId: "org-secret" },
+            usageLimits: {
+              checkedAt: "2026-04-10T00:00:01.000Z",
+              windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 30 }],
+              resetCredits: {
+                availableCount: 1,
+                nextCreditId: "credit-1",
+              },
+              credits: { hasCredits: true, unlimited: false, balance: "44281" },
+            },
+          };
+
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            usageAccess: Effect.sync(() => allowed),
+            usageAccessGeneration: Effect.sync(() => generation),
+            usageAccessPolicy: "stripRestrictedFields",
+            checkProvider: Effect.gen(function* () {
+              probeCalls += 1;
+              if (probeCalls === 1) {
+                yield* Deferred.await(probe0Release);
+                return restrictedSnapshot;
+              }
+              yield* Deferred.succeed(probeStarted, undefined);
+              yield* Deferred.await(probeRelease);
+              return {
+                ...restrictedSnapshot,
+                checkedAt: "2026-04-10T00:00:02.000Z",
+              };
+            }),
+            refreshInterval: "1 hour",
+          });
+
+          const first = yield* Stream.take(provider.streamChanges, 1).pipe(
+            Stream.runHead,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(probe0Release, undefined);
+          yield* Fiber.join(first);
+          assert.strictEqual((yield* provider.getSnapshot).auth.workspaceId, "org-secret");
+          assert.strictEqual(
+            (yield* provider.getSnapshot).usageLimits?.resetCredits?.nextCreditId,
+            "credit-1",
+          );
+          assert.strictEqual((yield* provider.getSnapshot).usageLimits?.credits?.balance, "44281");
+          const stale = yield* provider.getSnapshot;
+          const signedOut = yield* provider.sanitizeSnapshot!({
+            ...stale,
+            auth: { status: "unauthenticated" },
+          });
+          assert.isUndefined(signedOut.usageLimits?.credits);
+
+          const hanging = yield* provider.refresh.pipe(Effect.forkChild);
+          yield* Deferred.await(probeStarted);
+
+          allowed = false;
+          generation += 1;
+          yield* provider.onUsageAccessChanged!(false);
+          const stripped = yield* provider.getSnapshot;
+          assert.isUndefined(stripped.auth.workspaceId);
+          assert.isUndefined(stripped.usageLimits?.resetCredits);
+          assert.isUndefined(stripped.usageLimits?.credits);
+          assert.strictEqual(stripped.usageLimits?.windows[0]?.usedPercent, 30);
+
+          yield* Deferred.succeed(probeRelease, undefined);
+          yield* Fiber.join(hanging);
+          const afterHanging = yield* provider.getSnapshot;
+          assert.isUndefined(afterHanging.auth.workspaceId);
+          assert.isUndefined(afterHanging.usageLimits?.resetCredits);
+          assert.isUndefined(afterHanging.usageLimits?.credits);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "clears restricted auth.email on revocation when clearAuthEmailOnUsageRevoke is enabled and blocks stale probe writeback",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let allowed = true;
+          let generation = 0;
+          const probe0Release = yield* Deferred.make<void>();
+          const probe1Started = yield* Deferred.make<void>();
+          const probe1Release = yield* Deferred.make<void>();
+          let probeCalls = 0;
+
+          const grokSnapshot: ServerProvider = {
+            ...refreshedSnapshot,
+            auth: {
+              status: "authenticated",
+              type: "cached_token",
+              label: "Grok account",
+              email: "secret@x.ai",
+            },
+            usageLimits: {
+              checkedAt: "2026-04-10T00:00:01.000Z",
+              windows: [{ id: "subscription", kind: "weekly", label: "Weekly", usedPercent: 40 }],
+            },
+          };
+
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            usageAccess: Effect.sync(() => allowed),
+            usageAccessGeneration: Effect.sync(() => generation),
+            usageAccessPolicy: "needsUsageAccess",
+            clearAuthEmailOnUsageRevoke: true,
+            checkProvider: Effect.gen(function* () {
+              probeCalls += 1;
+              if (probeCalls === 1) {
+                yield* Deferred.await(probe0Release);
+                return grokSnapshot;
+              }
+              yield* Deferred.succeed(probe1Started, undefined);
+              yield* Deferred.await(probe1Release);
+              return {
+                ...grokSnapshot,
+                checkedAt: "2026-04-10T00:00:02.000Z",
+                auth: { ...grokSnapshot.auth, email: "leaked@x.ai" },
+              };
+            }),
+            refreshInterval: "1 hour",
+          });
+
+          const first = yield* Stream.take(provider.streamChanges, 1).pipe(
+            Stream.runHead,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(probe0Release, undefined);
+          yield* Fiber.join(first);
+          assert.strictEqual((yield* provider.getSnapshot).auth.email, "secret@x.ai");
+
+          const hanging = yield* provider.refresh.pipe(Effect.forkChild);
+          yield* Deferred.await(probe1Started);
+
+          allowed = false;
+          generation += 1;
+          yield* provider.onUsageAccessChanged!(false);
+          const immediate = yield* provider.getSnapshot;
+          assert.isUndefined(immediate.auth.email);
+          assert.strictEqual(immediate.auth.status, "authenticated");
+          assert.strictEqual(immediate.auth.type, "cached_token");
+          assert.strictEqual(immediate.usageLimits?.needsUsageAccess, true);
+          assert.deepStrictEqual(immediate.usageLimits?.windows, []);
+
+          yield* Deferred.succeed(probe1Release, undefined);
+          yield* Fiber.join(hanging);
+          const afterStale = yield* provider.getSnapshot;
+          assert.isUndefined(afterStale.auth.email);
+          assert.strictEqual(afterStale.auth.status, "authenticated");
+          assert.strictEqual(afterStale.usageLimits?.needsUsageAccess, true);
+          assert.deepStrictEqual(afterStale.usageLimits?.windows, []);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "invalidates hung pre-revocation enrichment across revoke -> rapid re-grant so stale auth.email has 0 writebacks",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let allowed = true;
+          let generation = 0;
+          const probe0Release = yield* Deferred.make<void>();
+          const probe1Started = yield* Deferred.make<void>();
+          const probe1Release = yield* Deferred.make<void>();
+          const enrichmentStarted = yield* Deferred.make<void>();
+          const enrichmentRelease = yield* Deferred.make<void>();
+          const enrichmentDone = yield* Deferred.make<void>();
+          let probeCalls = 0;
+          let capturedPublish: ((snapshot: ServerProvider) => Effect.Effect<void>) | undefined;
+
+          const grokSnapshot: ServerProvider = {
+            ...refreshedSnapshot,
+            auth: {
+              status: "authenticated",
+              type: "cached_token",
+              label: "Grok account",
+              email: "old-secret@x.ai",
+            },
+            usageLimits: {
+              checkedAt: "2026-04-10T00:00:01.000Z",
+              windows: [{ id: "subscription", kind: "weekly", label: "Weekly", usedPercent: 40 }],
+            },
+          };
+
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            usageAccess: Effect.sync(() => allowed),
+            usageAccessGeneration: Effect.sync(() => generation),
+            usageAccessPolicy: "needsUsageAccess",
+            clearAuthEmailOnUsageRevoke: true,
+            checkProvider: Effect.gen(function* () {
+              probeCalls += 1;
+              if (probeCalls === 1) {
+                yield* Deferred.await(probe0Release);
+                return grokSnapshot;
+              }
+              yield* Deferred.succeed(probe1Started, undefined);
+              yield* Deferred.await(probe1Release);
+              return {
+                ...grokSnapshot,
+                checkedAt: "2026-04-10T00:00:03.000Z",
+                auth: { ...grokSnapshot.auth, email: "fresh-user@x.ai" },
+                usageLimits: {
+                  checkedAt: "2026-04-10T00:00:03.000Z",
+                  windows: [
+                    { id: "subscription", kind: "weekly", label: "Weekly", usedPercent: 10 },
+                  ],
+                },
+              };
+            }),
+            enrichSnapshot: ({ snapshot, publishSnapshot }) =>
+              Effect.gen(function* () {
+                if (capturedPublish === undefined) {
+                  capturedPublish = publishSnapshot;
+                  yield* Effect.uninterruptible(
+                    Deferred.succeed(enrichmentStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(enrichmentRelease)),
+                      Effect.andThen(
+                        publishSnapshot({
+                          ...snapshot,
+                          models: enrichedSnapshot.models,
+                        }),
+                      ),
+                      Effect.andThen(Deferred.succeed(enrichmentDone, undefined)),
+                    ),
+                  );
+                }
+              }),
+            refreshInterval: "1 hour",
+          });
+
+          const first = yield* Stream.take(provider.streamChanges, 1).pipe(
+            Stream.runHead,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(probe0Release, undefined);
+          yield* Fiber.join(first);
+          yield* Deferred.await(enrichmentStarted);
+          assert.strictEqual((yield* provider.getSnapshot).auth.email, "old-secret@x.ai");
+
+          const observedAfterRevoke: Array<ServerProvider> = [];
+          const collector = yield* provider.streamChanges.pipe(
+            Stream.runForEach((snap) =>
+              Effect.sync(() => {
+                observedAfterRevoke.push(snap);
+              }),
+            ),
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+
+          // Revoke clears auth.email and bumps enrichmentGeneration immediately.
+          allowed = false;
+          generation += 1;
+          yield* provider.onUsageAccessChanged!(false);
+          const afterRevoke = yield* provider.getSnapshot;
+          assert.isUndefined(afterRevoke.auth.email);
+          assert.strictEqual(afterRevoke.usageLimits?.needsUsageAccess, true);
+
+          // Rapid re-grant starts probe #2, which has NOT completed yet.
+          allowed = true;
+          generation += 1;
+          const regrantFiber = yield* provider.onUsageAccessChanged!(true).pipe(Effect.forkChild);
+          yield* Deferred.await(probe1Started);
+
+          // Hung pre-revocation enrichment resolves FIRST (and direct stale callback is invoked):
+          // neither may write back old-secret@x.ai!
+          yield* Deferred.succeed(enrichmentRelease, undefined);
+          yield* Deferred.await(enrichmentDone);
+          yield* capturedPublish!({
+            ...grokSnapshot,
+            models: enrichedSnapshot.models,
+          });
+          const beforeProbe2 = yield* provider.getSnapshot;
+          assert.isUndefined(beforeProbe2.auth.email);
+          assert.strictEqual(
+            observedAfterRevoke.some((snap) => snap.auth.email === "old-secret@x.ai"),
+            false,
+          );
+
+          // Probe #2 completes with the fresh post-re-grant account.
+          yield* Deferred.succeed(probe1Release, undefined);
+          yield* Fiber.join(regrantFiber);
+          yield* Fiber.interrupt(collector);
+          assert.strictEqual((yield* provider.getSnapshot).auth.email, "fresh-user@x.ai");
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "live-sanitizes published snapshots on getSnapshot and sanitizeSnapshot when usageAccess is revoked without calling refresh or onUsageAccessChanged",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let allowed = true;
+          let generation = 0;
+
+          const grokSnapshot: ServerProvider = {
+            ...refreshedSnapshot,
+            auth: {
+              status: "authenticated",
+              type: "cached_token",
+              label: "Grok account",
+              email: "grok-live@x.ai",
+            },
+            usageLimits: {
+              checkedAt: "2026-04-10T00:00:01.000Z",
+              windows: [{ id: "subscription", kind: "weekly", label: "Weekly", usedPercent: 55 }],
+            },
+          };
+          const claudeSnapshot: ServerProvider = {
+            ...refreshedSnapshot,
+            auth: {
+              status: "authenticated",
+              type: "oauth",
+              label: "Claude Max",
+              workspaceId: "org-live",
+            },
+            usageLimits: {
+              checkedAt: "2026-04-10T00:00:01.000Z",
+              windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 30 }],
+              resetCredits: { availableCount: 1, nextCreditId: "grant_a" },
+            },
+          };
+
+          const grok = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            usageAccess: Effect.sync(() => allowed),
+            usageAccessGeneration: Effect.sync(() => generation),
+            usageAccessPolicy: "needsUsageAccess",
+            clearAuthEmailOnUsageRevoke: true,
+            checkProvider: Effect.succeed(grokSnapshot),
+            refreshInterval: "1 hour",
+          });
+          const claude = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            usageAccess: Effect.sync(() => allowed),
+            usageAccessGeneration: Effect.sync(() => generation),
+            usageAccessPolicy: "stripRestrictedFields",
+            checkProvider: Effect.succeed(claudeSnapshot),
+            refreshInterval: "1 hour",
+          });
+
+          const cachedGrok = yield* grok.refresh;
+          const cachedClaude = yield* claude.refresh;
+          assert.strictEqual(cachedGrok.auth.email, "grok-live@x.ai");
+          assert.strictEqual(cachedGrok.usageLimits?.windows[0]?.usedPercent, 55);
+          assert.strictEqual(cachedClaude.auth.workspaceId, "org-live");
+          assert.strictEqual(cachedClaude.usageLimits?.resetCredits?.nextCreditId, "grant_a");
+
+          // Revoke without calling refresh() or onUsageAccessChanged().
+          allowed = false;
+          generation += 1;
+
+          const liveGrok = yield* grok.getSnapshot;
+          assert.isUndefined(liveGrok.auth.email);
+          assert.strictEqual(liveGrok.usageLimits?.needsUsageAccess, true);
+          assert.deepStrictEqual(liveGrok.usageLimits?.windows, []);
+          const sanitizedCachedGrok = yield* grok.sanitizeSnapshot!(cachedGrok);
+          assert.isUndefined(sanitizedCachedGrok.auth.email);
+          assert.strictEqual(sanitizedCachedGrok.usageLimits?.needsUsageAccess, true);
+          assert.deepStrictEqual(sanitizedCachedGrok.usageLimits?.windows, []);
+
+          const liveClaude = yield* claude.getSnapshot;
+          assert.isUndefined(liveClaude.auth.workspaceId);
+          assert.isUndefined(liveClaude.usageLimits?.resetCredits);
+          assert.strictEqual(liveClaude.usageLimits?.windows[0]?.usedPercent, 30);
+          const sanitizedCachedClaude = yield* claude.sanitizeSnapshot!(cachedClaude);
+          assert.isUndefined(sanitizedCachedClaude.auth.workspaceId);
+          assert.isUndefined(sanitizedCachedClaude.usageLimits?.resetCredits);
+
+          // Even after rapid re-grant (allowed = true, generation still 1 > snapshot gen 0),
+          // stale pre-revocation snapshots must remain sanitized until a post-re-grant probe lands.
+          allowed = true;
+          const regrantedGrok = yield* grok.getSnapshot;
+          assert.isUndefined(regrantedGrok.auth.email);
+          assert.strictEqual(regrantedGrok.usageLimits?.needsUsageAccess, true);
+          const regrantedClaude = yield* claude.getSnapshot;
+          assert.isUndefined(regrantedClaude.auth.workspaceId);
+          assert.isUndefined(regrantedClaude.usageLimits?.resetCredits);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "does not retain or re-stamp pre-revocation usageLimits, auth.email, workspaceId, or resetCredits on probeFailed after blocked reconcile and rapid re-grant",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let allowed = true;
+          let generation = 0;
+          const grokProbe = yield* Ref.make<ServerProvider>({
+            ...refreshedSnapshot,
+            auth: {
+              status: "authenticated",
+              type: "cached_token",
+              label: "Grok Pro",
+              email: "old-grok@x.ai",
+            },
+            usageLimits: {
+              checkedAt: "2026-04-10T00:00:01.000Z",
+              windows: [{ id: "subscription", kind: "weekly", label: "Weekly", usedPercent: 77 }],
+            },
+          });
+          const claudeProbe = yield* Ref.make<ServerProvider>({
+            ...refreshedSnapshot,
+            auth: {
+              status: "authenticated",
+              type: "oauth",
+              label: "Claude Max",
+              workspaceId: "org-old",
+            },
+            usageLimits: {
+              checkedAt: "2026-04-10T00:00:01.000Z",
+              windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 44 }],
+              resetCredits: { availableCount: 1, nextCreditId: "grant_old" },
+            },
+          });
+
+          const grok = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            usageAccess: Effect.sync(() => allowed),
+            usageAccessGeneration: Effect.sync(() => generation),
+            usageAccessPolicy: "needsUsageAccess",
+            clearAuthEmailOnUsageRevoke: true,
+            checkProvider: Ref.get(grokProbe),
+            refreshInterval: "1 hour",
+          });
+          const claude = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            usageAccess: Effect.sync(() => allowed),
+            usageAccessGeneration: Effect.sync(() => generation),
+            usageAccessPolicy: "stripRestrictedFields",
+            checkProvider: Ref.get(claudeProbe),
+            refreshInterval: "1 hour",
+          });
+
+          const initialGrok = yield* grok.refresh;
+          const initialClaude = yield* claude.refresh;
+          assert.strictEqual(initialGrok.auth.email, "old-grok@x.ai");
+          assert.strictEqual(initialGrok.usageLimits?.windows[0]?.usedPercent, 77);
+          assert.strictEqual(initialClaude.auth.workspaceId, "org-old");
+          assert.strictEqual(initialClaude.usageLimits?.resetCredits?.nextCreditId, "grant_old");
+
+          // Simulate blocked reconcile: never call onUsageAccessChanged(false).
+          // Revoke + rapid re-grant bumps generation to 1 with allowed === true again,
+          // and the first post-re-grant probe returns probeFailed without email/workspaceId/resetCredits.
+          generation = 1;
+          allowed = true;
+          const probeFailedLimits = {
+            checkedAt: "2026-04-10T00:05:00.000Z",
+            windows: [],
+            unavailable: { reason: "probeFailed" as const },
+          };
+          yield* Ref.set(grokProbe, {
+            ...refreshedSnapshot,
+            checkedAt: "2026-04-10T00:05:00.000Z",
+            auth: { status: "authenticated", type: "cached_token" },
+            usageLimits: probeFailedLimits,
+          });
+          yield* Ref.set(claudeProbe, {
+            ...refreshedSnapshot,
+            checkedAt: "2026-04-10T00:05:00.000Z",
+            auth: { status: "authenticated", type: "oauth" },
+            usageLimits: probeFailedLimits,
+          });
+
+          const nextGrok = yield* grok.refresh;
+          assert.deepStrictEqual(nextGrok.usageLimits, probeFailedLimits);
+          assert.isUndefined(nextGrok.auth.email);
+          assert.isUndefined(nextGrok.auth.label);
+          assert.deepStrictEqual((yield* grok.getSnapshot).usageLimits, probeFailedLimits);
+          assert.isUndefined((yield* grok.getSnapshot).auth.email);
+
+          const nextClaude = yield* claude.refresh;
+          assert.deepStrictEqual(nextClaude.usageLimits, probeFailedLimits);
+          assert.isUndefined(nextClaude.auth.workspaceId);
+          assert.isUndefined(nextClaude.usageLimits?.resetCredits);
+          assert.deepStrictEqual((yield* claude.getSnapshot).usageLimits, probeFailedLimits);
+          assert.isUndefined((yield* claude.getSnapshot).auth.workspaceId);
+          assert.isUndefined((yield* claude.getSnapshot).usageLimits?.resetCredits);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
 });

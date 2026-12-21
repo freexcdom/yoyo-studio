@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./read-aloud": "./src/readAloud.ts",
     "./png": {
       "types": "./src/png.ts",
       "import": "./src/png.ts"
@@ -62,6 +63,14 @@
     "./model": {
       "types": "./src/model.ts",
       "import": "./src/model.ts"
+    },
+    "./codexBoost": {
+      "types": "./src/codexBoost.ts",
+      "import": "./src/codexBoost.ts"
+    },
+    "./replyStyle": {
+      "types": "./src/replyStyle.ts",
+      "import": "./src/replyStyle.ts"
     },
     "./advertisedEndpoint": {
       "types": "./src/advertisedEndpoint.ts",
@@ -170,6 +179,10 @@
     "./serverSettings": {
       "types": "./src/serverSettings.ts",
       "import": "./src/serverSettings.ts"
+    },
+    "./agentTools": {
+      "types": "./src/agentTools.ts",
+      "import": "./src/agentTools.ts"
     },
     "./backgroundActivitySettings": {
       "types": "./src/backgroundActivitySettings.ts",

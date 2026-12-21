@@ -3,6 +3,14 @@ import { msg, T, useGT, useLocale, useMessages } from "gt-react-native";
 import { m } from "../../i18n/messages";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { toServerClock } from "@t3tools/client-runtime/clock";
+import { readAloudController } from "../read-aloud/playback";
+import { ReadAloudButton } from "../read-aloud/ReadAloudButton";
+import { ReadAloudMarkdownText } from "../read-aloud/ReadAloudMarkdownText";
+import {
+  markReadAloudUserScroll,
+  readAloudFeedScrolled,
+  registerReadAloudFeed,
+} from "../read-aloud/readAloudFollow";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { Sheet } from "../../components/ui/Sheet";
 import { ListActionRow } from "../../components/ui/ListActionRow";
@@ -154,6 +162,7 @@ import {
   type ColorValue,
   useWindowDimensions,
   View,
+  type ViewInstance,
 } from "react-native";
 import { Image as ExpoImage } from "expo-image";
 import { useResolveClassNames } from "uniwind";
@@ -251,7 +260,15 @@ import {
   type ThreadFeedEntry,
   type ThreadFeedLatestRun,
   messageFoldRunId,
+  threadFeedEntryMatchesSource,
 } from "../../lib/threadActivity";
+import {
+  INITIAL_THREAD_HISTORY_AUTO_LOAD_STATE,
+  transitionThreadHistoryAutoLoad,
+  type ThreadHistoryAutoLoadBoundary,
+  type ThreadHistoryAutoLoadState,
+  type ThreadHistoryAutoLoadViewport,
+} from "@t3tools/client-runtime/state/threads";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { type ThreadWorkGroupScrollPosition } from "./thread-feed-scroll-position";
 import {
@@ -362,6 +379,10 @@ function isFreshTimestamp(input: string): boolean {
   return Number.isFinite(timestamp) && Date.now() - timestamp < FRESH_ENTRY_WINDOW_MS;
 }
 
+function nowTimestampMs(): number {
+  return performance.now();
+}
+
 export interface ThreadFeedHistoryControls {
   readonly hasMoreHistory: boolean;
   readonly loading: boolean;
@@ -388,6 +409,7 @@ export interface ThreadFeedProps {
   readonly pendingHandoff?: HandoffEndpoints | null;
   /** Thread states that close the feed: background work, then snooze or settle. */
   readonly statusLines?: ReadonlyArray<ThreadStatusLineModel>;
+  readonly footer?: ReactNode;
   readonly contentPresentation: ThreadContentPresentation;
   readonly latestRun: ThreadFeedLatestRun | null;
   readonly activeWorkStartedAt: string | null;
@@ -1311,6 +1333,10 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
   readonly onUseArtifactTemplate?: ((template: CodexArtifactTemplate) => void) | undefined;
   readonly renderImage: MarkdownImageRenderer;
   readonly skills?: ReadonlyArray<SelectableMarkdownSkill> | undefined;
+  /** The read-aloud button's id for this reply; its text is `markdown`. */
+  readonly readAloudId?: string | undefined;
+  /** The reply is finished, so a selection in it can be read from. */
+  readonly readAloudReadable?: boolean;
 }) {
   const gt = useGT();
   const liveMarkdown = useLiveThreadLinkLabels(
@@ -1384,6 +1410,15 @@ const AssistantMarkdownContent = memo(function AssistantMarkdownContent(props: {
         renderImage={props.renderImage}
         skills={props.skills}
         models={models}
+        readAloud={
+          props.readAloudId
+            ? {
+                id: props.readAloudId,
+                markdown: props.markdown,
+                readable: props.readAloudReadable ?? false,
+              }
+            : undefined
+        }
       />
       {quoteChoices.length > 0 && props.onCiteAssistantText ? (
         <Sheet title={gt("Choose quote source")} onClose={() => setQuoteSelection(null)}>
@@ -1426,6 +1461,9 @@ function AssistantMarkdownBlocks(props: {
   readonly renderImage: MarkdownImageRenderer;
   readonly skills?: ReadonlyArray<SelectableMarkdownSkill> | undefined;
   readonly models: ReturnType<typeof useModelMentions>;
+  readonly readAloud?:
+    | { readonly id: string; readonly markdown: string; readonly readable: boolean }
+    | undefined;
 }) {
   const m = useMessages();
   const { blocks, definitions } = useMemo(() => {
@@ -1471,27 +1509,28 @@ function AssistantMarkdownBlocks(props: {
         );
       }
       if (segment.markdown.trim().length === 0) return null;
-      return (
-        <SelectableMarkdownText
+      const markdownProps = {
+        markdown: renderCodexInlineDirectivesAsMarkdown(
+          withReferenceDefinitions(segment.markdown, definitions),
+        ),
+        skills: props.skills,
+        models: props.models,
+        textStyle: props.markdownStyles.nativeTextStyle,
+        onCiteText: props.onCiteText
+          ? (text: string) =>
+              props.onCiteText?.(text, `${props.citationPath ?? ""}${blockIndex}:${segmentIndex}`)
+          : undefined,
+        ...props.linkHandlers,
+        renderImage: props.renderImage,
+      };
+      return props.readAloud ? (
+        <ReadAloudMarkdownText
           key={`markdown:${offset}`}
-          markdown={renderCodexInlineDirectivesAsMarkdown(
-            withReferenceDefinitions(segment.markdown, definitions),
-          )}
-          skills={props.skills}
-          models={props.models}
-          textStyle={props.markdownStyles.nativeTextStyle}
-          onCiteText={
-            props.onCiteText
-              ? (text) =>
-                  props.onCiteText?.(
-                    text,
-                    `${props.citationPath ?? ""}${blockIndex}:${segmentIndex}`,
-                  )
-              : undefined
-          }
-          {...props.linkHandlers}
-          renderImage={props.renderImage}
+          {...markdownProps}
+          readAloud={props.readAloud}
         />
+      ) : (
+        <SelectableMarkdownText key={`markdown:${offset}`} {...markdownProps} />
       );
     });
   });
@@ -1990,7 +2029,7 @@ function renderFeedEntry(
     readonly markdownLinkHandlers: MarkdownLinkHandlers;
     readonly renderMarkdownImage: MarkdownImageRenderer;
     readonly renderViewedImage: MarkdownImageRenderer;
-    readonly renderReasoning: (text: string) => ReactNode;
+    readonly renderReasoning: (text: string, sourceId?: MessageId) => ReactNode;
     readonly iconSubtleColor: string | import("react-native").ColorValue;
     readonly replyActionSize: { readonly button: number; readonly icon: number };
     readonly screenColor: string;
@@ -2172,6 +2211,7 @@ function renderFeedEntry(
         themeAppearance={props.themeAppearance}
         toolSurface={entry.toolSurface}
         toolIcon={entry.toolIcon}
+        toolSourceKey={entry.toolSourceKey}
         summaryToolIcon={entry.summaryToolIcon}
         hasFailure={entry.hasFailure}
         shimmer={entry.shimmer}
@@ -2662,6 +2702,7 @@ function renderFeedEntry(
       return null;
     }
 
+    const readAloudId = `${props.environmentId}:${props.threadId}:${message.id}`;
     const enterAnimated = isFreshTimestamp(message.createdAt);
     return (
       <Animated.View
@@ -2686,6 +2727,8 @@ function renderFeedEntry(
               onUseArtifactTemplate={props.onUseArtifactTemplate}
               renderImage={props.renderMarkdownImage}
               skills={props.skills}
+              readAloudId={readAloudId}
+              readAloudReadable={showAssistantMeta}
             />
           </MarkdownImageAvailableWidthContext>
         ) : null}
@@ -2720,6 +2763,12 @@ function renderFeedEntry(
                 sourceTitle={props.threadTitle}
               />
             ) : null}
+            <ReadAloudButton
+              id={readAloudId}
+              text={renderedText}
+              buttonSize={props.replyActionSize.button}
+              iconSize={props.replyActionSize.icon}
+            />
             <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
               {timestampLabel}
             </Text>
@@ -3152,6 +3201,27 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const gt = useGT();
   const m = useMessages();
   const formatMessageTime = useMessageTimeFormatter();
+  // Reading stops on leaving the thread: when another thread shows, or this one closes. Screens
+  // opened over it, such as a file preview, keep it reading.
+  const readsHere = useCallback(
+    () =>
+      readAloudController
+        .getSnapshot()
+        .id?.startsWith(`${props.environmentId}:${props.threadId}:`) === true,
+    [props.environmentId, props.threadId],
+  );
+  useFocusEffect(
+    useCallback(() => {
+      if (readAloudController.getSnapshot().id && !readsHere()) readAloudController.stop();
+    }, [readsHere]),
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Closing the thread stops its reading, which outlives the screen otherwise.
+  useEffect(
+    () => () => {
+      if (readsHere()) readAloudController.stop();
+    },
+    [readsHere],
+  );
   const { listRef, onIsAtEndChange, onHeaderMaterialVisibilityChange } = props;
   const workflowOpening = useWorkflowOpening(props.detailRef);
   const guestShare = useThreadGuestShare(props.detailRef);
@@ -3780,10 +3850,16 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     ) : null;
   };
   const markdownStyles = useMarkdownStyles();
-  const renderReasoning = (text: string) => (
+  const renderReasoning = (text: string, sourceId?: MessageId) => (
     <AssistantMarkdownContent
       markdown={text}
       environmentId={props.environmentId}
+      {...(sourceId
+        ? {
+            citationSource: { threadId: props.threadId, messageId: sourceId },
+            onCiteAssistantText: props.onCiteAssistantText,
+          }
+        : {})}
       markdownStyles={markdownStyles.assistant}
       linkHandlers={markdownLinkHandlers}
       renderImage={renderMarkdownImage}
@@ -3857,32 +3933,20 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     onIsAtEndChange?.(settling || state.isAtEnd || state.isFollowingEnd);
   };
   const handleMetricsChange = () => reportMetrics(loadedListKey === feedThreadKey);
-  const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    reportHeaderMaterialVisibility(
-      event.nativeEvent.contentOffset.y + (usesNativeAutomaticInsets ? barInset : 0) > 6,
-    );
-    handleMetricsChange();
-  };
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to the list's end state to report it to the parent
-  useLayoutEffect(() => {
-    const state = listRef.current?.getState();
-    if (!state) return;
-    handleMetricsChange();
-    const stops = [
-      state.listen("isAtEnd", handleMetricsChange),
-      state.listen("isFollowingEnd", handleMetricsChange),
-      state.listen("totalSize", handleMetricsChange),
-      state.listen("footerSize", handleMetricsChange),
-      state.listen("headerSize", handleMetricsChange),
-    ];
-    return () => {
-      for (const stop of stops) stop();
-    };
-  }, [listRef, handleMetricsChange]);
+  const historyAutoLoadRef = useRef<ThreadHistoryAutoLoadState>(
+    INITIAL_THREAD_HISTORY_AUTO_LOAD_STATE,
+  );
+  const autoLoadThreadKeyRef = useRef(feedThreadKey);
+  const autoLoadSettleFrameRef = useRef<number | null>(null);
+  const isDraggingRef = useRef(false);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the landing fallback timer when the feed unmounts
   useEffect(
     () => () => {
       if (landingFallback.current !== null) clearTimeout(landingFallback.current);
+      if (autoLoadSettleFrameRef.current !== null) {
+        cancelAnimationFrame(autoLoadSettleFrameRef.current);
+        autoLoadSettleFrameRef.current = null;
+      }
     },
     [],
   );
@@ -3912,7 +3976,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     presentedFeed.findLast((entry) => entry.type === "pending-fold")?.messageId ?? null;
   const jumpRunId =
     jumpReady &&
-    !presentedFeed.some((entry) => entry.type === "message" && entry.id === jumpToMessageId)
+    !presentedFeed.some((entry) => threadFeedEntryMatchesSource(entry, jumpToMessageId))
       ? messageFoldRunId(props.feed, jumpToMessageId, presentedFeed)
       : null;
   if (jumpRunId && !expandedTurnIds.has(jumpRunId)) {
@@ -3948,7 +4012,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     if (list && bottom > 0) list.reportContentInset({ bottom });
   };
   const jumpIndex = jumpReady
-    ? presentedFeed.findIndex((entry) => entry.type === "message" && entry.id === jumpToMessageId)
+    ? presentedFeed.findIndex((entry) => threadFeedEntryMatchesSource(entry, jumpToMessageId))
     : null;
   const landJump = useEffectEvent((index: number) => {
     const list = listRef.current;
@@ -3970,6 +4034,28 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Jumping to a different message whose row index is unchanged must still land the jump.
   }, [jumpToMessageId, jumpIndex]);
 
+  const viewportRef = useRef<ViewInstance>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers this feed so read aloud can scroll the word it reads into view
+  useEffect(
+    () =>
+      registerReadAloudFeed({
+        measure: (callback) =>
+          viewportRef.current?.measureInWindow((_x, top, _width, height) =>
+            callback({ top, height }),
+          ),
+        offset: () => listRef.current?.getState().scroll ?? 0,
+        scrollBy: (delta) => {
+          const list = listRef.current;
+          if (list)
+            void list.scrollToOffset({
+              offset: Math.max(0, list.getState().scroll + delta),
+              animated: true,
+            });
+        },
+      }),
+    [listRef],
+  );
+
   const handleViewportLayout = (event: LayoutChangeEvent) => {
     const nextWidth = Math.round(event.nativeEvent.layout.width);
     const nextHeight = Math.round(event.nativeEvent.layout.height);
@@ -3984,6 +4070,156 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     (entry) => (entry.type === "message" ? entry.id : null),
     { anchorOffset: anchorTopInset + CHAT_LIST_ANCHOR_OFFSET },
   );
+  const contentTopInsetOffset = usesNativeAutomaticInsets ? anchorTopInset : 0;
+  const historyAutoLoadSuppressed =
+    settling ||
+    loadedListKey !== feedThreadKey ||
+    props.jumpToMessageId != null ||
+    anchoredEndSpace !== undefined;
+  const dispatchHistoryAutoLoad = (
+    type: "scroll" | "intent-up" | "sync" | "layout-settled",
+    nativeEvent?: NativeScrollEvent,
+  ) => {
+    if (props.historyControls === undefined && historyAutoLoadRef.current.phase === "idle") {
+      return;
+    }
+    const listState = listRef.current?.getState();
+    if (!listState || listState.dataKey !== feedThreadKey) return;
+    const scrollOffset = (nativeEvent?.contentOffset.y ?? listState.scroll) + contentTopInsetOffset;
+    const viewportSize = Math.max(
+      0,
+      (nativeEvent?.layoutMeasurement.height ?? listState.scrollLength) - contentTopInsetOffset,
+    );
+    const contentSize = listState.contentLength;
+    const viewport: ThreadHistoryAutoLoadViewport = {
+      scrollOffset,
+      viewportSize,
+      contentSize,
+      timestampMs: nowTimestampMs(),
+      suppressed: historyAutoLoadSuppressed,
+    };
+    const boundary: ThreadHistoryAutoLoadBoundary = {
+      hasMoreHistory: props.historyControls?.hasMoreHistory ?? false,
+      loading: props.historyControls?.loading ?? false,
+      error: props.historyControls?.error ?? null,
+      leadingItemId: props.feed[0]?.id ?? null,
+      gaps: [],
+    };
+    const next = transitionThreadHistoryAutoLoad(historyAutoLoadRef.current, {
+      type,
+      viewport,
+      boundary,
+    });
+    historyAutoLoadRef.current = next.state;
+    if (
+      next.effect?.type === "load" &&
+      props.historyControls &&
+      next.effect.target.kind === "top"
+    ) {
+      props.historyControls.onLoadEarlier();
+    }
+  };
+  const dispatchHistoryAutoLoadEvent = useEffectEvent((type: "sync" | "layout-settled") =>
+    dispatchHistoryAutoLoad(type),
+  );
+  const scheduleHistoryAutoLoadSettle = useEffectEvent(() => {
+    if (historyAutoLoadRef.current.phase !== "settling") return;
+    if (autoLoadSettleFrameRef.current !== null) {
+      cancelAnimationFrame(autoLoadSettleFrameRef.current);
+    }
+    autoLoadSettleFrameRef.current = requestAnimationFrame(() => {
+      autoLoadSettleFrameRef.current = null;
+      if (historyAutoLoadRef.current.phase === "settling") {
+        dispatchHistoryAutoLoadEvent("layout-settled");
+      }
+    });
+  });
+  const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { nativeEvent } = event;
+    reportHeaderMaterialVisibility(
+      nativeEvent.contentOffset.y + (usesNativeAutomaticInsets ? barInset : 0) > 6,
+    );
+    handleMetricsChange();
+    readAloudFeedScrolled();
+    if (props.historyControls !== undefined || historyAutoLoadRef.current.phase !== "idle") {
+      const normalizedOffset = nativeEvent.contentOffset.y + contentTopInsetOffset;
+      dispatchHistoryAutoLoad(
+        isDraggingRef.current && normalizedOffset < -1 ? "intent-up" : "scroll",
+        nativeEvent,
+      );
+    }
+  };
+  const handleTotalSizeChange = () => {
+    handleMetricsChange();
+    scheduleHistoryAutoLoadSettle();
+  };
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to the list's end state and size updates to report metrics and settle history auto-loads
+  useLayoutEffect(() => {
+    const state = listRef.current?.getState();
+    if (!state) return;
+    handleMetricsChange();
+    const stops = [
+      state.listen("isAtEnd", handleMetricsChange),
+      state.listen("isFollowingEnd", handleMetricsChange),
+      state.listen("totalSize", handleTotalSizeChange),
+      state.listen("footerSize", handleMetricsChange),
+      state.listen("headerSize", handleMetricsChange),
+    ];
+    return () => {
+      for (const stop of stops) stop();
+    };
+  }, [listRef, handleMetricsChange, handleTotalSizeChange]);
+  const historyHasMore = props.historyControls?.hasMoreHistory ?? false;
+  const historyLoading = props.historyControls?.loading ?? false;
+  const historyError = props.historyControls?.error ?? null;
+  const historyLeadingItemId = props.feed[0]?.id ?? null;
+  const syncHistoryAutoLoad = useEffectEvent(
+    (snapshot: {
+      readonly threadKey: string;
+      readonly hasMoreHistory: boolean;
+      readonly loading: boolean;
+      readonly error: string | null;
+      readonly leadingItemId: string | null;
+      readonly suppressed: boolean;
+    }) => {
+      if (autoLoadThreadKeyRef.current !== snapshot.threadKey) {
+        autoLoadThreadKeyRef.current = snapshot.threadKey;
+        isDraggingRef.current = false;
+        if (autoLoadSettleFrameRef.current !== null) {
+          cancelAnimationFrame(autoLoadSettleFrameRef.current);
+          autoLoadSettleFrameRef.current = null;
+        }
+        historyAutoLoadRef.current = transitionThreadHistoryAutoLoad(historyAutoLoadRef.current, {
+          type: "reset",
+        }).state;
+      }
+      dispatchHistoryAutoLoad("sync");
+      if (historyAutoLoadRef.current.phase === "settling") {
+        scheduleHistoryAutoLoadSettle();
+      } else if (autoLoadSettleFrameRef.current !== null) {
+        cancelAnimationFrame(autoLoadSettleFrameRef.current);
+        autoLoadSettleFrameRef.current = null;
+      }
+    },
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs the imperative scroll history auto-loader with thread switches, load completion, and layout settle
+  useEffect(() => {
+    syncHistoryAutoLoad({
+      threadKey: feedThreadKey,
+      hasMoreHistory: historyHasMore,
+      loading: historyLoading,
+      error: historyError,
+      leadingItemId: historyLeadingItemId,
+      suppressed: historyAutoLoadSuppressed,
+    });
+  }, [
+    feedThreadKey,
+    historyAutoLoadSuppressed,
+    historyError,
+    historyHasMore,
+    historyLeadingItemId,
+    historyLoading,
+  ]);
   const failedRunIds = failedFeedRunIds(props.feed, props.latestRun);
   const terminalAssistantMessageIds = (() => {
     const terminalIdsByTurn = new Map<RunId, string>();
@@ -4364,7 +4600,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
 
   return (
     <PresentationSource identifier={fileShareSourceIdentifier} style={{ flex: 1 }}>
-      <View className="flex-1" onLayout={handleViewportLayout}>
+      <View ref={viewportRef} className="flex-1" onLayout={handleViewportLayout}>
         {/* In a split, rows only re-wrap in the render that hands the list its new width. A native
             column resize would re-wrap them first, and the list would place the taller or shorter
             rows at their old offsets until their measurements came back. */}
@@ -4438,6 +4674,13 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             onLayout={handleMetricsChange}
             onItemSizeChanged={handleItemSizeChanged}
             onScroll={handleScroll}
+            onScrollBeginDrag={() => {
+              isDraggingRef.current = true;
+              markReadAloudUserScroll();
+            }}
+            onScrollEndDrag={() => {
+              isDraggingRef.current = false;
+            }}
             scrollEventThrottle={16}
             ListHeaderComponent={
               <>
@@ -4458,7 +4701,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
               </>
             }
             ListFooterComponent={
-              props.pendingHandoff || props.statusLines?.length ? (
+              props.pendingHandoff || props.statusLines?.length || props.footer ? (
                 <>
                   {props.pendingHandoff ? (
                     <ThreadHandoffDivider
@@ -4472,6 +4715,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                   {props.statusLines?.map((line) => (
                     <ThreadStatusLine key={line.key} line={line} iconColor={iconSubtleColor} />
                   ))}
+                  {props.footer}
                 </>
               ) : null
             }

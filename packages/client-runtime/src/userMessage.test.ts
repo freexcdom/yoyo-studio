@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { ComposerContextId, GuestMessageId, ScheduledTaskId } from "@t3tools/contracts";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
+import { applyReplyStyleInstruction } from "@t3tools/shared/replyStyle";
 
 import {
   resolveUserMessageFileCards,
@@ -174,9 +175,47 @@ describe("resolveUserMessagePresentation", () => {
     for (const text of [
       ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
       `Ultrathink:\n${ATTACHMENT_ONLY_BOOTSTRAP_PROMPT}`,
+      applyReplyStyleInstruction(ATTACHMENT_ONLY_BOOTSTRAP_PROMPT, "boss"),
     ]) {
       expect(resolveUserMessagePresentation({ role: "user", text })).toEqual({
         text: "",
+        attribution: null,
+        scheduledTaskId: undefined,
+      });
+    }
+  });
+
+  it("strips hidden reply-style envelopes so user bubbles show only original user text", () => {
+    const wrapped = applyReplyStyleInstruction("帮我检查构建为什么失败", "plain");
+    expect(wrapped).toContain("<t3_reply_style");
+    expect(resolveUserMessagePresentation({ role: "user", text: wrapped })).toEqual({
+      text: "帮我检查构建为什么失败",
+      attribution: null,
+      scheduledTaskId: undefined,
+    });
+
+    const userWithLiteralTag = [
+      "Look at this tag:",
+      "",
+      '<t3_reply_style mode="plain">',
+      "literal example",
+      "</t3_reply_style>",
+      "",
+      "Why did it appear here?",
+    ].join("\n");
+    const wrappedWithLiteral = applyReplyStyleInstruction(userWithLiteralTag, "boss");
+    expect(resolveUserMessagePresentation({ role: "user", text: wrappedWithLiteral })).toEqual({
+      text: userWithLiteralTag,
+      attribution: null,
+      scheduledTaskId: undefined,
+    });
+
+    // Literally pasted canonical envelope preserves full text across standard AND boss send/display.
+    const literalCanonical = applyReplyStyleInstruction("hello", "plain");
+    for (const mode of ["standard", "plain", "boss"] as const) {
+      const sent = applyReplyStyleInstruction(literalCanonical, mode);
+      expect(resolveUserMessagePresentation({ role: "user", text: sent })).toEqual({
+        text: literalCanonical,
         attribution: null,
         scheduledTaskId: undefined,
       });

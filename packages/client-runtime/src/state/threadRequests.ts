@@ -181,6 +181,10 @@ export interface ThreadRequestsResolved {
   readonly pendingRequestIds: ReadonlyArray<RuntimeRequestId>;
   /** Requests that closed without an answer (cancelled or expired), so typed drafts were never sent. */
   readonly unansweredRequestIds: ReadonlyArray<RuntimeRequestId>;
+  /** Requests that left pending into resolved; clients may stash their drafts briefly in case delivery reopens them. */
+  readonly resolvedRequestIds?: ReadonlyArray<RuntimeRequestId>;
+  /** Previously resolved requests that returned to pending after a confirmed undelivered response. */
+  readonly reopenedRequestIds?: ReadonlyArray<RuntimeRequestId>;
 }
 
 const threadRequestsResolvedListeners = new Set<(event: ThreadRequestsResolved) => void>();
@@ -220,6 +224,7 @@ export function makeThreadRequestsResolvedAnnouncer(
   threadId: ThreadId,
 ) {
   let announced: ReadonlySet<RuntimeRequestId> | null = null;
+  const previouslyResolved = new Set<RuntimeRequestId>();
   return (
     runtimeRequests: ReadonlyArray<
       Pick<OrchestrationV2ThreadProjection["runtimeRequests"][number], "id" | "status">
@@ -229,17 +234,41 @@ export function makeThreadRequestsResolvedAnnouncer(
       request.status === "pending" ? [request.id] : [],
     );
     const pending = new Set(pendingRequestIds);
-    const resolvedSome = announced === null || [...announced].some((id) => !pending.has(id));
-    announced = pending;
-    if (!resolvedSome) return;
+    const statusById = new Map(runtimeRequests.map((request) => [request.id, request.status]));
+    const newlyResolvedRequestIds =
+      announced === null
+        ? runtimeRequests.flatMap((request) => (request.status === "resolved" ? [request.id] : []))
+        : [...announced].filter((id) => !pending.has(id) && statusById.get(id) === "resolved");
+    for (const request of runtimeRequests) {
+      if (request.status === "resolved") {
+        previouslyResolved.add(request.id);
+      }
+    }
+    const reopenedRequestIds = pendingRequestIds.filter((id) => previouslyResolved.delete(id));
     const unansweredRequestIds = runtimeRequests.flatMap((request) =>
       request.status === "cancelled" || request.status === "expired" ? [request.id] : [],
     );
+    const newlyUnansweredFromResolved = unansweredRequestIds.filter((id) =>
+      previouslyResolved.delete(id),
+    );
+    const resolvedSome = announced === null || [...announced].some((id) => !pending.has(id));
+    announced = pending;
+    if (
+      !resolvedSome &&
+      reopenedRequestIds.length === 0 &&
+      newlyUnansweredFromResolved.length === 0
+    ) {
+      return;
+    }
     notifyThreadRequestsResolved({
       environmentId,
       threadId,
       pendingRequestIds,
       unansweredRequestIds,
+      ...(newlyResolvedRequestIds.length > 0
+        ? { resolvedRequestIds: newlyResolvedRequestIds }
+        : {}),
+      ...(reopenedRequestIds.length > 0 ? { reopenedRequestIds } : {}),
     });
   };
 }

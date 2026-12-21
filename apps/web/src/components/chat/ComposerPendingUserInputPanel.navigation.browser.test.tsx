@@ -20,6 +20,7 @@ import { act, fakeTimers, render } from "../../../test/render";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { makeThreadProjectionFixture } from "../../test-fixtures";
 import { toastManager } from "../ui/toast";
+import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
 import { usePendingThreadRequests, usePendingUserInputDraft } from "./usePendingThreadRequests";
 
 const threadRef = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
@@ -298,4 +299,145 @@ it("isolates drafts by environment, thread and request and discards only resolve
       index === 0 ? undefined : `Answer ${index}`,
     );
   }
+});
+
+function PanelNavigationProbe(props: ProbeProps) {
+  const state = useProbeRequests(props);
+  return (
+    <>
+      <output>Step {state.activePendingQuestionIndex + 1}</output>
+      <ComposerPendingUserInputPanel
+        pendingUserInputs={state.pendingUserInputs}
+        cwd={undefined}
+        threadRef={{ environmentId: props.environmentId, threadId: props.projection.thread.id }}
+        respondingRequestIds={[]}
+        answers={state.activePendingDraftAnswers}
+        questionIndex={state.activePendingQuestionIndex}
+        onToggleOption={state.onSelectActivePendingUserInputOption}
+        onChangeCustomAnswer={state.onChangeActivePendingUserInputCustomAnswer}
+        onChangeOptionNote={state.onChangeActivePendingUserInputOptionNote}
+        onSelectAllRecommended={state.onSelectAllRecommendedPendingUserInput}
+        onJumpToQuestion={state.onJumpToActivePendingUserInputQuestion}
+        onPrevious={state.onPreviousActivePendingUserInputQuestion}
+        onAdvance={state.onAdvanceActivePendingUserInput}
+        onDismiss={vi.fn()}
+      />
+    </>
+  );
+}
+
+it("keeps single-select on Question 1 after clicking an option until Next or Enter is pressed", async () => {
+  using _timers = fakeTimers();
+  await using screen = await render(
+    <PanelNavigationProbe
+      environmentId={EnvironmentId.make("panel-nav-environment")}
+      projection={questionProjection(threadRef.threadId)}
+    />,
+  );
+
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Step 1");
+  await screen.getByRole("button", { name: /Incremental/ }).click();
+  vi.advanceTimersByTime(500);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Step 1");
+
+  await screen.getByRole("button", { name: /Next/ }).click();
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Step 2");
+
+  await screen.getByRole("button", { name: /Incremental/ }).click();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Step 3");
+});
+
+it("clamps step jumps, jumps to first unanswered from last step, writes optionNote safely, and selects all recommended without auto-submitting", async () => {
+  const environmentId = EnvironmentId.make("wave6-full-hook-environment");
+  const draftTarget = { environmentId, threadId: threadRef.threadId };
+  useComposerDraftStore.getState().setPrompt(draftTarget, "Existing thread draft");
+
+  const base = questionProjection(threadRef.threadId, ["wave6-req"]);
+  const projection: OrchestrationV2ThreadProjection = {
+    ...base,
+    turnItems: base.turnItems.map((item) =>
+      item.type === "user_input_request"
+        ? {
+            ...item,
+            questions: [
+              {
+                id: "q-db",
+                header: "Database",
+                question: "Pick a database",
+                options: [
+                  { label: "SQLite (Recommended)", value: "sqlite", description: "Embedded" },
+                  { label: "Postgres", value: "postgres", description: "Server" },
+                ],
+                multiSelect: false,
+              },
+              {
+                id: "q-surfaces",
+                header: "Surfaces",
+                question: "Pick surfaces",
+                options: [
+                  { label: "Web（推荐）", value: "web", description: "Browser" },
+                  { label: "Desktop", value: "desktop", description: "Electron" },
+                ],
+                multiSelect: true,
+              },
+              {
+                id: "q-locked",
+                header: "Mode",
+                question: "Pick mode",
+                allowCustomAnswer: false,
+                options: [
+                  { label: "Safe", value: "safe", description: "Default" },
+                  { label: "Fast", value: "fast", description: "Skip checks" },
+                ],
+                multiSelect: false,
+              },
+            ],
+          }
+        : item,
+    ),
+  };
+
+  await using _screen = await render(
+    <PendingRequestsProbe environmentId={environmentId} projection={projection} />,
+  );
+
+  // Jump clamps out-of-range indices safely.
+  await act(() => requests.onJumpToActivePendingUserInputQuestion(99));
+  expect(requests.activePendingQuestionIndex).toBe(2);
+  await act(() => requests.onJumpToActivePendingUserInputQuestion(-5));
+  expect(requests.activePendingQuestionIndex).toBe(0);
+
+  // Jump to last question (index 2), answer it while index 0 & 1 are unanswered -> advance jumps to index 0 (never silently fails).
+  await act(() => requests.onJumpToActivePendingUserInputQuestion(2));
+  await act(() => requests.onSelectActivePendingUserInputOption("q-locked", "safe"));
+  await act(() => requests.onChangeActivePendingUserInputOptionNote("q-locked", "blocked note"));
+  expect(requests.activePendingDraftAnswers["q-locked"]?.optionNote).toBeUndefined();
+  await act(() => requests.onAdvanceActivePendingUserInput());
+  expect(requests.activePendingQuestionIndex).toBe(0);
+
+  // Use recommended selects all recommended options without auto-submitting or wiping thread draft.
+  await act(() => requests.onSelectAllRecommendedPendingUserInput());
+  expect(requests.activePendingDraftAnswers["q-db"]?.selectedOptionValues).toEqual(["sqlite"]);
+  expect(requests.activePendingDraftAnswers["q-surfaces"]?.selectedOptionValues).toEqual(["web"]);
+  expect(requests.activePendingDraftAnswers["q-locked"]?.selectedOptionValues).toEqual(["safe"]);
+  expect(requests.activePendingQuestionIndex).toBe(0);
+
+  // Adding an optionNote keeps preset selection and does not disturb the composer thread draft.
+  await act(() => requests.onChangeActivePendingUserInputOptionNote("q-db", "Enable WAL mode"));
+  await act(() => requests.onSelectActivePendingUserInputOption("q-surfaces", "desktop"));
+  await act(() =>
+    requests.onChangeActivePendingUserInputOptionNote("q-surfaces", "Verify Chromium first"),
+  );
+  expect(useComposerDraftStore.getState().getComposerDraft(draftTarget)?.prompt).toBe(
+    "Existing thread draft",
+  );
+  expect(requests.activePendingResolvedAnswers).toEqual({
+    "q-db": { selectedOptionValues: ["sqlite"], optionNote: "Enable WAL mode" },
+    "q-surfaces": {
+      selectedOptionValues: ["web", "desktop"],
+      optionNote: "Verify Chromium first",
+    },
+    "q-locked": "safe",
+  });
 });

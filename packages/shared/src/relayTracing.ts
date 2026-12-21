@@ -31,26 +31,51 @@ export class RelayClientTracer extends Context.Reference(
   },
 ) {}
 
+class RelayClientTracerEnabled extends Context.Reference(
+  "@t3tools/shared/relayTracing/RelayClientTracerEnabled",
+  {
+    defaultValue: () => Option.none<() => boolean>(),
+  },
+) {}
+
 class LocalTracer extends Context.Reference("@t3tools/shared/relayTracing/LocalTracer", {
   defaultValue: () => Option.none<Tracer.Tracer>(),
 }) {}
+
+/** Resolve the relay tracer only while relay telemetry is enabled. */
+export const activeRelayClientTracer: Effect.Effect<Option.Option<Tracer.Tracer>> = Effect.all([
+  RelayClientTracer,
+  RelayClientTracerEnabled,
+]).pipe(
+  Effect.map(([tracer, gate]) =>
+    Option.match(gate, {
+      onNone: () => tracer,
+      onSome: (isEnabled) => (isEnabled() ? tracer : Option.none()),
+    }),
+  ),
+);
 
 /** Export only T3 Connect spans; wrap local work with {@link withLocalTracing}. */
 export const withRelayClientTracing = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> =>
-  RelayClientTracer.pipe(
-    Effect.flatMap(
-      Option.match({
+  Effect.all([RelayClientTracer, RelayClientTracerEnabled]).pipe(
+    Effect.flatMap(([maybeTracer, gate]) =>
+      Option.match(maybeTracer, {
         onNone: () => effect,
         onSome: (tracer) =>
-          Tracer.Tracer.pipe(
-            Effect.flatMap((local) =>
-              effect.pipe(
-                Effect.provideService(Tracer.Tracer, tracer),
+          Effect.all([Tracer.Tracer, LocalTracer]).pipe(
+            Effect.flatMap(([ambient, existingLocal]) => {
+              const local = Option.getOrElse(existingLocal, () => ambient);
+              const activeTracer = Option.match(gate, {
+                onNone: () => tracer,
+                onSome: (isEnabled) => gatedTracer(tracer, local, isEnabled),
+              });
+              return effect.pipe(
+                Effect.provideService(Tracer.Tracer, activeTracer),
                 Effect.provideService(LocalTracer, Option.some(local)),
-              ),
-            ),
+              );
+            }),
           ),
       }),
     ),
@@ -139,11 +164,24 @@ export function nonInterferingTracer(delegate: Tracer.Tracer): Tracer.Tracer {
   });
 }
 
-/** Spans started while `isEnabled` says no stay local instead of being exported. */
-function gatedTracer(delegate: Tracer.Tracer, isEnabled: () => boolean): Tracer.Tracer {
+/** Spans started while `isEnabled` says no stay on the caller's ambient tracer. */
+function gatedTracer(
+  delegate: Tracer.Tracer,
+  fallback: Tracer.Tracer,
+  isEnabled: () => boolean,
+): Tracer.Tracer {
   return Tracer.make({
-    span: (options) => (isEnabled() ? delegate.span(options) : Tracer.nativeTracer.span(options)),
-    ...(delegate.context ? { context: delegate.context } : {}),
+    span: (options) => (isEnabled() ? delegate.span(options) : fallback.span(options)),
+    ...(delegate.context || fallback.context
+      ? {
+          context: (primitive, fiber) => {
+            const target = isEnabled() ? delegate : fallback;
+            return target.context
+              ? target.context(primitive, fiber)
+              : primitive["~effect/Effect/evaluate"](fiber);
+          },
+        }
+      : {}),
   });
 }
 
@@ -153,7 +191,10 @@ export function layer(
   options?: { readonly isEnabled?: () => boolean },
 ): Layer.Layer<never, never, HttpClient.HttpClient> {
   if (config === null) {
-    return Layer.succeed(RelayClientTracer, Option.none());
+    return Layer.merge(
+      Layer.succeed(RelayClientTracer, Option.none()),
+      Layer.succeed(RelayClientTracerEnabled, Option.none()),
+    );
   }
 
   const layerTracer = OtlpTracer.layer({
@@ -176,14 +217,16 @@ export function layer(
     },
   }).pipe(Layer.provide(OtlpSerialization.layerJson));
 
-  return Layer.effect(
+  const baseLayer = Layer.effect(
     RelayClientTracer,
-    Tracer.Tracer.pipe(
-      Effect.map(nonInterferingTracer),
-      Effect.map((tracer) =>
-        options?.isEnabled ? gatedTracer(tracer, options.isEnabled) : tracer,
-      ),
-      Effect.asSome,
-    ),
+    Tracer.Tracer.pipe(Effect.map(nonInterferingTracer), Effect.asSome),
   ).pipe(Layer.provide(layerTracer));
+
+  return Layer.merge(
+    baseLayer,
+    Layer.succeed(
+      RelayClientTracerEnabled,
+      options?.isEnabled ? Option.some(options.isEnabled) : Option.none(),
+    ),
+  );
 }

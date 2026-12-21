@@ -1,4 +1,8 @@
-import { type OrchestrationV2UserInputQuestion, TrimmedNonEmptyString } from "@t3tools/contracts";
+import {
+  isNotedUserInputAnswer,
+  type OrchestrationV2UserInputQuestion,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts";
 import type { AcpAdapterV2Flavor } from "@t3tools/provider-acp/server/adapter";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -105,8 +109,21 @@ export const extractOpenCodeElicitationForm: NonNullable<
       const content: Record<string, string> = {};
       for (const question of questions) {
         const answer = Object.hasOwn(answers, question.id) ? answers[question.id] : undefined;
-        if (!Predicate.isString(answer)) return { action: "cancel" };
         const companionId = `${question.id}${companionSuffix}`;
+        if (isNotedUserInputAnswer(answer)) {
+          if (answer.selectedOptionValues.length !== 1) return { action: "cancel" };
+          const selectedValue = answer.selectedOptionValues[0];
+          const exact = findChoice(question.options, selectedValue);
+          if (exact === undefined) return { action: "cancel" };
+          content[question.id] = selectedValue;
+          const note = answer.optionNote.trim();
+          if (note.length > 0) {
+            if (!withCompanion.has(question.id)) return { action: "cancel" };
+            content[companionId] = note;
+          }
+          continue;
+        }
+        if (!Predicate.isString(answer)) return { action: "cancel" };
         const exact = findChoice(question.options, answer);
         if (exact !== undefined) {
           content[question.id] = answer;

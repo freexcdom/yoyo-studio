@@ -21,7 +21,7 @@ import { Spinner } from "~/components/ui/spinner";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { cn } from "~/lib/utils";
-import { useNowSecond } from "~/hooks/useNowSecond";
+import { useVisibleSecond } from "~/hooks/useNowSecond";
 import { WorkLogRow } from "./WorkLog";
 
 interface WorktreeSetupCardProps {
@@ -41,8 +41,9 @@ function elapsedMs(startedAt: string | null, endMs: number): number | null {
 /** Mounted only while setup runs, so finished setups never subscribe to the tick. */
 function LiveElapsed({ startedAt }: { startedAt: string }) {
   const m = useMessages();
-  const elapsed = elapsedMs(startedAt, useNowSecond());
-  return elapsed === null ? null : <>{formatDuration(elapsed, m)}</>;
+  const [now, observe] = useVisibleSecond();
+  const elapsed = elapsedMs(startedAt, now);
+  return elapsed === null ? null : <span ref={observe}>{formatDuration(elapsed, m)}</span>;
 }
 
 /** A finished duration, or a ticking one while setup is still running. */

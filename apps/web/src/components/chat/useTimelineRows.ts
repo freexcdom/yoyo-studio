@@ -1,5 +1,11 @@
+import type { RunId } from "@t3tools/contracts";
 import { useLocale, useMessages } from "gt-react";
 import { useState } from "react";
+import {
+  EMPTY_TURN_TOKEN_USAGE_BY_RUN_ID,
+  turnTokenUsageMapSignature,
+  type TurnTokenBadgeSummary,
+} from "../../lib/turnTokenBadge";
 import {
   computeStableMessagesTimelineRows,
   handoffRunsSignature,
@@ -12,6 +18,21 @@ import {
 import { type HandoffTimelineRun } from "./V2LifecycleRow";
 
 const EMPTY_TIMELINE_RUNS: ReadonlyArray<HandoffTimelineRun> = [];
+
+export function useStableTurnTokenUsageMap(
+  map: ReadonlyMap<RunId, TurnTokenBadgeSummary>,
+): ReadonlyMap<RunId, TurnTokenBadgeSummary> {
+  const [state, setState] = useState<{
+    readonly source: ReadonlyMap<RunId, TurnTokenBadgeSummary> | null;
+    readonly signature: string;
+    readonly value: ReadonlyMap<RunId, TurnTokenBadgeSummary>;
+  }>({ source: null, signature: "", value: EMPTY_TURN_TOKEN_USAGE_BY_RUN_ID });
+  if (state.source === map) return state.value;
+  const signature = turnTokenUsageMapSignature(map);
+  const value = signature === state.signature ? state.value : map;
+  setState({ source: map, signature, value });
+  return value;
+}
 
 export function useStableHandoffRuns(
   runs: ReadonlyArray<HandoffTimelineRun>,

@@ -13,6 +13,7 @@ import {
   isAttachmentOnlyBootstrapPrompt,
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
+import { stripReplyStyleInstruction } from "@t3tools/shared/replyStyle";
 import { filePreviewKind } from "@t3tools/shared/filePreview";
 import { imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
@@ -47,15 +48,20 @@ export function resolveUserMessageFileCards(message: {
   );
   if (files.length === 0 || files.length !== message.attachments.length) return null;
   const fileIds = new Set(files.map((file) => file.id));
-  const remaining = replaceComposerContextReferences(message.text, (reference) => {
-    const record = message.context?.records.find((item) => item.contextId === reference.contextId);
-    return reference.kind === "file" &&
-      record?.kind === "file" &&
-      "attachmentId" in record &&
-      fileIds.has(record.attachmentId)
-      ? ""
-      : reference.label || reference.kind;
-  });
+  const remaining = replaceComposerContextReferences(
+    stripReplyStyleInstruction(message.text),
+    (reference) => {
+      const record = message.context?.records.find(
+        (item) => item.contextId === reference.contextId,
+      );
+      return reference.kind === "file" &&
+        record?.kind === "file" &&
+        "attachmentId" in record &&
+        fileIds.has(record.attachmentId)
+        ? ""
+        : reference.label || reference.kind;
+    },
+  );
   return remaining.trim() === "" ? files : null;
 }
 
@@ -105,9 +111,10 @@ export function resolveUserMessagePresentation(message: {
       scheduledTaskId: legacyTaskId === undefined ? undefined : ScheduledTaskId.make(legacyTaskId),
     };
   }
+  const visibleText = stripReplyStyleInstruction(message.text);
   return {
     // The agent needs words to start a turn; people sent only the attachments.
-    text: isAttachmentOnlyBootstrapPrompt(message.text) ? "" : message.text,
+    text: isAttachmentOnlyBootstrapPrompt(message.text) ? "" : visibleText,
     attribution:
       message.createdBy !== "agent"
         ? null

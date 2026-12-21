@@ -204,6 +204,8 @@ export const layer: Layer.Layer<
       configMap: initialConfigMap,
       blockedReason: (driver) =>
         ManagedProviders.disallowedDriverReason(serverSettings.managedPolicy, driver),
+      getUsageAccessRevocationGeneration: serverSettings.getUsageAccessRevocationGeneration,
+      getUsageAccessState: serverSettings.getUsageAccessState,
     }).pipe(
       Layer.provide(ProviderOrchestrationAdapterInfrastructure.layer),
       Layer.provide(AcpRegistrySupport.layerFromHost),

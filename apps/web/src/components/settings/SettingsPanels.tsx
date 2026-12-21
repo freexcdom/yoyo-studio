@@ -1,8 +1,12 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
+import { DesktopTrayHotkeySettings } from "./DesktopTrayHotkeySettings";
 import { NotificationSettings } from "./NotificationSettings";
-import { PRIVACY_POLICY_URL } from "../../legalLinks";
+import { SidebarNavigationSettings } from "./SidebarNavigationSettings";
+import { useHiddenNavigationEntries } from "../../hooks/useHiddenNavigationEntries";
+import { UPSTREAM_PRIVACY_POLICY_URL } from "../../legalLinks";
+import { TelemetryGuideDialog } from "../TelemetryGuideDialog";
 import { CheckIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { Link, useNavigate } from "@tanstack/react-router";
@@ -17,6 +21,7 @@ import {
   type SidebarProjectGroupingMode,
 } from "@t3tools/contracts";
 import {
+  AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS,
   DEFAULT_UNIFIED_SETTINGS,
   type DiffLayout,
   MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
@@ -36,7 +41,13 @@ import { createModelSelection, pickModelSelection } from "@t3tools/shared/model"
 import { resolvePastedPath } from "@t3tools/shared/path";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
-import { APP_VERSION, HOSTED_APP_CHANNEL, HOSTED_APP_CHANNEL_LABEL } from "../../branding";
+import {
+  APP_DISPLAY_NAME,
+  APP_VERSION,
+  HOSTED_APP_CHANNEL,
+  HOSTED_APP_CHANNEL_LABEL,
+} from "../../branding";
+import { YoyoStudioLogo } from "../YoyoStudioLogo";
 import { AboutVersionTitle } from "./AboutVersionTitle";
 import { CliCommandSettingsRow } from "./CliCommandSettingsRow";
 import { MobileAppSettingsRow } from "./MobileAppSettingsRow";
@@ -51,7 +62,9 @@ import {
   resolveDesktopUpdateButtonAction,
 } from "../../components/desktopUpdate.logic";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
+import { ReplyStyleSettingsRow } from "../chat/ReplyStylePicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
+import { ComputeModeSettingsRow } from "../computeMode/ComputeModeControls";
 import { isElectron } from "../../env";
 import { buildHostedChannelSelectionUrl, type HostedAppChannel } from "../../hostedPairing";
 import {
@@ -82,7 +95,7 @@ import { useTextGenerationTargets } from "../../textGenerators";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
 import { isMacPlatform } from "../../lib/utils";
 import {
-  useEnvironmentProviders,
+  useEnvironmentProvidersIgnoringCheckedAt,
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "../../state/environments";
@@ -480,6 +493,7 @@ function AboutVersionSection() {
 export function useSettingsRestore(onRestored?: () => void) {
   const messages = useMessages();
   const gt = useGT();
+  const [hiddenNavigationEntries, setHiddenNavigationEntries] = useHiddenNavigationEntries();
   const {
     theme,
     setTheme,
@@ -499,6 +513,7 @@ export function useSettingsRestore(onRestored?: () => void) {
   const isBackgroundActivityDirty = hasChangedBackgroundActivitySettings(settings);
 
   const changedSettingLabels = [
+    ...(hiddenNavigationEntries.length > 0 ? [gt("Navigation entries")] : []),
     ...(theme !== "system" ? [gt("Theme")] : []),
     ...(!followSystem ? [gt("Follow system")] : []),
     ...(themeHalves !== null ? [gt("Theme mix")] : []),
@@ -567,6 +582,9 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.persistComposerContextStrip !==
     DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip
       ? [gt("Composer context")]
+      : []),
+    ...(settings.sharedPanelWidth !== DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth
+      ? [gt("Shared panel width")]
       : []),
     ...getChangedTypographySettingLabels(settings, messages),
     ...(settings.diffFilesCollapsed !== DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed
@@ -717,6 +735,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       inAppNotificationsEnabled: DEFAULT_UNIFIED_SETTINGS.inAppNotificationsEnabled,
       wordWrap: DEFAULT_UNIFIED_SETTINGS.wordWrap,
       persistComposerContextStrip: DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip,
+      sharedPanelWidth: DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth,
       diffFilesCollapsed: DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed,
       diffIgnoreWhitespace: DEFAULT_UNIFIED_SETTINGS.diffIgnoreWhitespace,
       diffLayout: DEFAULT_UNIFIED_SETTINGS.diffLayout,
@@ -781,6 +800,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       pullRequestLinksOpenInApp: DEFAULT_UNIFIED_SETTINGS.pullRequestLinksOpenInApp,
       enableAgentBrowserAccess: DEFAULT_UNIFIED_SETTINGS.enableAgentBrowserAccess,
     });
+    setHiddenNavigationEntries([]);
     onRestored?.();
   };
 
@@ -872,9 +892,11 @@ export function GeneralSettingsPanel() {
             />
           }
         />
+        <DesktopTrayHotkeySettings />
       </SettingsSection>
 
       <SettingsSection id="sidebar" title={gt("Sidebar")}>
+        <SidebarNavigationSettings />
         <SettingsRow
           {...setting("project-grouping")}
           description={<T>Combine matching repositories across environments.</T>}
@@ -1244,6 +1266,8 @@ export function ChatSettingsPanel() {
   return (
     <SettingsPageContainer>
       <SettingsSection id="composer" title={gt("Composer")}>
+        <ComputeModeSettingsRow />
+        <ReplyStyleSettingsRow />
         <SettingsRow
           {...setting("composer-rich-text")}
           description={gt("Show formatted Markdown as you type.")}
@@ -1928,6 +1952,113 @@ function ScopedCompactIdleThreadsRow() {
   );
 }
 
+export function AutoLightenLongThreadsRow() {
+  const setting = useSearchableSetting();
+  const gt = useGT();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const mixedEnabled = useScopedSettingsMixed(["autoLightenLongThreads"]);
+  const mixedThreshold = useScopedSettingsMixed(["autoLightenItemThreshold"]);
+  const thresholdOptions = AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS.includes(
+    settings.autoLightenItemThreshold as (typeof AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS)[number],
+  )
+    ? AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS
+    : [...AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS, settings.autoLightenItemThreshold].toSorted(
+        (left, right) => left - right,
+      );
+
+  return (
+    <>
+      <SettingsRow
+        serverScoped
+        settingKeys={["autoLightenLongThreads"]}
+        {...setting("auto-lighten-long-threads")}
+        description={gt(
+          "After a long thread finishes and stays idle for 60 seconds, save a 1-page handoff summary and restart it with a fresh context.",
+        )}
+        resetAction={
+          settings.autoLightenLongThreads !== DEFAULT_UNIFIED_SETTINGS.autoLightenLongThreads ? (
+            <SettingResetButton
+              ariaLabel={gt("Reset auto-lighten long threads to default")}
+              onClick={() =>
+                updateSettings({
+                  autoLightenLongThreads: DEFAULT_UNIFIED_SETTINGS.autoLightenLongThreads,
+                })
+              }
+            />
+          ) : null
+        }
+        control={
+          <ScopedSwitch
+            settingKeys={["autoLightenLongThreads"]}
+            checked={settings.autoLightenLongThreads}
+            onCheckedChange={(checked) =>
+              updateSettings({ autoLightenLongThreads: Boolean(checked) })
+            }
+            aria-label={gt("Auto-lighten long threads")}
+          />
+        }
+      />
+      {settings.autoLightenLongThreads || mixedEnabled ? (
+        <SettingsRow
+          serverScoped
+          settingKeys={["autoLightenItemThreshold"]}
+          mixed={mixedThreshold}
+          title={setting("auto-lighten-item-threshold").title}
+          description={gt(
+            "Active items accumulated since the last fresh context before auto-lighten runs once idle.",
+          )}
+          resetAction={
+            settings.autoLightenItemThreshold !==
+            DEFAULT_UNIFIED_SETTINGS.autoLightenItemThreshold ? (
+              <SettingResetButton
+                ariaLabel={gt("Reset auto-lighten threshold to default")}
+                onClick={() =>
+                  updateSettings({
+                    autoLightenItemThreshold: DEFAULT_UNIFIED_SETTINGS.autoLightenItemThreshold,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Select
+              value={mixedThreshold ? null : String(settings.autoLightenItemThreshold)}
+              onValueChange={(value) => {
+                const parsed = Number(value);
+                if (Number.isInteger(parsed)) {
+                  updateSettings({ autoLightenItemThreshold: parsed });
+                }
+              }}
+            >
+              <SelectTrigger
+                size="sm"
+                className="w-full sm:w-44"
+                aria-label={gt("Auto-lighten threshold")}
+              >
+                <SelectValue>
+                  {(value: string | null) =>
+                    value === null
+                      ? gt("Mixed")
+                      : gt("{count} items", { count: Number(value).toLocaleString() })
+                  }
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="end" alignItemWithTrigger={false}>
+                {thresholdOptions.map((option) => (
+                  <SelectItem hideIndicator key={option} value={String(option)}>
+                    {gt("{count} items", { count: option.toLocaleString() })}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          }
+        />
+      ) : null}
+    </>
+  );
+}
+
 export function ThreadsSettingsPanel() {
   const setting = useSearchableSetting();
   const messages = useMessages();
@@ -1940,7 +2071,7 @@ export function ThreadsSettingsPanel() {
   const environmentId = environment?.environmentId ?? null;
   const hasServerTargets = connectedEnvironments.length > 0;
   const mixedResponseStreamingMode = useScopedSettingsMixed(["responseStreamingMode"]);
-  const providersByEnvironment = useEnvironmentProviders();
+  const providersByEnvironment = useEnvironmentProvidersIgnoringCheckedAt();
   const serverProviders =
     (environment?.serverConfig
       ? providersByEnvironment.get(environment.environmentId)
@@ -2097,6 +2228,42 @@ export function ThreadsSettingsPanel() {
           }
         />
       </SettingsSection>
+
+      {hasServerTargets ? (
+        <SettingsSection id="auto-lighten" title={gt("Long threads")}>
+          <AutoLightenLongThreadsRow />
+          <SettingsRow
+            serverScoped
+            settingKeys={["roleMemoryAutoDistill"]}
+            {...setting("role-memory-auto-distill")}
+            description={gt(
+              "Before auto-lighten resets a thread that has a SOUL.md or MEMORY.md profile, incrementally append recent conclusions to MEMORY.md.",
+            )}
+            resetAction={
+              settings.roleMemoryAutoDistill !== DEFAULT_UNIFIED_SETTINGS.roleMemoryAutoDistill ? (
+                <SettingResetButton
+                  ariaLabel={gt("Reset auto-distill role memory to default")}
+                  onClick={() =>
+                    updateSettings({
+                      roleMemoryAutoDistill: DEFAULT_UNIFIED_SETTINGS.roleMemoryAutoDistill,
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <ScopedSwitch
+                settingKeys={["roleMemoryAutoDistill"]}
+                checked={settings.roleMemoryAutoDistill}
+                onCheckedChange={(checked) =>
+                  updateSettings({ roleMemoryAutoDistill: Boolean(checked) })
+                }
+                aria-label={gt("Auto-distill role memory on idle")}
+              />
+            }
+          />
+        </SettingsSection>
+      ) : null}
 
       {hasServerTargets ? (
         <SettingsSection id="auto-settle" title={gt("Auto-settle")}>
@@ -2527,9 +2694,19 @@ export function AboutSettingsPanel() {
   // The Welcome page sets up this computer, so it needs one.
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const telemetryOff = managedTelemetryOffMessage(primaryPolicy, messages);
+  const [telemetryGuideOpen, setTelemetryGuideOpen] = useState(false);
   return (
     <SettingsPageContainer>
       <SettingsSection id="about" title={gt("App")}>
+        <div data-testid="about-brand-banner" className="flex items-center gap-3 px-4 py-3.5">
+          <YoyoStudioLogo aria-hidden="true" className="size-9 shrink-0" />
+          <div className="min-w-0">
+            <div className="truncate text-sm font-semibold text-foreground">{APP_DISPLAY_NAME}</div>
+            <p className="text-xs text-muted-foreground">
+              <T>Open-source coding agent studio</T>
+            </p>
+          </div>
+        </div>
         {primaryPolicy ? (
           <SettingsRow
             title={gt("Organization")}
@@ -2579,25 +2756,69 @@ export function AboutSettingsPanel() {
 
       <SettingsSection id="legal" title={gt("Legal")}>
         <SettingsRow
-          {...setting("privacy-policy")}
-          description={
-            telemetryOff === undefined
-              ? gt("How we handle your data, including the anonymous usage data T3 Code collects.")
-              : gt("How we handle your data. {telemetryOff}", { telemetryOff })
-          }
+          id="upstream-attribution"
+          title={gt("Open source attribution")}
+          description={gt("Based on T3 Code (MIT License) by T3 Tools Inc.")}
           control={
             <Button
-              render={<a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer noopener" />}
+              render={
+                <a
+                  href="https://github.com/pingdotgg/t3code"
+                  target="_blank"
+                  rel="noreferrer noopener"
+                />
+              }
               size="sm"
               variant="outline"
             >
-              <T>View policy</T>
+              <T>Upstream project</T>
+            </Button>
+          }
+        />
+        <SettingsRow
+          {...setting("privacy-policy")}
+          description={
+            telemetryOff === undefined
+              ? gt(
+                  "How Yoyo Studio handles usage data. Anonymous usage telemetry is off by default unless you opt in.",
+                )
+              : gt("How Yoyo Studio handles usage data. {telemetryOff}", { telemetryOff })
+          }
+          control={
+            <Button
+              onClick={() => setTelemetryGuideOpen(true)}
+              size="sm"
+              variant="outline"
+              type="button"
+            >
+              <T>Telemetry guide</T>
+            </Button>
+          }
+        />
+        <TelemetryGuideDialog open={telemetryGuideOpen} onOpenChange={setTelemetryGuideOpen} />
+        <SettingsRow
+          id="upstream-privacy-policy"
+          title={gt("Upstream T3 Connect privacy")}
+          description={gt(
+            "Applies only if you opt into optional upstream T3 Tools hosted relay or mobile services.",
+          )}
+          control={
+            <Button
+              render={
+                <a href={UPSTREAM_PRIVACY_POLICY_URL} target="_blank" rel="noreferrer noopener" />
+              }
+              size="sm"
+              variant="outline"
+            >
+              <T>Upstream policy</T>
             </Button>
           }
         />
         <SettingsRow
           {...setting("open-source-licenses")}
-          description={gt("Notices for dependencies, assets, and optional tools used by T3 Code.")}
+          description={gt(
+            "Notices for dependencies, assets, and optional tools used by Yoyo Studio.",
+          )}
           control={
             <Button
               render={<Link to="/settings/open-source-licenses" />}

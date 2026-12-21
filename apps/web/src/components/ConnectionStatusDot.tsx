@@ -1,3 +1,4 @@
+import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 
 import { cn } from "~/lib/utils";
@@ -36,6 +37,7 @@ export function ConnectionStatusDot({
     <>
       {pingClassName ? (
         <span
+          ref={observeVisibleAnimation}
           className={cn(
             "absolute inline-flex h-full w-full motion-safe:animate-status-ping rounded-full",
             pingClassName,

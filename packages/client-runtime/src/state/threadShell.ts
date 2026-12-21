@@ -47,9 +47,7 @@ const EMPTY_THREAD_REFS_BY_PROJECT: ReadonlyMap<
 // parent is no longer waiting on the answer, so it stops counting as input.
 // The activity run stays set when a follow-up is queued behind a blocked run;
 // older servers omit it, so fall back to the latest run's status.
-const isChildRunLive = (
-  thread: Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status">,
-) =>
+const isChildRunLive = (thread: Pick<OrchestrationV2ThreadShell, "activityRunStatus" | "status">) =>
   thread.activityRunStatus !== undefined
     ? thread.activityRunStatus !== null
     : thread.status === "preparing" ||
@@ -229,7 +227,9 @@ export function childThreadInputsTitle(
   );
 }
 
-const sameWireThreadShell = Schema.toEquivalence(OrchestrationV2ThreadShell);
+const sameQuietThreadShell = Schema.toEquivalence(
+  OrchestrationV2ThreadShell.mapFields(({ activeContextItemCount: _, ...fields }) => fields),
+);
 
 // While a run streams, the server bumps the shell's timestamps, item counts and
 // latest message several times a second. Only the zero crossing of the counts
@@ -251,7 +251,7 @@ function sameApartFromStreaming(
   return (
     before.itemCount > 0 === after.itemCount > 0 &&
     before.visibleItemCount > 0 === after.visibleItemCount > 0 &&
-    sameWireThreadShell(
+    sameQuietThreadShell(
       {
         ...before,
         updatedAt: after.updatedAt,

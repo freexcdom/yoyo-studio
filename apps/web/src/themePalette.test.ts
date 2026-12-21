@@ -807,4 +807,25 @@ describe("stored theme preferences", () => {
     vi.unstubAllGlobals();
     invalidateCustomThemes();
   });
+
+  it("resolves built-in obsidian and parchment themes across both light and dark variants with WCAG contrast", () => {
+    for (const id of ["obsidian", "parchment"] as const) {
+      const theme = getThemeDefinition(id);
+      expect(theme).toBeDefined();
+      expect(getThemeModes(theme!)).toEqual(["light", "dark"]);
+      for (const mode of ["light", "dark"] as const) {
+        const colors = getThemeColorsForMode(theme!, mode);
+        expect(colors).not.toBeNull();
+        expect(contrastRatio(colors!.text, colors!.canvas)).toBeGreaterThanOrEqual(7);
+        expect(contrastRatio(colors!.textMuted, colors!.canvas)).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(colors!.accentForeground, colors!.accent)).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(colors!.sidebarForeground, colors!.sidebar)).toBeGreaterThanOrEqual(
+          4.5,
+        );
+        expect(
+          contrastRatio(colors!.sidebarMutedForeground, colors!.sidebar),
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
 });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 
+import { DEFAULT_READ_ALOUD_SETTINGS } from "./readAloud.ts";
 import { type CommandId, ProjectId } from "./baseSchemas.ts";
 import {
   ProviderDriverKind,
@@ -8,15 +9,21 @@ import {
   ProviderInstanceId,
 } from "./providerInstance.ts";
 import {
+  AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS,
   ClientSettingsSchema,
   ClientSettingsPatch,
   ClientServerSettingsPatch,
   ClaudeSettings,
+  CodexBoostModeSettings,
+  CodexBoostTier,
+  DEFAULT_AUTO_LIGHTEN_ITEM_THRESHOLD,
+  DEFAULT_CODEX_BOOST_TIER,
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
   idleCompactionPatch,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   requiredScopesForProjectMutation,
+  requiredScopesForServerSettingsPatch,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -29,6 +36,8 @@ const decodeClientSettings = Schema.decodeUnknownSync(ClientSettingsSchema);
 const decodeClientSettingsPatch = Schema.decodeUnknownSync(ClientSettingsPatch);
 const encodeClientSettings = Schema.encodeSync(ClientSettingsSchema);
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+const decodeCodexBoostTier = Schema.decodeUnknownSync(CodexBoostTier);
+const decodeCodexBoostModeSettings = Schema.decodeUnknownSync(CodexBoostModeSettings);
 const encodeProviderInstanceEnvironment = Schema.encodeSync(ProviderInstanceEnvironment);
 const decodeProviderInstanceEnvironment = Schema.decodeSync(ProviderInstanceEnvironment);
 // The environment variable shape builds released before secret references decode.
@@ -325,7 +334,7 @@ describe("resolveIdleCompaction", () => {
 
 describe("ClientSettings notifications", () => {
   it("requires opt-in when existing settings omit notification preferences", () => {
-    expect(decodeClientSettings({}).notificationMode).toBe("off");
+    expect(decodeClientSettings({}).notificationMode).toBe("sound");
     expect(decodeClientSettings({}).inAppNotificationsEnabled).toBe(false);
     expect(decodeClientSettingsPatch({})).not.toHaveProperty("inAppNotificationsEnabled");
     expect(decodeClientSettingsPatch({})).not.toHaveProperty("notificationMode");
@@ -544,6 +553,182 @@ describe("voice settings", () => {
   });
 });
 
+describe("notification mute settings", () => {
+  it("defaults muteAgentTriggeredCompletions to true when missing and accepts patches", () => {
+    expect(decodeClientSettings({}).muteAgentTriggeredCompletions).toBe(true);
+    expect(
+      decodeClientSettings({ muteAgentTriggeredCompletions: false }).muteAgentTriggeredCompletions,
+    ).toBe(false);
+    expect(decodeClientSettingsPatch({ muteAgentTriggeredCompletions: false })).toEqual({
+      muteAgentTriggeredCompletions: false,
+    });
+    expect(decodeClientSettingsPatch({ muteAgentTriggeredCompletions: true })).toEqual({
+      muteAgentTriggeredCompletions: true,
+    });
+  });
+});
+
+describe("thought translation settings", () => {
+  it("defaults off with safe empty values and accepts valid patches", () => {
+    expect(decodeClientSettings({})).toMatchObject({
+      thoughtTranslationEnabled: false,
+      thoughtTranslationMode: "bilingual",
+      thoughtTranslationEndpoint: "",
+      thoughtTranslationModel: "",
+      thoughtTranslationApiKey: "",
+    });
+    expect(
+      decodeClientSettingsPatch({
+        thoughtTranslationEnabled: true,
+        thoughtTranslationMode: "immersion",
+        thoughtTranslationEndpoint: "http://localhost:11434/v1",
+        thoughtTranslationModel: "qwen2.5:3b",
+        thoughtTranslationApiKey: "sk-test",
+      }),
+    ).toEqual({
+      thoughtTranslationEnabled: true,
+      thoughtTranslationMode: "immersion",
+      thoughtTranslationEndpoint: "http://localhost:11434/v1",
+      thoughtTranslationModel: "qwen2.5:3b",
+      thoughtTranslationApiKey: "sk-test",
+    });
+    expect(() =>
+      decodeClientSettingsPatch({ thoughtTranslationMode: "invalid" as never }),
+    ).toThrow();
+  });
+});
+
+describe("reply style and room compact view settings", () => {
+  it("defaults replyStyleMode to standard and roomCompactWorkflowView to true", () => {
+    expect(decodeClientSettings({})).toMatchObject({
+      replyStyleMode: "standard",
+      roomCompactWorkflowView: true,
+    });
+    expect(
+      decodeClientSettingsPatch({
+        replyStyleMode: "boss",
+        roomCompactWorkflowView: false,
+      }),
+    ).toEqual({
+      replyStyleMode: "boss",
+      roomCompactWorkflowView: false,
+    });
+    expect(decodeClientSettingsPatch({ replyStyleMode: "plain" })).toEqual({
+      replyStyleMode: "plain",
+    });
+    expect(() => decodeClientSettingsPatch({ replyStyleMode: "invalid" as never })).toThrow();
+  });
+});
+
+describe("sidebar working shelf settings", () => {
+  it("defaults sidebarWorkingShelfEnabled to false and accepts opt-in patches", () => {
+    expect(decodeClientSettings({}).sidebarWorkingShelfEnabled).toBe(false);
+    expect(
+      decodeClientSettings({ sidebarWorkingShelfEnabled: true }).sidebarWorkingShelfEnabled,
+    ).toBe(true);
+    expect(decodeClientSettingsPatch({ sidebarWorkingShelfEnabled: true })).toEqual({
+      sidebarWorkingShelfEnabled: true,
+    });
+  });
+});
+
+describe("codex boost client preferences", () => {
+  it("defaults codexBoostAutoDisableAtReset to true and accepts boolean patches", () => {
+    expect(decodeClientSettings({}).codexBoostAutoDisableAtReset).toBe(true);
+    expect(
+      decodeClientSettings({ codexBoostAutoDisableAtReset: false }).codexBoostAutoDisableAtReset,
+    ).toBe(false);
+    expect(decodeClientSettingsPatch({ codexBoostAutoDisableAtReset: false })).toEqual({
+      codexBoostAutoDisableAtReset: false,
+    });
+  });
+});
+
+describe("codex boost server settings contract", () => {
+  it("defaults tier to ultrafast and backward-compatibly decodes legacy JSON without tier", () => {
+    expect(DEFAULT_CODEX_BOOST_TIER).toBe("ultrafast");
+    expect(decodeCodexBoostTier("fast")).toBe("fast");
+    expect(decodeCodexBoostTier("ultrafast")).toBe("ultrafast");
+    expect(() => decodeCodexBoostTier("turbo")).toThrow();
+
+    expect(DEFAULT_SERVER_SETTINGS.codexBoostMode).toEqual({
+      enabled: false,
+      tier: "ultrafast",
+      autoDisableAt: null,
+    });
+    expect(
+      decodeServerSettings({
+        codexBoostMode: {
+          enabled: true,
+          autoDisableAt: "2026-12-01T15:00:00.000Z",
+        },
+      }).codexBoostMode,
+    ).toEqual({
+      enabled: true,
+      tier: "ultrafast",
+      autoDisableAt: "2026-12-01T15:00:00.000Z",
+    });
+    expect(
+      decodeCodexBoostModeSettings({
+        enabled: false,
+        autoDisableAt: null,
+      }),
+    ).toEqual({
+      enabled: false,
+      tier: "ultrafast",
+      autoDisableAt: null,
+    });
+    expect(
+      decodeServerSettings({
+        codexBoostMode: {
+          enabled: true,
+          tier: "fast",
+          autoDisableAt: null,
+        },
+      }).codexBoostMode,
+    ).toEqual({
+      enabled: true,
+      tier: "fast",
+      autoDisableAt: null,
+    });
+  });
+
+  it("validates full, tier-only, and disable codexBoostMode patches", () => {
+    expect(
+      decodeServerSettingsPatch({
+        codexBoostMode: {
+          enabled: true,
+          tier: "fast",
+          autoDisableAt: "2026-12-01T15:00:00.000Z",
+        },
+      }).codexBoostMode,
+    ).toEqual({
+      enabled: true,
+      tier: "fast",
+      autoDisableAt: "2026-12-01T15:00:00.000Z",
+    });
+    expect(
+      decodeServerSettingsPatch({
+        codexBoostMode: { tier: "fast" },
+      }).codexBoostMode,
+    ).toEqual({ tier: "fast" });
+    expect(
+      decodeServerSettingsPatch({
+        codexBoostMode: { enabled: false, tier: "fast", autoDisableAt: null },
+      }).codexBoostMode,
+    ).toEqual({
+      enabled: false,
+      tier: "fast",
+      autoDisableAt: null,
+    });
+    expect(() =>
+      decodeServerSettingsPatch({
+        codexBoostMode: { enabled: true, tier: "turbo" as never },
+      }),
+    ).toThrow();
+  });
+});
+
 describe("server model preferences", () => {
   it("distinguishes unmigrated lists from deliberately cleared lists", () => {
     expect(decodeServerSettings({})).toMatchObject({
@@ -553,5 +738,149 @@ describe("server model preferences", () => {
     const input = { favorites: [], providerModelPreferences: {} };
     expect(encodeServerSettings(decodeServerSettings(input))).toMatchObject(input);
     expect(decodeServerSettingsPatch(input)).toEqual(input);
+  });
+});
+
+describe("relayForceHttp2 setting", () => {
+  it("defaults to false for legacy settings.json, decodes patches, and requires access:write scope", () => {
+    expect(DEFAULT_SERVER_SETTINGS.relayForceHttp2).toBe(false);
+    expect(decodeServerSettings({})).toMatchObject({ relayForceHttp2: false });
+    expect(decodeServerSettings({ relayForceHttp2: true })).toMatchObject({
+      relayForceHttp2: true,
+    });
+    expect(decodeServerSettingsPatch({ relayForceHttp2: true })).toEqual({
+      relayForceHttp2: true,
+    });
+    expect(decodeServerSettingsPatch({ relayForceHttp2: false })).toEqual({
+      relayForceHttp2: false,
+    });
+    expect(requiredScopesForServerSettingsPatch({ relayForceHttp2: true })).toEqual([
+      "access:write",
+    ]);
+    expect(requiredScopesForServerSettingsPatch({ relayForceHttp2: false })).toEqual([
+      "access:write",
+    ]);
+  });
+});
+
+describe("auto-lighten long threads settings", () => {
+  it("defaults safely for legacy settings.json and enforces integer range [500, 50000]", () => {
+    expect(AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS).toEqual([1500, 3000, 5000, 10000]);
+    expect(DEFAULT_SERVER_SETTINGS.autoLightenLongThreads).toBe(true);
+    expect(DEFAULT_SERVER_SETTINGS.roleMemoryAutoDistill).toBe(false);
+    expect(DEFAULT_SERVER_SETTINGS.autoLightenItemThreshold).toBe(
+      DEFAULT_AUTO_LIGHTEN_ITEM_THRESHOLD,
+    );
+    expect(decodeServerSettings({})).toMatchObject({
+      autoLightenLongThreads: true,
+      autoLightenItemThreshold: 3_000,
+      roleMemoryAutoDistill: false,
+    });
+    expect(
+      decodeServerSettings({
+        autoLightenLongThreads: false,
+        autoLightenItemThreshold: 500,
+        roleMemoryAutoDistill: true,
+      }),
+    ).toMatchObject({
+      autoLightenLongThreads: false,
+      autoLightenItemThreshold: 500,
+      roleMemoryAutoDistill: true,
+    });
+    expect(
+      decodeServerSettingsPatch({
+        autoLightenLongThreads: false,
+        autoLightenItemThreshold: 50_000,
+        roleMemoryAutoDistill: true,
+      }),
+    ).toEqual({
+      autoLightenLongThreads: false,
+      autoLightenItemThreshold: 50_000,
+      roleMemoryAutoDistill: true,
+    });
+    for (const invalid of [0, 499, 50_001, 2999.5, Number.NaN]) {
+      expect(() => decodeServerSettings({ autoLightenItemThreshold: invalid })).toThrow();
+      expect(() => decodeServerSettingsPatch({ autoLightenItemThreshold: invalid })).toThrow();
+    }
+  });
+});
+
+it.each(["chatgpt", "openai"])(
+  "disables retired %s read aloud without resetting other preferences",
+  (provider) => {
+    const settings = decodeClientSettings({
+      speechCorrectionWord: "correct",
+      readAloud: {
+        ...DEFAULT_READ_ALOUD_SETTINGS,
+        provider,
+        speed: 1.25,
+        backgroundPlayback: false,
+      },
+    });
+    expect(settings.readAloud).toEqual({
+      ...DEFAULT_READ_ALOUD_SETTINGS,
+      provider: "off",
+      speed: 1.25,
+      backgroundPlayback: false,
+    });
+    expect(settings.speechCorrectionWord).toBe("correct");
+  },
+);
+
+describe("ServerSettings agent skills visibility", () => {
+  it("defaults disabledGlobalSkillNames and disabledSkillsByProject for legacy configs", () => {
+    expect(DEFAULT_SERVER_SETTINGS.disabledGlobalSkillNames).toEqual([]);
+    expect(DEFAULT_SERVER_SETTINGS.disabledSkillsByProject).toEqual({});
+    expect(decodeServerSettings({})).toMatchObject({
+      disabledGlobalSkillNames: [],
+      disabledSkillsByProject: {},
+    });
+  });
+
+  it("decodes skill disable patches and enforces settings:write scope", () => {
+    const projectId = ProjectId.make("project-eng");
+    const patch = decodeServerSettingsPatch({
+      disabledGlobalSkillNames: ["demo-blog-writer", "demo-article-writer"],
+      disabledSkillsByProject: {
+        [projectId]: ["human-writing"],
+      },
+    });
+    expect(patch).toEqual({
+      disabledGlobalSkillNames: ["demo-blog-writer", "demo-article-writer"],
+      disabledSkillsByProject: {
+        [projectId]: ["human-writing"],
+      },
+    });
+
+    expect(
+      requiredScopesForServerSettingsPatch({ disabledGlobalSkillNames: ["human-writing"] }),
+    ).toEqual(["settings:write"]);
+    expect(
+      requiredScopesForServerSettingsPatch({
+        disabledSkillsByProject: { [projectId]: ["human-writing"] },
+      }),
+    ).toEqual(["settings:write"]);
+  });
+});
+
+describe("ServerSettings global computeMode", () => {
+  it("defaults computeMode to mixed and decodes all three tiers", () => {
+    expect(DEFAULT_SERVER_SETTINGS.computeMode).toBe("mixed");
+    expect(decodeServerSettings({}).computeMode).toBe("mixed");
+    for (const mode of ["mixed", "google_only", "codex_only"] as const) {
+      expect(decodeServerSettings({ computeMode: mode }).computeMode).toBe(mode);
+      expect(decodeServerSettingsPatch({ computeMode: mode }).computeMode).toBe(mode);
+    }
+    expect(() => decodeServerSettings({ computeMode: "invalid" })).toThrow();
+    expect(() => decodeServerSettingsPatch({ computeMode: "invalid" })).toThrow();
+  });
+
+  it("enforces settings:write scope when patching computeMode", () => {
+    expect(requiredScopesForServerSettingsPatch({ computeMode: "google_only" })).toEqual([
+      "settings:write",
+    ]);
+    expect(requiredScopesForServerSettingsPatch({ computeMode: "codex_only" })).toEqual([
+      "settings:write",
+    ]);
   });
 });

@@ -177,6 +177,58 @@ function LocalVersionStatusLabel() {
 }
 
 /** Environments lists the machines this app connects to; access covers who may reach one of them. */
+export function RelayForceHttp2Row({
+  canReadRelay,
+  canManageRelay,
+  canWriteAccess,
+  serverConfig,
+  onUpdateSettings,
+}: {
+  readonly canReadRelay: boolean;
+  readonly canManageRelay: boolean;
+  readonly canWriteAccess: boolean;
+  readonly serverConfig:
+    | {
+        readonly environment: {
+          readonly capabilities: {
+            readonly relayForceHttp2Setting?: boolean;
+          };
+        };
+        readonly settings: {
+          readonly relayForceHttp2: boolean;
+        };
+      }
+    | null
+    | undefined;
+  readonly onUpdateSettings: (patch: { readonly relayForceHttp2: boolean }) => void;
+}) {
+  const gt = useGT();
+  const searchableSetting = useSearchableSetting();
+  if (
+    (!canReadRelay && !canManageRelay) ||
+    serverConfig?.environment.capabilities.relayForceHttp2Setting !== true
+  ) {
+    return null;
+  }
+  const title = searchableSetting("relay-force-http2").title;
+  return (
+    <SettingsRow
+      title={title}
+      description={gt(
+        "Forces the T3 Connect relay client (cloudflared) to connect over TCP/HTTP/2 instead of QUIC/UDP to avoid frequent disconnects on restricted networks. Smoothly restarts the relay on change; turning off restores the default auto mode.",
+      )}
+      control={
+        <Switch
+          checked={serverConfig.settings.relayForceHttp2}
+          disabled={!canWriteAccess}
+          aria-label={title}
+          onCheckedChange={(enabled) => onUpdateSettings({ relayForceHttp2: enabled })}
+        />
+      }
+    />
+  );
+}
+
 export function ConnectionsSettings({ view }: { readonly view: "environments" | "access" }) {
   return view === "access" ? (
     <AccessSettings />
@@ -1411,6 +1463,13 @@ function ConnectionsSettingsContent({
                 }
               />
             ) : null}
+            <RelayForceHttp2Row
+              canReadRelay={canReadRelay}
+              canManageRelay={canManageRelay}
+              canWriteAccess={canWriteAccess}
+              serverConfig={accessServerConfig}
+              onUpdateSettings={(patch) => void updateAccessSettings(patch)}
+            />
             {accessServerConfig?.environment.capabilities.previewTunnelSetting ? (
               <SettingsRow
                 title={searchableSetting("preview-tunnel").title}

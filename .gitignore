@@ -50,4 +50,7 @@ node_modules/
 # pnpm content-addressable store; never belongs in the repo.
 .pnpm-store/
 
+# Local project-manager handoff memo; never belongs in the public repo.
+PROJECT_STATUS.md
+
 /packages/ssh/.ssh-launcher-test-*/

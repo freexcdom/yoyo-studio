@@ -65,6 +65,21 @@ const audio = vi.hoisted(() => ({
   navigate: vi.fn(),
   query: vi.fn(),
 }));
+vi.mock("../features/read-aloud/ReadAloudButton", () => ({
+  ReadAloudButton: () => null,
+  useReadAloudHighlight: () => null,
+}));
+vi.mock("../features/read-aloud/useReadAloudSettings", () => ({
+  useReadAloudSettings: () => ({ provider: "off" }),
+}));
+vi.mock("../features/read-aloud/playback", () => ({
+  readAloudController: {
+    getSnapshot: () => ({ id: null }),
+    subscribe: () => () => {},
+    isReading: () => false,
+    stop: vi.fn(),
+  },
+}));
 vi.mock("expo-audio", () => ({
   AudioModule: { setAudioSessionOwner: audio.setSessionOwner },
   useAudioPlayer: () => audio.player,
@@ -194,6 +209,7 @@ vi.mock("../state/use-thread-selection", () => ({
 }));
 vi.mock("../state/presentation", () => ({
   useEnvironmentPresentation: () => ({ isReady: true, presentation: null }),
+  useEnvironmentConnection: () => ({ isReady: true, connection: null }),
 }));
 vi.mock("../state/use-atom-query-runner", () => ({ useAtomQueryRunner: () => vi.fn() }));
 vi.mock("../state/use-atom-command", () => ({}));

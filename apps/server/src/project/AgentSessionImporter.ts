@@ -34,6 +34,7 @@ import * as Stream from "effect/Stream";
 
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { stripComputeModeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -581,17 +582,19 @@ const make = Effect.gen(function* () {
         Effect.scoped,
       );
     const reasoningIds = new Set(snapshot.reasoningMessageIds);
-    const messages = snapshot.messages.flatMap((message) =>
-      (message.role === "user" || message.role === "assistant") && message.text.trim() !== ""
-        ? [
-            {
-              role: reasoningIds.has(message.id) ? ("reasoning" as const) : message.role,
-              text: message.text,
-              createdAt: DateTime.formatIso(message.createdAt),
-            },
-          ]
-        : [],
-    );
+    const messages = snapshot.messages.flatMap((message) => {
+      if (message.role !== "user" && message.role !== "assistant") return [];
+      const text =
+        message.role === "user" ? stripComputeModeInstructions(message.text) : message.text;
+      if (text.trim() === "") return [];
+      return [
+        {
+          role: reasoningIds.has(message.id) ? ("reasoning" as const) : message.role,
+          text,
+          createdAt: DateTime.formatIso(message.createdAt),
+        },
+      ];
+    });
     // Loading the session can take a while, and the thread is usable meanwhile.
     return yield* commit(messages);
   });

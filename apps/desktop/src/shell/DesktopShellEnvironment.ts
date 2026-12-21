@@ -777,10 +777,11 @@ export const make = Effect.gen(function* () {
       const cache = yield* fileSystem
         .readFileString(cachePath)
         .pipe(Effect.flatMap(decodeCache), Effect.option);
-      if (Option.isSome(cache) && cache.value.key === key) {
+      const cachedEnvironment = Option.filter(cache, (entry) => entry.key === key);
+      if (Option.isSome(cachedEnvironment)) {
         const cached = Object.fromEntries(
           CACHED_ENV_NAMES.flatMap((name) => {
-            const value = cache.value.environment[name];
+            const value = cachedEnvironment.value.environment[name];
             // mise's metadata must describe the cached PATH entries restored alongside it.
             if (name !== "PATH" && name !== "__MISE_DIFF" && inherited[name] !== undefined)
               return [];
@@ -803,7 +804,12 @@ export const make = Effect.gen(function* () {
           ),
         );
       }
-      yield* Effect.forkIn(refresh, scope);
+      yield* Effect.forkIn(
+        environment.platform === "win32" && Option.isSome(cachedEnvironment)
+          ? Effect.delay(refresh, "4 seconds")
+          : refresh,
+        scope,
+      );
       return true;
     }).pipe(Effect.withSpan("desktop.shellEnvironment.installIntoProcess")),
   );

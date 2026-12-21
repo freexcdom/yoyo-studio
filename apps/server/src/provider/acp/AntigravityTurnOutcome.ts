@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- node:sqlite and lstat read the native session log.
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
@@ -11,14 +12,21 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import { antigravityPlannerStepHasToolCalls } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
+import { withAntigravitySqliteReadOnly } from "./AntigravitySqliteRead.ts";
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
 const ERROR_STEP_TYPE = 17;
 // CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15;
+const USER_INPUT_STEP_TYPE = 14;
+// CORTEX_STEP_STATUS_DONE in the native trajectory.
+const DONE_STEP_STATUS = 3;
 // The harness error text leads the payload; a Go stack trace follows it.
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
+// Match AntigravityChildWork's per-step cap when inspecting a planner response for tool calls.
+const MAX_PLANNER_PAYLOAD_BYTES = 1024 * 1024;
 // The Go harness's rendering of a Google API error, as the agent's api_errors.py reads it.
 // Status is a gRPC code, or an HTTP status line such as "502 Bad Gateway". A message
 // stops at the next error, so each start scans its own span and the match stays linear.
@@ -49,9 +57,12 @@ const GO_DURATION_UNIT_MS: Record<string, number> = {
 const NATIVE_SESSION_ID = /^[\w-]+$/;
 
 interface LastStep {
+  readonly index: number;
   readonly type: number;
+  readonly status: number | null;
   readonly payload: Uint8Array | null;
   readonly reachedModel: boolean;
+  readonly plannerFinal: boolean;
 }
 
 class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLogError>()(
@@ -65,20 +76,35 @@ class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLo
 
 const sessionLogError = (cause: unknown) => new AntigravitySessionLogError({ cause });
 
-const readSteps = <A>(file: string, read: (database: NodeSqlite.DatabaseSync) => A) =>
+const isSameFile = (left: NodeFS.Stats, right: NodeFS.Stats) =>
+  left.isFile() && right.isFile() && left.dev === right.dev && left.ino === right.ino;
+
+const readSteps = <A>(
+  file: string,
+  identity: NodeFS.Stats,
+  read: (database: NodeSqlite.DatabaseSync) => A,
+  options?: { readonly onAfterMainCopy?: () => void },
+) =>
   Effect.try({
     try: () => {
-      const database = new NodeSqlite.DatabaseSync(file, { readOnly: true });
-      try {
-        database.exec("PRAGMA busy_timeout = 100");
-        const hasSteps =
-          database
-            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'")
-            .get() !== undefined;
-        return hasSteps ? read(database) : undefined;
-      } finally {
-        database.close();
+      if (!isSameFile(identity, NodeFS.lstatSync(file))) {
+        throw new Error("The Antigravity session log was replaced before reading.");
       }
+      const result = withAntigravitySqliteReadOnly(
+        file,
+        (database) => {
+          const hasSteps =
+            database
+              .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'")
+              .get() !== undefined;
+          return hasSteps ? read(database) : undefined;
+        },
+        options,
+      );
+      if (!isSameFile(identity, NodeFS.lstatSync(file))) {
+        throw new Error("The Antigravity session log was replaced while reading.");
+      }
+      return result;
     },
     catch: sessionLogError,
   });
@@ -91,21 +117,53 @@ const lastStepIndex = (database: NodeSqlite.DatabaseSync) => {
 const lastStepAfter =
   (index: number) =>
   (database: NodeSqlite.DatabaseSync): LastStep | undefined => {
+    const columns = new Set(
+      database
+        .prepare("SELECT name FROM pragma_table_info('steps')")
+        .all()
+        .flatMap((column) => (typeof column.name === "string" ? [column.name] : [])),
+    );
+    const hasStatus = columns.has("status");
+    const hasFormat = columns.has("step_format");
     const row = database
       .prepare(
-        `SELECT step_type AS type, substr(step_payload, 1, ?) AS payload
+        `SELECT idx, step_type AS type, ${hasStatus ? "status" : "NULL"} AS status,
+           ${hasFormat ? "step_format" : "NULL"} AS format,
+           substr(step_payload, 1, ?) AS payload
          FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
       )
       .get(MAX_ERROR_PAYLOAD_BYTES, index);
-    if (typeof row?.type !== "number") return undefined;
+    if (typeof row?.idx !== "number" || typeof row.type !== "number") return undefined;
+    const status = typeof row.status === "number" ? row.status : null;
+    // A DONE planner step with tool calls still expects tool execution, not turn completion.
+    // Without `step_format`, we cannot prove protobuf encoding or zero tool calls, so fail closed.
+    let plannerFinal = false;
+    if (
+      row.type === PLANNER_RESPONSE_STEP_TYPE &&
+      status === DONE_STEP_STATUS &&
+      hasFormat &&
+      row.format === 0
+    ) {
+      const full = database
+        .prepare(
+          "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
+        )
+        .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
+      plannerFinal =
+        full?.payload instanceof Uint8Array &&
+        antigravityPlannerStepHasToolCalls(full.payload) === false;
+    }
     const reachedModel =
       database
         .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
         .get(index, PLANNER_RESPONSE_STEP_TYPE) !== undefined;
     return {
+      index: row.idx,
       type: row.type,
+      status,
       payload: row.payload instanceof Uint8Array ? row.payload : null,
       reachedModel,
+      plannerFinal,
     };
   };
 
@@ -128,6 +186,77 @@ function statusError(text: string) {
   return match === null ? null : ([match[0], match[2], match[3], match[1]] as const);
 }
 
+function isPromptAuthFailure(step: LastStep | undefined): boolean {
+  if (step?.type !== ERROR_STEP_TYPE || step.payload === null) return false;
+  const text = new TextDecoder().decode(step.payload);
+  const apiError = API_ERROR.exec(text) ?? statusError(text);
+  return (
+    apiError?.[1] === "401" ||
+    apiError?.[3] === "UNAUTHENTICATED" ||
+    /Post "https:\/\/oauth2\.googleapis\.com\/token": context canceled/.test(text)
+  );
+}
+
+const EXPLICIT_RATE_LIMIT_CONTEXT =
+  /\b(?:RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|too many requests|rate[- ]limit(?:ed|ing)?|quota[- ]?exceeded)\b|\b(?:http(?:\/[0-9.]+)?|status(?:\s*code)?|error(?:\s*code)?|code)\s*[:=#]?\s*429\b|\b429\s+too\s+many\s+requests\b/i;
+
+/**
+ * Extracts passive 429 / quota-exhausted cooldown details from an upstream Antigravity error text
+ * without issuing any probe or network request.
+ */
+export function extractAntigravityRateLimitCooldown(
+  text: string,
+  now: DateTime.Utc | undefined,
+):
+  | {
+      readonly resetAt: string | null;
+      readonly code: string | null;
+      readonly message: string;
+    }
+  | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  const apiError = API_ERROR.exec(trimmed) ?? statusError(trimmed);
+  if (QUOTA_EXHAUSTED.test(trimmed)) {
+    return {
+      resetAt: resetAtFrom(trimmed, now) ?? null,
+      code: apiError?.[3] ?? "QUOTA_EXHAUSTED",
+      message: apiError?.[2]?.trim() || "You have reached your Antigravity quota for this period.",
+    };
+  }
+  if (apiError !== null) {
+    const [, httpStatus, message, status] = apiError;
+    if (httpStatus === "429" || status === "RESOURCE_EXHAUSTED") {
+      return {
+        resetAt: resetAtFrom(trimmed, now) ?? null,
+        code: status ?? "RESOURCE_EXHAUSTED",
+        message: message!.trim(),
+      };
+    }
+  }
+  if (EXPLICIT_RATE_LIMIT_CONTEXT.test(trimmed)) {
+    return {
+      resetAt: resetAtFrom(trimmed, now) ?? null,
+      code: /\bRATE_LIMIT_EXCEEDED\b/i.test(trimmed) ? "RATE_LIMIT_EXCEEDED" : "RESOURCE_EXHAUSTED",
+      message: trimmed.slice(0, 500),
+    };
+  }
+  return undefined;
+}
+
+function attachErrorStepIndex<T extends object>(
+  outcome: T,
+  stepIndex: number | undefined,
+): T & { readonly errorStepIndex?: number } {
+  if (stepIndex === undefined) return outcome;
+  Object.defineProperty(outcome, "errorStepIndex", {
+    value: stepIndex,
+    enumerable: false,
+    configurable: true,
+  });
+  return outcome;
+}
+
 function turnFailure(
   stopReason: EffectAcpSchema.StopReason,
   step: LastStep | undefined,
@@ -137,18 +266,20 @@ function turnFailure(
       readonly failure: OrchestrationV2ProviderFailure;
       readonly threadDisposition: "reusable" | "broken";
       readonly resumeWith?: string;
+      readonly errorStepIndex?: number;
     }
   | undefined {
+  const errorStepIndex = step?.type === ERROR_STEP_TYPE ? step.index : undefined;
   const errorText =
-    step?.type === ERROR_STEP_TYPE
-      ? new TextDecoder().decode(step.payload ?? new Uint8Array())
+    errorStepIndex !== undefined
+      ? new TextDecoder().decode(step?.payload ?? new Uint8Array())
       : undefined;
   // The agent maps only the SDK's QUOTA_EXHAUSTED stop reason to `refusal`.
   if (errorText === undefined && stopReason !== "refusal") return undefined;
   const text = errorText ?? "";
   const apiError = API_ERROR.exec(text) ?? statusError(text);
   const reusable = (failure: OrchestrationV2ProviderFailure) =>
-    ({ failure, threadDisposition: "reusable" }) as const;
+    attachErrorStepIndex({ failure, threadDisposition: "reusable" as const }, errorStepIndex);
   if (stopReason === "refusal" || QUOTA_EXHAUSTED.test(text)) {
     return reusable(
       makeProviderFailure({
@@ -161,16 +292,19 @@ function turnFailure(
     );
   }
   if (INVALID_THINKING_SIGNATURE.test(text)) {
-    return {
-      failure: makeProviderFailure({
-        class: "provider_error",
-        message:
-          "Antigravity's saved conversation can no longer be sent to the model. The next message starts a fresh Antigravity session with this thread's context.",
-        code: "INVALID_THINKING_SIGNATURE",
-        retryable: true,
-      }),
-      threadDisposition: "broken",
-    };
+    return attachErrorStepIndex(
+      {
+        failure: makeProviderFailure({
+          class: "provider_error",
+          message:
+            "Antigravity's saved conversation can no longer be sent to the model. The next message starts a fresh Antigravity session with this thread's context.",
+          code: "INVALID_THINKING_SIGNATURE",
+          retryable: true,
+        }),
+        threadDisposition: "broken" as const,
+      },
+      errorStepIndex,
+    );
   }
   if (apiError === null) {
     return reusable(
@@ -192,7 +326,10 @@ function turnFailure(
     resetAt: resetAtFrom(text, now) ?? null,
   });
   return transientNotFound
-    ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
+    ? attachErrorStepIndex(
+        { failure, threadDisposition: "reusable" as const, resumeWith: "continue" },
+        errorStepIndex,
+      )
     : reusable(failure);
 }
 
@@ -207,6 +344,7 @@ const conversationSegments = ["antigravity-acp", "conversations"];
 export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.watch")(function* (
   profileDirectory: string,
   sessionId: string,
+  watchOptions?: { readonly onAfterMainCopy?: () => void },
 ) {
   const typedOnly = (result: EffectAcpSchema.PromptResponse) =>
     DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now)));
@@ -226,9 +364,9 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
           () => true,
           () => false,
         );
-        return present ? undefined : { root, identity: undefined, startIndex: -1 };
+        return present ? undefined : { root, database: undefined };
       }
-      return { root, identity: database.info, startIndex: undefined };
+      return { root, database };
     },
     catch: sessionLogError,
   }).pipe(Effect.orElseSucceed(() => undefined));
@@ -236,39 +374,85 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     yield* Effect.logWarning("The Antigravity session log is not this session's own file.");
     return typedOnly;
   }
-  const startIndex =
-    before.startIndex ??
-    (yield* readSteps(NodePath.join(before.root, ...segments), lastStepIndex).pipe(
-      Effect.map((index) => index ?? -1),
-      Effect.orElseSucceed(() => undefined),
-    ));
-  if (startIndex === undefined) {
+  const baselineIndex =
+    before.database === undefined
+      ? undefined
+      : yield* readSteps(before.database.path, before.database.info, lastStepIndex).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+  if (baselineIndex === null) {
     yield* Effect.logWarning("Could not read the Antigravity session log before the prompt.");
     return typedOnly;
   }
+  const startIndex = baselineIndex ?? -1;
+  let emptySnapshot: { readonly authErrorIndex: number; readonly lastIndex: number } | undefined;
   return Effect.fn("AntigravityTurnOutcome.check")(function* (
     result: EffectAcpSchema.PromptResponse,
-    options?: { readonly retired?: boolean },
+    options?: { readonly retired?: boolean; readonly inspectEmptyCompletion?: boolean },
   ) {
     // The same file as before the prompt, or one this prompt created, still unlinked.
     const after = yield* Effect.tryPromise({
       try: () => antigravityManagedPath(before.root, segments, "file"),
       catch: sessionLogError,
     }).pipe(Effect.orElseSucceed(() => undefined));
-    const sameFile =
+    const readableFile =
       after !== undefined &&
-      (before.identity === undefined ||
-        (after.info.dev === before.identity.dev && after.info.ino === before.identity.ino));
-    const step = sameFile
-      ? yield* readSteps(after.path, lastStepAfter(startIndex)).pipe(
+      (before.database === undefined || isSameFile(before.database.info, after.info));
+    const snapshot = readableFile
+      ? yield* readSteps(
+          after.path,
+          after.info,
+          (database) => {
+            const step = lastStepAfter(startIndex)(database);
+            if (options?.inspectEmptyCompletion !== true) return { step };
+            const authErrorIndex =
+              step !== undefined && isPromptAuthFailure(step) ? step.index : -1;
+            const lastIndex = lastStepIndex(database);
+            const onlyInputOrAuthFailure =
+              lastIndex >= startIndex &&
+              database
+                .prepare(
+                  "SELECT 1 FROM steps WHERE idx > ? AND (step_type IS NULL OR (step_type != ? AND idx != ?)) LIMIT 1",
+                )
+                .get(startIndex, USER_INPUT_STEP_TYPE, authErrorIndex) === undefined;
+            return { step, onlyInputOrAuthFailure, authErrorIndex, lastIndex };
+          },
+          watchOptions,
+        ).pipe(
           Effect.tapError(() =>
             Effect.logWarning("Could not read the Antigravity session log after the prompt."),
           ),
           Effect.orElseSucceed(() => undefined),
         )
       : undefined;
+    const step = snapshot?.step;
+    const retired = options?.retired === true;
     // A retired prompt's check runs long after the error, so a relative delay has no anchor.
-    const now = options?.retired === true ? undefined : yield* DateTime.now;
-    return turnFailure(result.stopReason, step, now);
+    const now = retired ? undefined : yield* DateTime.now;
+    const failure = turnFailure(result.stopReason, step, now);
+    if (snapshot?.lastIndex !== undefined) {
+      const { authErrorIndex, lastIndex } = snapshot;
+      const newAuthFailure =
+        emptySnapshot !== undefined && emptySnapshot.authErrorIndex !== authErrorIndex;
+      if (
+        failure !== undefined &&
+        (authErrorIndex === -1 ||
+          newAuthFailure ||
+          failure.failure.class === "usage_limit" ||
+          failure.threadDisposition === "broken")
+      )
+        return failure;
+      if (
+        !snapshot.onlyInputOrAuthFailure ||
+        (emptySnapshot !== undefined && emptySnapshot.lastIndex !== lastIndex)
+      )
+        return "activity" as const;
+      if (baselineIndex === undefined) return failure;
+      emptySnapshot = { authErrorIndex, lastIndex };
+      return "empty" as const;
+    }
+    // The reply finished but session/prompt never answered.
+    const finished = retired && failure === undefined && step?.plannerFinal === true;
+    return finished ? ("completed" as const) : failure;
   });
 });

@@ -1,5 +1,5 @@
 /* Clerk injects its component styles into the clerk layer (clerkAppearance.cssLayerName). */
-@layer theme, base, clerk, components, utilities;
+@layer theme, base, xyflow, clerk, components, utilities;
 @import "tailwindcss";
 
 @custom-variant dark (&:is(.dark, .dark *));
@@ -224,8 +224,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --animate-skeleton: skeleton 2.4s infinite;
   /* Duty-cycled indicator animations: long holds with stepped ramps, so the
      compositor updates discrete frames instead of every vsync. */
-  --animate-status-pulse: status-pulse 2s infinite;
-  --animate-status-ping: status-ping 2s infinite;
+  --animate-status-pulse: status-pulse 2s infinite var(--visible-animation-state, paused);
+  --animate-status-ping: status-ping 2s infinite var(--visible-animation-state, paused);
   /* Stash pulses hold a highlight for 1.2s; the row then eases back over 200ms, the count snaps.
      The row alternates two identical keyframes so each stash restarts it without a remount. */
   --animate-stash-pulse-row: stash-pulse-row 1400ms;
@@ -385,6 +385,1481 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
       scale: 2;
     }
   }
+  @keyframes room-signal-sweep {
+    0% {
+      opacity: 0;
+      transform: translateX(-100%);
+    }
+    28% {
+      opacity: 1;
+    }
+    100% {
+      opacity: 0;
+      transform: translateX(100%);
+    }
+  }
+  @keyframes room-relay-lock {
+    0% {
+      opacity: 0.6;
+      transform: scale(0.96);
+    }
+    50% {
+      opacity: 1;
+      transform: scale(1.03);
+    }
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+  @keyframes room-msg-arrive {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  @keyframes room-command-enter {
+    0% {
+      opacity: 0.35;
+      transform: translateY(8px) scale(0.962);
+    }
+    42% {
+      opacity: 1;
+      transform: translateY(-1px) scale(1.005);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+  @keyframes room-ai-spin {
+    from {
+      --ai-glow-angle: 0deg;
+    }
+    to {
+      --ai-glow-angle: 360deg;
+    }
+  }
+  @keyframes room-ai-perimeter-life {
+    0% {
+      opacity: 0;
+      clip-path: circle(8% at 50% 0%);
+    }
+    16% {
+      opacity: 1;
+      clip-path: circle(155% at 50% 0%);
+    }
+    68% {
+      opacity: 0.92;
+      clip-path: circle(155% at 50% 0%);
+    }
+    100% {
+      opacity: 0;
+      clip-path: circle(155% at 50% 0%);
+    }
+  }
+  @keyframes room-ai-bloom-life {
+    0% {
+      opacity: 0;
+      clip-path: circle(8% at 50% 0%);
+    }
+    18% {
+      opacity: 0.88;
+      clip-path: circle(155% at 50% 0%);
+    }
+    64% {
+      opacity: 0.62;
+      clip-path: circle(155% at 50% 0%);
+    }
+    100% {
+      opacity: 0;
+      clip-path: circle(155% at 50% 0%);
+    }
+  }
+  @keyframes room-ai-island-flare {
+    0% {
+      opacity: 0;
+      transform: translateX(-50%) scale(0.35);
+    }
+    22% {
+      opacity: 0.95;
+      transform: translateX(-50%) scale(1.15);
+    }
+    100% {
+      opacity: 0;
+      transform: translateX(-50%) scale(1.65);
+    }
+  }
+  @keyframes room-composer-ai-baton {
+    0% {
+      opacity: 0;
+    }
+    26% {
+      opacity: 1;
+    }
+    70% {
+      opacity: 0.82;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+  @keyframes room-desk-checkin {
+    0% {
+      opacity: 0;
+      transform: translateY(10px) scale(0.94);
+    }
+    64% {
+      opacity: 1;
+      transform: translateY(-2px) scale(1.018);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+  @keyframes room-desk-salute {
+    0% {
+      opacity: 0;
+      transform: translateY(6px) scale(0.76);
+    }
+    22% {
+      opacity: 1;
+      transform: translateY(-2px) scale(1.05);
+    }
+    76% {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: translateY(-5px) scale(0.92);
+    }
+  }
+}
+
+@property --ai-glow-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+[data-room-entrance-tone="classic"] {
+  --ai-g1: #ff7b54;
+  --ai-g2: #f472b6;
+  --ai-g3: #a855f7;
+  --ai-g4: #38bdf8;
+}
+
+[data-room-entrance-tone="running"] {
+  --ai-g1: #38bdf8;
+  --ai-g2: #818cf8;
+  --ai-g3: #c084fc;
+  --ai-g4: #2dd4bf;
+}
+
+[data-room-entrance-tone="approval"] {
+  --ai-g1: #fbbf24;
+  --ai-g2: #fb923c;
+  --ai-g3: #f472b6;
+  --ai-g4: #f59e0b;
+}
+
+.room-command-enter {
+  transform-origin: 50% 14%;
+  animation: room-command-enter 400ms cubic-bezier(0.16, 1, 0.3, 1) 1 both;
+}
+
+.room-ai-perimeter-fx {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 45;
+  overflow: hidden;
+}
+
+.room-ai-edge-crisp {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 3px;
+  background: conic-gradient(
+    from var(--ai-glow-angle),
+    var(--ai-g1),
+    var(--ai-g2),
+    var(--ai-g3),
+    var(--ai-g4),
+    var(--ai-g1)
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation:
+    room-ai-perimeter-life 1250ms cubic-bezier(0.22, 1, 0.36, 1) 1 both,
+    room-ai-spin 1250ms linear 1 both;
+}
+
+.room-ai-edge-bloom {
+  position: absolute;
+  inset: -10px;
+  padding: 20px;
+  background: conic-gradient(
+    from var(--ai-glow-angle),
+    var(--ai-g1),
+    var(--ai-g2),
+    var(--ai-g3),
+    var(--ai-g4),
+    var(--ai-g1)
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  filter: blur(20px) saturate(1.35);
+  animation:
+    room-ai-bloom-life 1250ms cubic-bezier(0.22, 1, 0.36, 1) 1 both,
+    room-ai-spin 1250ms linear 1 both;
+}
+
+.room-ai-island-flare {
+  position: absolute;
+  top: -22px;
+  left: 50%;
+  width: 280px;
+  height: 84px;
+  border-radius: 999px;
+  background: radial-gradient(ellipse at center, var(--ai-g2), var(--ai-g3) 45%, transparent 72%);
+  filter: blur(24px);
+  animation: room-ai-island-flare 760ms cubic-bezier(0.16, 1, 0.3, 1) 1 both;
+}
+
+.room-composer-ai-ring {
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1.5px;
+  pointer-events: none;
+  z-index: 10;
+  background: conic-gradient(
+    from var(--ai-glow-angle),
+    var(--ai-g1),
+    var(--ai-g2),
+    var(--ai-g3),
+    var(--ai-g4),
+    var(--ai-g1)
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation:
+    room-composer-ai-baton 1040ms cubic-bezier(0.22, 1, 0.36, 1) 210ms 1 both,
+    room-ai-spin 1040ms linear 210ms 1 both;
+}
+
+.room-composer-ai-glow {
+  position: absolute;
+  inset: -4px;
+  border-radius: inherit;
+  padding: 6px;
+  pointer-events: none;
+  z-index: 9;
+  background: conic-gradient(
+    from var(--ai-glow-angle),
+    var(--ai-g1),
+    var(--ai-g2),
+    var(--ai-g3),
+    var(--ai-g4),
+    var(--ai-g1)
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  filter: blur(9px) saturate(1.25);
+  animation:
+    room-composer-ai-baton 1040ms cubic-bezier(0.22, 1, 0.36, 1) 210ms 1 both,
+    room-ai-spin 1040ms linear 210ms 1 both;
+}
+
+.room-desk-checkin {
+  animation: room-desk-checkin 340ms cubic-bezier(0.16, 1, 0.3, 1) var(--room-checkin-delay, 0ms) 1
+    both;
+}
+
+.room-desk-salute {
+  animation: room-desk-salute 920ms cubic-bezier(0.22, 1, 0.36, 1) var(--room-salute-delay, 100ms) 1
+    both;
+}
+
+.office-seat-checkin {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: room-desk-checkin 340ms cubic-bezier(0.16, 1, 0.3, 1) var(--room-checkin-delay, 0ms) 1
+    both;
+}
+
+.room-relay-beam::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, var(--success), transparent);
+  animation: room-signal-sweep 210ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.room-relay-lock {
+  animation: room-relay-lock 220ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.room-winner-sweep::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--success) 85%, white) 50%,
+    transparent 100%
+  );
+  animation: room-signal-sweep 200ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.room-composer-pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--success) 70%, var(--primary)) 50%,
+    transparent 100%
+  );
+  animation: room-signal-sweep 180ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+
+.room-msg-arrive {
+  animation: room-msg-arrive 170ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+/* Break-the-Frame Pelican Bot Avatar Rig (event-driven one-shot cues, zero idle GPU) */
+.pelican-interactive [data-pelican-avatar][data-pelican-cue="idle"] {
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.pelican-interactive:hover [data-pelican-avatar][data-pelican-cue="idle"],
+.pelican-interactive:focus-visible [data-pelican-avatar][data-pelican-cue="idle"] {
+  transform: translateY(-2.5px) scale(1.12);
+}
+.pelican-interactive:active [data-pelican-avatar][data-pelican-cue="idle"] {
+  transform: translateY(1px) scale(1.06, 0.9);
+}
+
+.pelican-rig .pelican-ring {
+  transform-origin: 70px 84px;
+}
+.pelican-rig .pelican-actor {
+  transform-origin: 70px 116px;
+}
+.pelican-rig .pelican-head {
+  transform-origin: 68px 88px;
+}
+.pelican-rig .pelican-tufts {
+  transform-origin: 63px 58px;
+}
+.pelican-rig .pelican-pouch {
+  transform-origin: 74px 86px;
+}
+.pelican-rig .pelican-eyelids {
+  transform-origin: 70px 66px;
+}
+.pelican-rig .pelican-pupils {
+  transform-origin: 70px 71px;
+}
+.pelican-rig .pelican-wings {
+  transform-origin: 65px 96px;
+  opacity: 0;
+}
+.pelican-rig .pelican-shadow {
+  transform-origin: 70px 92px;
+  opacity: 0;
+}
+.pelican-rig .pelican-fx {
+  opacity: 0;
+}
+
+.pelican-rig[data-cue="file_search"] .pelican-actor {
+  animation: pelican-lean-inspect calc(960ms * var(--pelican-tempo, 1))
+    cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.pelican-rig[data-cue="file_search"] .pelican-pupils {
+  animation: pelican-scan-fast calc(960ms * var(--pelican-tempo, 1)) ease-in-out 1;
+}
+.pelican-rig[data-cue="file_search"] .pelican-fx-lens {
+  animation: pelican-fx-pop 760ms cubic-bezier(0.22, 1, 0.36, 1) 60ms 1;
+}
+
+.pelican-rig[data-cue="web_search"] .pelican-actor {
+  animation: pelican-look-sky calc(960ms * var(--pelican-tempo, 1)) cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.pelican-rig[data-cue="web_search"] .pelican-pupils {
+  transform: translate(2px, -1.6px);
+}
+.pelican-rig[data-cue="web_search"] .pelican-fx-web {
+  animation: pelican-fx-12fps 820ms steps(6, end) 80ms 1;
+}
+
+.pelican-rig[data-cue="file_change"] .pelican-actor {
+  animation: pelican-peck-code calc(920ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="file_change"] .pelican-eyelids {
+  transform: translateY(1.2px);
+}
+.pelican-rig[data-cue="file_change"] .pelican-fx-diff {
+  animation: pelican-fx-12fps 800ms steps(5, end) 90ms 1;
+}
+
+.pelican-rig[data-cue="command_execution"] .pelican-actor {
+  animation: pelican-term-watch calc(960ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="command_execution"] .pelican-fx-term {
+  animation: pelican-fx-12fps 820ms steps(5, end) 80ms 1;
+}
+
+.pelican-rig[data-cue="reasoning"] .pelican-actor {
+  animation: pelican-think-tap calc(1200ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="reasoning"] .pelican-pupils {
+  animation: pelican-scan-fast calc(1200ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="reasoning"] .pelican-ring {
+  animation: pelican-ring-tap calc(1200ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="reasoning"] .pelican-fx-q {
+  animation: pelican-fx-12fps 960ms steps(5, end) 100ms 1;
+}
+
+.pelican-rig[data-cue="subagent"] .pelican-actor {
+  animation: pelican-call-out calc(1050ms * var(--pelican-tempo, 1)) cubic-bezier(0.22, 1, 0.36, 1)
+    1;
+}
+.pelican-rig[data-cue="subagent"] .pelican-pouch {
+  animation: pelican-squawk-once calc(1050ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="subagent"] .pelican-fx-radio {
+  animation: pelican-fx-12fps 880ms steps(6, end) 140ms 1;
+}
+
+.pelican-rig[data-cue="compaction"] .pelican-actor {
+  animation: pelican-compact-body calc(1150ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="compaction"] .pelican-pouch {
+  animation: pelican-compact-pouch calc(1150ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="compaction"] .pelican-fx-zip {
+  animation: pelican-zip-suck 720ms ease 80ms 1;
+}
+
+.pelican-rig[data-cue="streaming"] .pelican-actor {
+  animation: pelican-speak-pop calc(920ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="streaming"] .pelican-pouch {
+  animation: pelican-speak-jaw calc(920ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="streaming"] .pelican-fx-talk {
+  animation: pelican-fx-12fps 760ms steps(5, end) 100ms 1;
+}
+
+.pelican-rig[data-cue="relay"] .pelican-ring {
+  animation: pelican-ring-pop calc(1200ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="relay"] .pelican-actor {
+  animation: pelican-relay-burst calc(1200ms * var(--pelican-tempo, 1))
+    cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.pelican-rig[data-cue="relay"] .pelican-pouch {
+  animation: pelican-relay-gulp calc(1200ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="relay"] .pelican-tufts {
+  animation: pelican-tuft-whip calc(1200ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="relay"] .pelican-eyelids {
+  animation: pelican-wide-then-deadpan calc(1200ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="relay"] .pelican-shadow {
+  animation: pelican-shadow-pop calc(1200ms * var(--pelican-tempo, 1)) ease 1;
+}
+.pelican-rig[data-cue="relay"] .pelican-fx-code {
+  animation: pelican-zip-suck 560ms ease 110ms 1;
+}
+.pelican-rig[data-cue="relay"] .pelican-fx-bang {
+  animation: pelican-fx-12fps 820ms steps(5, end) 160ms 1;
+}
+
+.pelican-rig[data-cue="approval"] .pelican-ring {
+  animation: pelican-ring-knock 760ms ease 1;
+}
+.pelican-rig[data-cue="approval"] .pelican-actor {
+  animation: pelican-approve-pop 860ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.pelican-rig[data-cue="approval"] .pelican-eyelids {
+  transform: translateY(-4.5px);
+}
+.pelican-rig[data-cue="approval"] .pelican-pouch {
+  transform: rotate(7deg);
+}
+.pelican-rig[data-cue="approval"] .pelican-fx-knock {
+  animation: pelican-knock-flash 540ms steps(4, end) 160ms 1;
+}
+.pelican-rig[data-cue="approval"] .pelican-fx-slip {
+  animation: pelican-prop-hold 260ms ease 180ms forwards;
+}
+.pelican-rig[data-cue="approval"] .pelican-shadow {
+  opacity: 0.3;
+}
+
+.pelican-rig[data-cue="input"] .pelican-actor {
+  animation: pelican-input-tilt 840ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.pelican-rig[data-cue="input"] .pelican-eyelids {
+  transform: translateY(-4px);
+}
+.pelican-rig[data-cue="input"] .pelican-fx-input {
+  animation: pelican-prop-hold 260ms ease 160ms forwards;
+}
+
+.pelican-rig[data-cue="error"] .pelican-actor {
+  animation: pelican-error-slump 1230ms ease forwards;
+}
+.pelican-rig[data-cue="error"] .pelican-eyelids {
+  transform: translateY(2.2px) rotate(5deg);
+}
+.pelican-rig[data-cue="error"] .pelican-fx-sweat {
+  animation: pelican-prop-hold 360ms ease 100ms forwards;
+}
+.pelican-rig[data-cue="error"] .pelican-fx-feather {
+  animation: pelican-feather-fall 1050ms ease-out 180ms forwards;
+}
+
+.pelican-rig[data-cue="winner"] .pelican-ring {
+  animation: pelican-trampoline-ring 1450ms ease 1;
+}
+.pelican-rig[data-cue="winner"] .pelican-body-clipped {
+  animation: pelican-hide-jump 1450ms linear 1;
+}
+.pelican-rig[data-cue="winner"] .pelican-actor {
+  animation: pelican-winner-jump 1450ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.pelican-rig[data-cue="winner"] .pelican-wings {
+  animation: pelican-wings-spread 1450ms ease 1;
+}
+.pelican-rig[data-cue="winner"] .pelican-pouch {
+  animation: pelican-pouch-trophy 1450ms ease 1;
+}
+.pelican-rig[data-cue="winner"] .pelican-eyelids {
+  animation: pelican-winner-eyes 1450ms ease 1;
+}
+.pelican-rig[data-cue="winner"] .pelican-shadow {
+  animation: pelican-shadow-pop 1450ms ease 1;
+}
+.pelican-rig[data-cue="winner"] .pelican-fx-stars {
+  animation: pelican-fx-12fps 960ms steps(6, end) 220ms 1;
+}
+.pelican-rig[data-cue="winner"] .pelican-fx-puff {
+  animation: pelican-puff-out 440ms steps(4, end) 1020ms 1;
+}
+
+.pelican-rig[data-cue="accent_cycle"] .pelican-actor {
+  animation: pelican-accent-tilt 520ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.pelican-rig[data-cue="accent_cycle"] .pelican-tufts {
+  animation: pelican-tuft-whip 520ms ease 1;
+}
+
+.pelican-rig[data-cue="poke1"] .pelican-actor {
+  animation: pelican-poke-angry 780ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.pelican-rig[data-cue="poke1"] .pelican-pouch {
+  animation: pelican-squawk-once 780ms ease 1;
+}
+.pelican-rig[data-cue="poke1"] .pelican-fx-anger {
+  animation: pelican-fx-12fps 700ms steps(5, end) 80ms 1;
+}
+
+.pelican-rig[data-cue="poke3"] .pelican-actor {
+  animation: pelican-hide-peek 1420ms ease 1;
+}
+
+.pelican-rig[data-cue="poke5"] .pelican-actor {
+  animation: pelican-fish-actor 1350ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.pelican-rig[data-cue="poke5"] .pelican-pouch {
+  animation: pelican-fish-beak 1350ms ease 1;
+}
+.pelican-rig[data-cue="poke5"] .pelican-fx-fish {
+  animation: pelican-fish-pop 1150ms cubic-bezier(0.22, 1, 0.36, 1) 200ms 1;
+}
+
+@keyframes pelican-lean-inspect {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(1);
+  }
+  38%,
+  74% {
+    transform: translate(3px, -10px) scale(1.16) rotate(2.5deg);
+  }
+}
+@keyframes pelican-scan-fast {
+  0%,
+  100% {
+    transform: translate(0, 0);
+  }
+  26% {
+    transform: translate(-2.2px, -0.5px);
+  }
+  56% {
+    transform: translate(2.4px, -0.5px);
+  }
+  80% {
+    transform: translate(-1px, 0);
+  }
+}
+@keyframes pelican-look-sky {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(1);
+  }
+  40%,
+  75% {
+    transform: translate(2px, -10px) scale(1.16) rotate(-5.5deg);
+  }
+}
+@keyframes pelican-peck-code {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(1);
+  }
+  24% {
+    transform: translate(2px, -10px) scale(1.18) rotate(-4deg);
+  }
+  40% {
+    transform: translate(5px, -6px) scale(1.18) rotate(7deg);
+  }
+  58% {
+    transform: translate(2px, -10px) scale(1.18) rotate(-3deg);
+  }
+  74% {
+    transform: translate(5px, -6px) scale(1.18) rotate(7deg);
+  }
+}
+@keyframes pelican-term-watch {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(1);
+  }
+  34%,
+  76% {
+    transform: translate(1px, -10px) scale(1.18) rotate(-2.5deg);
+  }
+}
+@keyframes pelican-think-tap {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  28% {
+    transform: rotate(-6deg);
+  }
+  56% {
+    transform: rotate(4.5deg) translateX(2px);
+  }
+  74% {
+    transform: rotate(-2deg);
+  }
+}
+@keyframes pelican-ring-tap {
+  0%,
+  50%,
+  72%,
+  100% {
+    transform: scale(1);
+  }
+  58% {
+    transform: scale(1.03, 0.98) translateX(1.5px);
+  }
+}
+@keyframes pelican-call-out {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(1);
+  }
+  18% {
+    transform: translate(0, 5px) scale(1.06, 0.92);
+  }
+  46%,
+  72% {
+    transform: translate(2px, -15px) scale(1.26) rotate(-8deg);
+  }
+}
+@keyframes pelican-squawk-once {
+  0%,
+  18%,
+  85%,
+  100% {
+    transform: rotate(0deg);
+  }
+  44%,
+  66% {
+    transform: rotate(21deg);
+  }
+}
+@keyframes pelican-compact-body {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(1);
+  }
+  30% {
+    transform: translate(0, -4px) scale(1.06, 1.04);
+  }
+  62% {
+    transform: translate(0, 6px) scale(1.12, 0.86);
+  }
+  82% {
+    transform: translate(0, -2px) scale(0.98, 1.03);
+  }
+}
+@keyframes pelican-compact-pouch {
+  0%,
+  100% {
+    transform: rotate(0deg) scale(1);
+  }
+  26% {
+    transform: rotate(18deg) scale(1.06);
+  }
+  56% {
+    transform: rotate(2deg) scale(1.24, 1.2);
+  }
+  76% {
+    transform: rotate(0deg) scale(0.92, 0.88);
+  }
+}
+@keyframes pelican-zip-suck {
+  0% {
+    opacity: 0;
+    transform: translate(24px, -14px) scale(0.8);
+  }
+  30% {
+    opacity: 1;
+    transform: translate(11px, -7px) scale(1.04);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-8px, 6px) scale(0.25);
+  }
+}
+@keyframes pelican-speak-pop {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(1);
+  }
+  26%,
+  70% {
+    transform: translate(2px, -8px) scale(1.14) rotate(-2deg);
+  }
+}
+@keyframes pelican-speak-jaw {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  24% {
+    transform: rotate(14deg);
+  }
+  44% {
+    transform: rotate(3deg);
+  }
+  64% {
+    transform: rotate(15deg);
+  }
+  82% {
+    transform: rotate(2deg);
+  }
+}
+@keyframes pelican-ring-pop {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  12% {
+    transform: scale(1.07, 0.91);
+  }
+  28% {
+    transform: scale(0.96, 1.05);
+  }
+}
+@keyframes pelican-relay-burst {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(1);
+  }
+  11% {
+    transform: translate(0, 7px) scale(1.08, 0.88);
+  }
+  28% {
+    transform: translate(2px, -17px) scale(1.32, 1.36) rotate(-5deg);
+  }
+  68% {
+    transform: translate(2px, -13px) scale(1.25) rotate(0deg);
+  }
+}
+@keyframes pelican-relay-gulp {
+  0%,
+  18%,
+  100% {
+    transform: rotate(0deg) scale(1);
+  }
+  32% {
+    transform: rotate(19deg);
+  }
+  50% {
+    transform: rotate(2deg) scale(1.22, 1.18);
+  }
+}
+@keyframes pelican-tuft-whip {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  28% {
+    transform: rotate(-18deg) scaleY(1.14);
+  }
+  54% {
+    transform: rotate(9deg);
+  }
+}
+@keyframes pelican-wide-then-deadpan {
+  0%,
+  14% {
+    transform: translateY(3.5px);
+  }
+  24%,
+  44% {
+    transform: translateY(-4.6px);
+  }
+  58%,
+  100% {
+    transform: translateY(0);
+  }
+}
+@keyframes pelican-shadow-pop {
+  0%,
+  12%,
+  95%,
+  100% {
+    opacity: 0;
+    transform: scale(0.7);
+  }
+  28%,
+  72% {
+    opacity: 0.35;
+    transform: scale(1.1);
+  }
+}
+@keyframes pelican-approve-pop {
+  0% {
+    transform: translate(0, 0) scale(1);
+  }
+  24% {
+    transform: translate(2px, -15px) scale(1.3) rotate(-5deg);
+  }
+  42% {
+    transform: translate(4px, -11px) scale(1.34) rotate(4deg);
+  }
+  60% {
+    transform: translate(2px, -15px) scale(1.28) rotate(-4deg);
+  }
+  100% {
+    transform: translate(1px, -10px) scale(1.22) rotate(-2deg);
+  }
+}
+@keyframes pelican-input-tilt {
+  0% {
+    transform: translate(0, 0) scale(1);
+  }
+  38% {
+    transform: translate(1px, -13px) scale(1.26) rotate(-9deg);
+  }
+  100% {
+    transform: translate(1px, -9px) scale(1.18) rotate(-6deg);
+  }
+}
+@keyframes pelican-ring-knock {
+  0%,
+  32%,
+  60%,
+  100% {
+    transform: translate(0, 0);
+  }
+  40%,
+  66% {
+    transform: translate(2px, 1px) scale(1.03, 0.97);
+  }
+}
+@keyframes pelican-knock-flash {
+  0%,
+  100% {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+  25%,
+  70% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+  48% {
+    opacity: 0.2;
+    transform: scale(0.7);
+  }
+}
+@keyframes pelican-error-slump {
+  0% {
+    transform: translate(0, 0) rotate(0deg);
+  }
+  100% {
+    transform: translate(-1px, 5px) rotate(6deg) scale(0.96);
+  }
+}
+@keyframes pelican-feather-fall {
+  0% {
+    opacity: 1;
+    transform: translate(0, 0) rotate(0deg);
+  }
+  50% {
+    opacity: 1;
+    transform: translate(-10px, 16px) rotate(-28deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-4px, 38px) rotate(20deg);
+  }
+}
+@keyframes pelican-trampoline-ring {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  11% {
+    transform: scale(1.12, 0.82) translateY(4px);
+  }
+  25% {
+    transform: scale(0.95, 1.07) translateY(-2px);
+  }
+  78% {
+    transform: scale(1.08, 0.9) translateY(2px);
+  }
+}
+@keyframes pelican-hide-jump {
+  0%,
+  12%,
+  75%,
+  100% {
+    opacity: 1;
+  }
+  16%,
+  71% {
+    opacity: 0;
+  }
+}
+@keyframes pelican-winner-jump {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(1);
+  }
+  11% {
+    transform: translate(0, 9px) scale(1.12, 0.84);
+  }
+  30% {
+    transform: translate(0, -23px) scale(1.36, 1.4) rotate(-6deg);
+  }
+  54% {
+    transform: translate(0, -20px) scale(1.36) rotate(3deg);
+  }
+  78% {
+    transform: translate(0, 5px) scale(1.08, 0.9);
+  }
+}
+@keyframes pelican-wings-spread {
+  0%,
+  16%,
+  76%,
+  100% {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+  28%,
+  62% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+@keyframes pelican-pouch-trophy {
+  0%,
+  16%,
+  100% {
+    transform: rotate(0deg) scale(1);
+  }
+  28%,
+  58% {
+    transform: rotate(15deg) scale(1.22, 1.18);
+  }
+}
+@keyframes pelican-winner-eyes {
+  0%,
+  15% {
+    transform: translateY(3px);
+  }
+  24%,
+  64% {
+    transform: translateY(-4.5px);
+  }
+  76%,
+  100% {
+    transform: translateY(0.8px);
+  }
+}
+@keyframes pelican-puff-out {
+  0% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.5);
+  }
+  40% {
+    opacity: 0.9;
+    transform: translate(8px, -4px) scale(1.05);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(14px, -9px) scale(1.2);
+  }
+}
+@keyframes pelican-accent-tilt {
+  0%,
+  100% {
+    transform: rotate(0deg) scale(1);
+  }
+  36% {
+    transform: translateY(-5px) rotate(-9deg) scale(1.14);
+  }
+  68% {
+    transform: translateY(-2px) rotate(4deg) scale(1.06);
+  }
+}
+@keyframes pelican-poke-angry {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  16% {
+    transform: translateY(6px) scale(1.14, 0.84);
+  }
+  42%,
+  76% {
+    transform: translate(2px, -15px) scale(1.3) rotate(-5deg);
+  }
+}
+@keyframes pelican-hide-peek {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  20%,
+  52% {
+    transform: translateY(26px) scale(0.92);
+  }
+  68%,
+  84% {
+    transform: translateY(9px) rotate(-4deg);
+  }
+}
+@keyframes pelican-fish-actor {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(1);
+  }
+  18% {
+    transform: translate(0, 6px) scale(1.08, 0.9);
+  }
+  36%,
+  76% {
+    transform: translate(2px, -14px) scale(1.28) rotate(-4deg);
+  }
+}
+@keyframes pelican-fish-beak {
+  0%,
+  20%,
+  88%,
+  100% {
+    transform: rotate(0deg);
+  }
+  36%,
+  70% {
+    transform: rotate(23deg) scale(1.1);
+  }
+}
+@keyframes pelican-fish-pop {
+  0% {
+    opacity: 0;
+    transform: translate(-10px, 6px) scale(0.3) rotate(-20deg);
+  }
+  28%,
+  75% {
+    opacity: 1;
+    transform: translate(14px, -8px) scale(1.1) rotate(8deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(22px, 8px) scale(0.7) rotate(35deg);
+  }
+}
+@keyframes pelican-fx-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.5) translateY(5px);
+  }
+  28%,
+  78% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.9) translateY(-2px);
+  }
+}
+@keyframes pelican-fx-12fps {
+  0% {
+    opacity: 0;
+    transform: translate(0, 4px) scale(0.5);
+  }
+  20%,
+  78% {
+    opacity: 1;
+    transform: translate(2px, -4px) scale(1.04);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(4px, -8px) scale(0.85);
+  }
+}
+@keyframes pelican-prop-hold {
+  0% {
+    opacity: 0;
+    transform: translate(-4px, 3px) scale(0.6) rotate(-10deg);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(0, 0) scale(1) rotate(0deg);
+  }
+}
+
+/* Cinema 2.5D Virtual Office Stage (event-driven one-shot cues, zero idle GPU) */
+.office-parallax-world {
+  transform-origin: 832px 468px;
+  transition: transform 200ms ease-out;
+}
+.office-seat-actor {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.office-seat-node:hover .office-seat-actor,
+.office-seat-node:focus-visible .office-seat-actor {
+  transform: translateY(-16px) scale(1.07);
+}
+.office-seat-fx {
+  opacity: 0;
+}
+.office-seat-node[data-cue="relay"] .office-seat-actor,
+.office-seat-node[data-cue="subagent"] .office-seat-actor {
+  animation: office-pop 1050ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.office-seat-node[data-cue="approval"] .office-seat-actor,
+.office-seat-node[data-cue="input"] .office-seat-actor {
+  animation: office-knock 860ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.office-seat-node[data-cue="winner"] .office-seat-actor {
+  animation: office-win 1350ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.office-seat-node[data-cue="winner"] .office-fx-stars {
+  animation: office-fx-burst 960ms steps(6, end) 160ms 1;
+}
+.office-seat-node[data-cue="poke1"] .office-seat-actor {
+  animation: office-poke1 760ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.office-seat-node[data-cue="poke1"] .office-fx-anger {
+  animation: office-fx-burst 700ms steps(5, end) 60ms 1;
+}
+.office-seat-node[data-cue="poke3"] .office-seat-actor {
+  animation: office-poke3 1300ms ease 1;
+}
+.office-seat-node[data-cue="poke5"] .office-seat-actor {
+  animation: office-poke5 1250ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.office-seat-node[data-cue="poke5"] .office-fx-fish {
+  animation: office-fish 1050ms ease 160ms 1;
+}
+.office-seat-node[data-cue="file_search"] .office-seat-actor,
+.office-seat-node[data-cue="web_search"] .office-seat-actor,
+.office-seat-node[data-cue="file_change"] .office-seat-actor,
+.office-seat-node[data-cue="command_execution"] .office-seat-actor,
+.office-seat-node[data-cue="reasoning"] .office-seat-actor,
+.office-seat-node[data-cue="compaction"] .office-seat-actor,
+.office-seat-node[data-cue="streaming"] .office-seat-actor {
+  animation: office-tool-nudge 900ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.office-tp-beam {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: office-tp 1350ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+.office-tp-mini {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: office-mini-drop 460ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.office-arc-base {
+  fill: none;
+  stroke-width: 4;
+  stroke-dasharray: 10 10;
+}
+.office-arc-beam {
+  fill: none;
+  stroke-width: 7;
+  stroke-linecap: round;
+  stroke-dasharray: 120 900;
+  animation: office-arc-sweep 760ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+@keyframes office-pop {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+  14% {
+    transform: translateY(10px) scale(1.07, 0.9);
+  }
+  34%,
+  68% {
+    transform: translateY(-34px) scale(1.2) rotate(-3.5deg);
+  }
+}
+@keyframes office-knock {
+  0% {
+    transform: translateY(0) scale(1);
+  }
+  34% {
+    transform: translateY(-24px) scale(1.16) rotate(-4deg);
+  }
+  58% {
+    transform: translateY(-16px) scale(1.2) rotate(3deg);
+  }
+  100% {
+    transform: translateY(-12px) scale(1.12) rotate(-1.5deg);
+  }
+}
+@keyframes office-win {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+  14% {
+    transform: translateY(14px) scale(1.1, 0.86);
+  }
+  34%,
+  58% {
+    transform: translateY(-54px) scale(1.28) rotate(-4deg);
+  }
+}
+@keyframes office-poke1 {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+  18% {
+    transform: translateY(14px) scale(1.12, 0.86);
+  }
+  44%,
+  76% {
+    transform: translateY(-28px) scale(1.18) rotate(-5deg);
+  }
+}
+@keyframes office-poke3 {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  20%,
+  54% {
+    transform: translateY(82px) scale(0.92);
+  }
+  72%,
+  86% {
+    transform: translateY(24px) rotate(-3deg);
+  }
+}
+@keyframes office-poke5 {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+  18% {
+    transform: translateY(12px) scale(1.08, 0.9);
+  }
+  36%,
+  76% {
+    transform: translateY(-26px) scale(1.18) rotate(-3deg);
+  }
+}
+@keyframes office-tool-nudge {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+  38%,
+  72% {
+    transform: translateY(-14px) scale(1.08) rotate(-2deg);
+  }
+}
+@keyframes office-fish {
+  0% {
+    opacity: 0;
+    transform: translate(-20px, 14px) scale(0.3);
+  }
+  30%,
+  76% {
+    opacity: 1;
+    transform: translate(34px, -22px) scale(1.18) rotate(8deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(56px, 22px) scale(0.7) rotate(32deg);
+  }
+}
+@keyframes office-fx-burst {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.6);
+  }
+  24%,
+  78% {
+    opacity: 1;
+    transform: translateY(-10px) scale(1.08);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-20px) scale(0.85);
+  }
+}
+@keyframes office-tp {
+  0% {
+    opacity: 0;
+    transform: scaleY(0.1);
+  }
+  20%,
+  72% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scaleY(0.15);
+  }
+}
+@keyframes office-mini-drop {
+  0% {
+    opacity: 0;
+    transform: translateY(-34px) scale(0.4);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes office-arc-sweep {
+  0% {
+    stroke-dashoffset: 130;
+    opacity: 0.2;
+  }
+  25% {
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: -780;
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .office-parallax-world,
+  .office-seat-actor,
+  .office-seat-checkin,
+  .office-seat-fx,
+  .office-tp-beam,
+  .office-tp-mini,
+  .office-arc-beam {
+    animation: none !important;
+    transition: none !important;
+  }
+  .room-command-enter,
+  .room-desk-checkin {
+    animation: none !important;
+    opacity: 1;
+    transform: none;
+  }
+  .room-ai-edge-crisp,
+  .room-ai-edge-bloom,
+  .room-ai-island-flare,
+  .room-composer-ai-ring,
+  .room-composer-ai-glow,
+  .room-desk-salute,
+  .room-relay-beam::after,
+  .room-relay-lock,
+  .room-winner-sweep::after,
+  .room-composer-pulse::after,
+  .room-msg-arrive {
+    animation: none;
+    opacity: 0;
+  }
+  .room-relay-lock,
+  .room-msg-arrive {
+    opacity: 1;
+  }
+  .pelican-interactive [data-pelican-avatar][data-pelican-cue="idle"],
+  .pelican-rig,
+  .pelican-rig * {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
 }
 
 @utility surface-glass {
@@ -446,6 +1921,31 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     --app-theme-search-match-active-background,
     oklch(0.774202 0.151946 74.331)
   );
+}
+
+/* Read aloud keeps the text's own colour, so it stays legible under find matches on either theme.
+   The tokens carry the theme because a highlight selector cannot take the dark variant. */
+::highlight(t3-read-aloud-block) {
+  background-color: var(--read-aloud-block);
+}
+
+::highlight(t3-read-aloud-word) {
+  background-color: var(--read-aloud-word);
+}
+
+/* Formulas take the read-aloud tint whole; a text highlight through their SVG hides glyphs. */
+[data-read-aloud="block"] {
+  background-color: var(--read-aloud-block);
+}
+[data-read-aloud="word"] {
+  background-color: var(--read-aloud-word);
+}
+
+/* The word a click reads from while a reply is read aloud. */
+::highlight(t3-read-aloud-hover) {
+  text-decoration-line: underline;
+  text-decoration-thickness: 2px;
+  text-decoration-color: var(--read-aloud-word);
 }
 
 @utility dialog-glass {
@@ -1181,6 +2681,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --destructive-foreground: var(--error-foreground);
   --info: var(--color-blue-500);
   --info-foreground: var(--color-blue-700);
+  /* Read aloud: a soft wash on the block being read and a strong one on the spoken word. */
+  --read-aloud-block: color-mix(in srgb, var(--info) 9%, transparent);
+  --read-aloud-word: color-mix(in srgb, var(--info) 32%, transparent);
   /* Messages from a guest link, and the sidebar Request status. */
   --guest: var(--color-fuchsia-500);
   --guest-foreground: var(--color-fuchsia-600);
@@ -1238,6 +2741,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     --border: --alpha(var(--color-white) / 8%);
     --input: --alpha(var(--color-white) / 11%);
     --info-foreground: var(--color-blue-400);
+    --read-aloud-block: color-mix(in srgb, var(--info) 22%, transparent);
+    --read-aloud-word: color-mix(in srgb, var(--info) 55%, transparent);
     --guest-foreground: var(--color-fuchsia-300);
     --success-foreground: var(--color-emerald-400);
     --warning-foreground: var(--color-amber-400);
@@ -2682,4 +4187,43 @@ code {
 
 .messages-timeline-scroll:focus-visible {
   outline: none;
+}
+
+@layer components {
+  .workflow-graph-canvas .react-flow {
+    --xy-background-color: var(--background);
+    --xy-background-pattern-dots-color: color-mix(in srgb, var(--border) 90%, transparent);
+    --xy-edge-stroke: var(--muted-foreground);
+    --xy-edge-stroke-selected: var(--primary);
+    --xy-connectionline-stroke: var(--primary);
+    --xy-controls-button-background-color: var(--card);
+    --xy-controls-button-background-color-hover: var(--muted);
+    --xy-controls-button-color: var(--foreground);
+    --xy-controls-button-color-hover: var(--foreground);
+    --xy-controls-button-border-color: var(--border);
+    --xy-minimap-background-color: var(--card);
+    --xy-minimap-mask-background-color: color-mix(in srgb, var(--background) 72%, transparent);
+    --xy-minimap-node-background-color: var(--muted);
+    --xy-handle-background-color: var(--primary);
+    --xy-handle-border-color: var(--card);
+    --xy-edge-label-background-color: var(--card);
+    --xy-edge-label-color: var(--foreground);
+  }
+
+  .workflow-graph-canvas .react-flow__controls {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    box-shadow: none;
+  }
+
+  .workflow-graph-canvas .react-flow__minimap {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+
+  .workflow-graph-canvas .react-flow__edge.animated path {
+    animation: none;
+  }
 }

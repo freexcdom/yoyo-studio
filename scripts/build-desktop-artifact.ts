@@ -64,10 +64,23 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 const LINUX_ICON_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512] as const;
 const DESKTOP_APP_ID = "com.t3tools.t3code";
+const WINDOWS_DESKTOP_APP_ID = "com.yoyostudio.desktop";
+const WINDOWS_STAGE_PACKAGE_NAME = "yoyo-studio";
 const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
 
 const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
 const BuildArch = Schema.Literals(["arm64", "x64", "universal"]);
+
+// Windows gets its own appId and staged package name so NSIS installs into %LOCALAPPDATA%\Programs\yoyo-studio
+// without altering macOS signing profiles, Linux metainfo, or workspace package names.
+// Runtime user data (~/.t3) and the t3code:// protocol remain shared with official T3 Code.
+export function resolveDesktopAppId(platform: typeof BuildPlatform.Type): string {
+  return platform === "win" ? WINDOWS_DESKTOP_APP_ID : DESKTOP_APP_ID;
+}
+
+export function resolveStagePackageName(platform: typeof BuildPlatform.Type): string {
+  return platform === "win" ? WINDOWS_STAGE_PACKAGE_NAME : "t3code";
+}
 
 const WorkspaceConfig = Schema.Struct({
   catalog: Schema.optional(Schema.Record(Schema.String, Schema.String)),
@@ -2799,8 +2812,8 @@ export function resolvePackageManagerUserAgent(packageManager: string): string {
 
 export function resolveDesktopProductName(version: string): string {
   return resolveDesktopUpdateChannel(version) === "nightly"
-    ? "T3 Code (Nightly)"
-    : (desktopPackageJson.productName ?? "T3 Code");
+    ? "Yoyo Studio (Nightly)"
+    : (desktopPackageJson.productName ?? "Yoyo Studio");
 }
 
 export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
@@ -2821,9 +2834,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
 ) {
   const buildConfig: Record<string, unknown> = {
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
-    appId: DESKTOP_APP_ID,
+    appId: resolveDesktopAppId(platform),
     productName: resolveDesktopProductName(version),
-    artifactName: "T3-Code-${version}-${arch}.${ext}",
+    artifactName: "Yoyo-Studio-${version}-${arch}.${ext}",
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     files: [
       ...DESKTOP_FILE_EXCLUSIONS,
@@ -2877,23 +2890,23 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
         // macOS 26 offers Messages/Mail codes in every text field unless opted out.
         NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac: true,
         NSLocalNetworkUsageDescription:
-          "T3 Code connects to devices on your local network for remote environments and commands run by terminals and coding agents.",
+          "Yoyo Studio connects to devices on your local network for remote environments and commands run by terminals and coding agents.",
         NSCalendarsUsageDescription:
-          "Commands you run in T3 Code may need access to your calendars.",
+          "Commands you run in Yoyo Studio may need access to your calendars.",
         NSCalendarsFullAccessUsageDescription:
-          "Commands you run in T3 Code may need to read and write your calendar events.",
+          "Commands you run in Yoyo Studio may need to read and write your calendar events.",
         NSCalendarsWriteOnlyAccessUsageDescription:
-          "Commands you run in T3 Code may need to add events to your calendars.",
+          "Commands you run in Yoyo Studio may need to add events to your calendars.",
         NSScreenCaptureUsageDescription:
-          "T3 Code captures the active window when you use the window capture shortcut.",
+          "Yoyo Studio captures the active window when you use the window capture shortcut.",
         NSCameraUsageDescription:
-          "T3 Code lets commands run by terminals and coding agents use the camera.",
+          "Yoyo Studio lets commands run by terminals and coding agents use the camera.",
         NSMicrophoneUsageDescription:
-          "T3 Code lets commands run by terminals and coding agents use the microphone.",
+          "Yoyo Studio lets commands run by terminals and coding agents use the microphone.",
         NSAppleEventsUsageDescription:
-          "T3 Code lets commands run by terminals and coding agents control other apps.",
+          "Yoyo Studio lets commands run by terminals and coding agents control other apps.",
         NSSpeechRecognitionUsageDescription:
-          "T3 Code transcribes your dictation on this Mac when you choose Apple Speech.",
+          "Yoyo Studio transcribes your dictation on this Mac when you choose Apple Speech.",
         // macOS lists an app under Default web browser only when it opens web
         // pages as documents as well as http and https links (see protocols).
         CFBundleDocumentTypes: [
@@ -2907,7 +2920,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       },
       protocols: [
         {
-          name: "T3 Code",
+          name: "Yoyo Studio",
           schemes: ["t3code", "t3code-dev"],
         },
         {
@@ -2960,7 +2973,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       maintainer: "T3 Tools <hello@t3.codes>",
       protocols: [
         {
-          name: "T3 Code",
+          name: "Yoyo Studio",
           schemes: ["t3code", "t3code-dev"],
         },
       ],
@@ -2975,7 +2988,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     if (buildConfig.publish) {
       buildConfig.appImage = {
         artifactName:
-          updateChannel === "nightly" ? "T3-Code-Nightly-${arch}.${ext}" : "T3-Code-${arch}.${ext}",
+          updateChannel === "nightly"
+            ? "Yoyo-Studio-Nightly-${arch}.${ext}"
+            : "Yoyo-Studio-${arch}.${ext}",
       };
     }
     buildConfig.deb = {
@@ -3240,25 +3255,34 @@ function collectUnpackedAsarFiles(
 const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(function* (root: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const pendingDirectories = [root];
-  let count = 0;
+  const compileCacheDir = path.resolve(root, "resources", "server-compile-cache");
+  const pendingDirectories: Array<{ readonly dir: string; readonly inCompileCache: boolean }> = [
+    { dir: root, inCompileCache: false },
+  ];
+  let fileCount = 0;
+  let compileCacheFileCount = 0;
 
   while (pendingDirectories.length > 0) {
-    const directory = pendingDirectories.pop();
-    if (directory === undefined) break;
-    const entries = yield* fs.readDirectory(directory);
+    const current = pendingDirectories.pop();
+    if (current === undefined) break;
+    const entries = yield* fs.readDirectory(current.dir);
     for (const entry of entries) {
-      const entryPath = path.join(directory, entry);
+      const entryPath = path.join(current.dir, entry);
       const stat = yield* fs.stat(entryPath);
+      const inCompileCache = current.inCompileCache || path.resolve(entryPath) === compileCacheDir;
       if (stat.type === "Directory") {
-        pendingDirectories.push(entryPath);
+        pendingDirectories.push({ dir: entryPath, inCompileCache });
       } else if (stat.type === "File") {
-        count += 1;
+        if (inCompileCache) {
+          compileCacheFileCount += 1;
+        } else {
+          fileCount += 1;
+        }
       }
     }
   }
 
-  return count;
+  return { fileCount, compileCacheFileCount } as const;
 });
 
 export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
@@ -3568,7 +3592,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
     }
   }
 
-  const fileCount = yield* countPayloadFiles(packagedAppDir);
+  const { fileCount, compileCacheFileCount } = yield* countPayloadFiles(packagedAppDir);
   if (fileCount > fileLimit) {
     return yield* new WindowsPackagedPayloadValidationError({
       reason: "file-limit-exceeded",
@@ -3586,9 +3610,9 @@ export const validateWindowsPackagedPayload = Effect.fn(
   });
 
   yield* Effect.log(
-    `[desktop-artifact] Validated Windows payload (${String(fileCount)} files, ${String(unpackedFiles.length)} sidecar natives).`,
+    `[desktop-artifact] Validated Windows payload (${String(fileCount)} files, ${String(compileCacheFileCount)} compile-cache files, ${String(unpackedFiles.length)} sidecar natives).`,
   );
-  return { packagedAppDir, fileCount, unpackedFiles } as const;
+  return { packagedAppDir, fileCount, compileCacheFileCount, unpackedFiles } as const;
 });
 
 export class MacPackagedAppMissingError extends Schema.TaggedError<MacPackagedAppMissingError>()(
@@ -3958,7 +3982,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       ? path.join(stageAppDir, WINDOWS_SERVER_RESOURCE_SOURCE_DIR, WINDOWS_SERVER_ASAR_RESOURCE)
       : undefined;
   const stagePackageJson: StagePackageJson = {
-    name: "t3code",
+    name: resolveStagePackageName(options.platform),
     version: appVersion,
     buildVersion: appVersion,
     t3codeCommitHash: commitHash,
@@ -3967,7 +3991,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     private: true,
     packageManager: rootPackageJson.packageManager,
     description:
-      "T3 Code is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely.",
+      "Yoyo Studio is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely.",
     license: "MIT",
     homepage: "https://t3.codes",
     author: "T3 Tools",
@@ -4295,7 +4319,7 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
     Flag.optional,
   ),
 }).pipe(
-  Command.withDescription("Build a desktop artifact for T3 Code."),
+  Command.withDescription("Build a desktop artifact for Yoyo Studio."),
   Command.withHandler((input) => Effect.flatMap(resolveBuildOptions(input), buildDesktopArtifact)),
 );
 

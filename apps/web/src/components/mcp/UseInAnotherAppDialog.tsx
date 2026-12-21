@@ -37,7 +37,8 @@ import {
   useCopyToClipboard,
   writeTextToClipboard,
 } from "~/hooks/useCopyToClipboard";
-import { useNowSecond } from "~/hooks/useNowSecond";
+import { useDeadlinePassed } from "~/hooks/useDeadline";
+import { useVisibleSecond } from "~/hooks/useNowSecond";
 import { readLocalApi } from "~/localApi";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import {
@@ -798,8 +799,9 @@ function ApprovalCode({
   const m = useMessages();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const now = useNowSecond();
-  const live = code !== null && now < code.expiresAt;
+  const expired = useDeadlinePassed(code?.expiresAt ?? null);
+  const live = code !== null && !expired;
+  const [now, observeExpiry] = useVisibleSecond(live);
   const mint = async () => {
     setPending(true);
     setError(null);
@@ -836,7 +838,7 @@ function ApprovalCode({
         live ? (
           <>
             <CopyRow label={gt("Code", { $context: "approval code" })} value={code.credential} />
-            <p className="text-xs text-muted-foreground">
+            <p ref={observeExpiry} className="text-xs text-muted-foreground">
               {gt("Expires {time} · one use", {
                 time: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`,
               })}

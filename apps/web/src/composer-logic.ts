@@ -27,7 +27,7 @@ import {
 
 export type ComposerTriggerKind = "path" | "pull-request" | "slash-command" | "skill";
 export type ComposerSlashCommand = "model" | "side" | "btw" | "clear";
-export type ComposerSubmissionIntent = "foreground" | "background" | "alternate";
+export type ComposerSubmissionIntent = "foreground" | "background" | "next" | "alternate";
 
 export interface ComposerTrigger {
   kind: ComposerTriggerKind;
@@ -85,6 +85,7 @@ export function composerSubmissionIntentForKey(input: {
     context: {
       ...input.context,
       composerFocus: true,
+      editableFocus: true,
       draftThreadRoute: input.isDraftThread,
       turnRunning: input.isRunning === true,
       composerRequiresModifier: composerRequiresModifier(input.sendShortcut, input.prompt ?? ""),
@@ -93,7 +94,16 @@ export function composerSubmissionIntentForKey(input: {
   if (command === "composer.sendAlternate" && input.isRunning) return "alternate";
   if (command === "composer.sendBackground" && input.isDraftThread) return "background";
   if (command === "composer.sendAndNewThread" && !input.isDraftThread) return "background";
-  if (command !== null || event.key !== "Enter" || event.shiftKey || event.altKey) return null;
+  if (command === "composer.sendAndNextThread" && !input.isDraftThread) return "next";
+  // `useChatShortcuts` consumes `thread.steerQueuedMessage` whenever a queued message exists,
+  // so reaching here means the queue is empty.
+  if (
+    (command !== null && command !== "thread.steerQueuedMessage") ||
+    event.key !== "Enter" ||
+    event.shiftKey ||
+    event.altKey
+  )
+    return null;
   if (
     composerRequiresModifier(input.sendShortcut, input.prompt ?? "") &&
     !event.metaKey &&
@@ -136,20 +146,7 @@ export function expandCollapsedComposerCursor(
   let expandedCursor = 0;
 
   for (const segment of segments) {
-    if (
-      segment.type === "mention" ||
-      segment.type === "citation" ||
-      segment.type === "context-reference"
-    ) {
-      const expandedLength = segment.source.length;
-      if (remaining <= 1) {
-        return expandedCursor + (remaining === 0 ? 0 : expandedLength);
-      }
-      remaining -= 1;
-      expandedCursor += expandedLength;
-      continue;
-    }
-    if (segment.type === "skill" || segment.type === "model") {
+    if (segment.type !== "text") {
       const expandedLength = segment.source.length;
       if (remaining <= 1) {
         return expandedCursor + (remaining === 0 ? 0 : expandedLength);
@@ -219,23 +216,7 @@ export function collapseExpandedComposerCursor(
   let collapsedCursor = 0;
 
   for (const segment of segments) {
-    if (
-      segment.type === "mention" ||
-      segment.type === "citation" ||
-      segment.type === "context-reference"
-    ) {
-      const expandedLength = segment.source.length;
-      if (remaining === 0) {
-        return collapsedCursor;
-      }
-      if (remaining <= expandedLength) {
-        return collapsedCursor + 1;
-      }
-      remaining -= expandedLength;
-      collapsedCursor += 1;
-      continue;
-    }
-    if (segment.type === "skill" || segment.type === "model") {
+    if (segment.type !== "text") {
       const expandedLength = segment.source.length;
       if (remaining === 0) {
         return collapsedCursor;

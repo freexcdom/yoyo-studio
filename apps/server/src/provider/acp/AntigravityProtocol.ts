@@ -513,7 +513,30 @@ export function normalizeAntigravityToolCall(
   if (cwd !== undefined) data.cwd = cwd;
   if (imagePath !== undefined) data.imagePath = imagePath;
   if (kind === "edit") {
-    const content = Array.isArray(data.content) ? data.content : [];
+    const failed = toolCall.status === "failed";
+    const rawContent = Array.isArray(data.content) ? data.content : [];
+    if (failed && (!Array.isArray(data.locations) || data.locations.length === 0)) {
+      const diffPaths = rawContent.flatMap((entry) =>
+        Predicate.isObject(entry) &&
+        entry.type === "diff" &&
+        typeof entry.path === "string" &&
+        entry.path.trim().length > 0
+          ? [{ path: entry.path.trim() }]
+          : [],
+      );
+      if (diffPaths.length > 0) data.locations = diffPaths;
+    }
+    // A failed edit changed nothing; drop any diff or omitted marker (including pre-approval
+    // previews merged from earlier frames) so the tool's error text is never hidden.
+    const content = rawContent.filter(
+      (entry) =>
+        !failed ||
+        !(
+          Predicate.isObject(entry) &&
+          (entry.type === "diff" ||
+            (Predicate.isObject(entry.patch) && entry.patch.format === "omitted"))
+        ),
+    );
     // Full-access edits report only a path; without a hunk the checkpoint diff is the review.
     data.content = content.some((entry) => Predicate.isObject(entry) && entry.type === "diff")
       ? withAntigravityEditPatches(
@@ -521,7 +544,9 @@ export function normalizeAntigravityToolCall(
           data,
           toolCall.status === "pending" ? readPreEditFile : undefined,
         )
-      : [...content, { type: "diff", patch: { format: "omitted" } }];
+      : failed
+        ? content
+        : [...content, { type: "diff", patch: { format: "omitted" } }];
   }
   if (kind === "execute") {
     data.item = {

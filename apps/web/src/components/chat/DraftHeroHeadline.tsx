@@ -29,6 +29,8 @@ import {
 } from "~/sidebarProjectGrouping";
 import { useProjects } from "~/state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
+import { ProjectArchiveButton } from "../ProjectArchiveButton";
+import { ProjectRowActions } from "../ProjectComboboxRow";
 import { ProjectEnvironmentBadge } from "../ProjectEnvironmentBadge";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { isProjectPinShortcut, ProjectPinButton } from "../ProjectPinButton";
@@ -47,6 +49,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { InlineButton } from "../ui/button";
 import { DraftProjectName } from "./DraftProjectName";
 import { DraftHeroProjectHeading } from "./DraftHeroProjectHeading";
+import { DraftStudioSummaryCard } from "./DraftStudioSummaryCard";
 import { TriageDraftHero } from "./TriageDraftHero";
 
 const ADD_PROJECT_VALUE = "add-project";
@@ -88,7 +91,7 @@ export function DraftHeroHeadline({
   const [pickerQuery, setPickerQuery] = useState("");
   const pickerFilter = useComboboxFilter();
   const highlightedPickerValueRef = useRef<string | null>(null);
-  const { canPinProjectGroup, toggleProjectGroupPin } = useProjectPin();
+  const { canPinProjectGroup, toggleProjectGroupPin, archiveProjectGroup } = useProjectPin();
 
   const environmentLabelById = new Map(
     environments.map((environment) => [environment.environmentId, environment.label] as const),
@@ -290,11 +293,21 @@ export function DraftHeroHeadline({
                   <TooltipPopup side="top">{item.label}</TooltipPopup>
                 </Tooltip>
                 {entry && canPinProjectGroup(entry.group) ? (
-                  <ProjectPinButton
-                    name={entry.group.displayName}
-                    pinned={entry.group.pinned}
-                    shortcutLabel={shortcutLabelForCommand(keybindings, "thread.pin")}
-                    onToggle={() => toggleProjectGroupPin(entry.group)}
+                  <ProjectRowActions
+                    archive={
+                      <ProjectArchiveButton
+                        name={entry.group.displayName}
+                        onArchive={() => void archiveProjectGroup(entry.group)}
+                      />
+                    }
+                    pin={
+                      <ProjectPinButton
+                        name={entry.group.displayName}
+                        pinned={entry.group.pinned}
+                        shortcutLabel={shortcutLabelForCommand(keybindings, "thread.pin")}
+                        onToggle={() => toggleProjectGroupPin(entry.group)}
+                      />
+                    }
                   />
                 ) : null}
                 {entry && showProjectEnvironments ? (
@@ -381,6 +394,7 @@ export function DraftHeroHeadline({
           {isScratchDraft ? projectSelector : orStartWithoutProject}
         </p>
       )}
+      <DraftStudioSummaryCard />
     </div>
   );
 }

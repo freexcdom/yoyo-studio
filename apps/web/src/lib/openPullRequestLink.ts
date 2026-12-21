@@ -2,7 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { parsePullRequestAnchor } from "@t3tools/shared/pullRequestAnchor";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { type MouseEvent } from "react";
 import { msg } from "gt-react";
 
@@ -17,6 +17,10 @@ import { canOpenLinksInApp } from "../browser/browserLinkTarget";
 import { useOpenLink } from "../browser/useOpenLink";
 import { useClientSettings } from "../hooks/useSettings";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
+import {
+  isLatchedStandaloneRoomsWindow,
+  isStandaloneRoomsLocation,
+} from "../components/rooms/roomsEntrance";
 import { m } from "../i18n/messages";
 import { PULL_REQUESTS_PANEL_REF, useRightPanelStore } from "../rightPanelStore";
 import {
@@ -86,6 +90,7 @@ export function useOpenChangeRequestLink(
   onCommitUnavailable?: () => void,
 ) => boolean {
   const navigate = useNavigate();
+  const router = useRouter({ warn: false });
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const openInApp = useClientSettings((settings) => settings.pullRequestLinksOpenInApp);
   const ignoreWhitespace = useClientSettings((settings) => settings.diffIgnoreWhitespace);
@@ -100,6 +105,16 @@ export function useOpenChangeRequestLink(
     const resolvedThreadRef = targetThreadRef ?? threadRef;
     const resolvedPanelRef = panelRef ?? resolvedThreadRef;
     const openPullRequest = () => {
+      const location = router?.state.location;
+      const isStandaloneRooms =
+        isLatchedStandaloneRoomsWindow() ||
+        (location !== undefined && isStandaloneRoomsLocation(location.pathname, location.search));
+      if (
+        isStandaloneRooms &&
+        (resolvedPanelRef === undefined || resolvedPanelRef === PULL_REQUESTS_PANEL_REF)
+      ) {
+        return false;
+      }
       const target = pullRequestLinkPanelTarget({
         url: targetUrl,
         environmentId: resolvedThreadRef?.environmentId ?? targetEnvironmentId,

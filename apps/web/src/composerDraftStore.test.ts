@@ -1,3 +1,4 @@
+import { pastedSecretReference } from "@t3tools/client-runtime/secret-request";
 import { PrimaryConnectionTarget } from "@t3tools/client-runtime/connection";
 import { createEnvironmentThreadShellAtoms } from "@t3tools/client-runtime/state/threads";
 import {
@@ -285,6 +286,40 @@ describe("composerDraftStore addImages", () => {
     const draft = draftFor(threadId, TEST_ENVIRONMENT_ID);
     expect(draft?.images.map((image) => image.id)).toEqual(["img-a", "img-c"]);
     expect(revokeSpy).toHaveBeenCalledWith("blob:b");
+  });
+
+  it("replaces an edited image's bytes in place and drops its stale persisted copy", () => {
+    const store = useComposerDraftStore.getState();
+    const first = makeImage({ id: "first", previewUrl: "blob:first" });
+    const second = makeImage({ id: "second", previewUrl: "blob:second", sizeBytes: 6 });
+    store.addImages(threadRef, [first, second]);
+    const threadKey = threadKeyFor(threadId, TEST_ENVIRONMENT_ID);
+    useComposerDraftStore.setState((state) => ({
+      draftsByThreadKey: {
+        ...state.draftsByThreadKey,
+        [threadKey]: {
+          ...state.draftsByThreadKey[threadKey]!,
+          persistedAttachments: [first, second].map(({ id, name, mimeType, sizeBytes }) => ({
+            id,
+            name,
+            mimeType,
+            sizeBytes,
+            dataUrl: `data:${mimeType};base64,AA==`,
+          })),
+        },
+      },
+    }));
+    const edited = new File([new Uint8Array(12).fill(3)], "second.png", { type: "image/png" });
+
+    expect(store.replaceImageFile(threadRef, "second", edited)).toBe(true);
+
+    const draft = store.getComposerDraft(threadRef);
+    expect(draft?.images.map((image) => image.id)).toEqual(["first", "second"]);
+    expect(draft?.images[1]).toMatchObject({ file: edited, sizeBytes: 12 });
+    expect(draft?.images[1]?.previewUrl).not.toBe("blob:second");
+    expect(draft?.persistedAttachments.map((attachment) => attachment.id)).toEqual(["first"]);
+    expect(revokeSpy).toHaveBeenCalledWith("blob:second");
+    expect(store.replaceImageFile(threadRef, "missing", edited)).toBe(false);
   });
 });
 
@@ -923,6 +958,22 @@ describe("composerDraftStore project draft thread mapping", () => {
     expect(store.getDraftThreadByProjectRef(projectRef)).toBeNull();
     expect(store.getDraftThreadByProjectRef(otherProjectRef)?.draftId).toBe(draftId);
     expect(store.getComposerDraft(draftId)?.prompt).toBe("keep this prompt");
+  });
+
+  it("keeps a saved key on its original machine while allowing another local project", () => {
+    const store = useComposerDraftStore.getState();
+    const prompt = pastedSecretReference("API_KEY", `/state/secrets/files/${"a".repeat(32)}`);
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
+    store.setPrompt(draftId, prompt);
+
+    store.setDraftThreadContext(draftId, { projectRef: remoteProjectRef });
+    store.setProjectDraftThreadId(remoteProjectRef, draftId, { threadId });
+    expect(store.getDraftSessionByProjectRef(remoteProjectRef)).toBeNull();
+    expect(store.getDraftSessionByProjectRef(projectRef)?.draftId).toBe(draftId);
+
+    store.setDraftThreadContext(draftId, { projectRef: otherProjectRef });
+    expect(store.getDraftSessionByProjectRef(otherProjectRef)?.draftId).toBe(draftId);
+    expect(store.getComposerDraft(draftId)?.prompt).toBe(prompt);
   });
 
   it("rotates a failed bootstrap thread id without losing its draft", () => {
@@ -2967,5 +3018,30 @@ describe("composerDraftStore checkout pull request", () => {
       vi.useRealTimers();
       resetComposerDraftStore();
     }
+  });
+
+  it("keeps stable empty draft field references when clearing composer content", () => {
+    const ref = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("thread-empty-ref-stability"));
+
+    store().setRuntimeMode(ref, "approval-required");
+    const initial = store().getComposerDraft(ref);
+    expect(initial).not.toBeNull();
+
+    store().setPrompt(ref, "hello");
+    store().clearComposerContent(ref);
+    const cleared = store().getComposerDraft(ref);
+    expect(cleared).not.toBeNull();
+
+    expect(cleared!.prompt).toBe("");
+    expect(cleared!.images).toBe(initial!.images);
+    expect(cleared!.files).toBe(initial!.files);
+    expect(cleared!.nonPersistedImageIds).toBe(initial!.nonPersistedImageIds);
+    expect(cleared!.persistedAttachments).toBe(initial!.persistedAttachments);
+    expect(cleared!.terminalContexts).toBe(initial!.terminalContexts);
+    expect(cleared!.previewAnnotations).toBe(initial!.previewAnnotations);
+    expect(cleared!.reviewComments).toBe(initial!.reviewComments);
+    expect(cleared!.threadContexts).toBe(initial!.threadContexts);
+    expect(cleared!.environmentContexts).toBe(initial!.environmentContexts);
+    expect(cleared!.modelSelectionByProvider).toBe(initial!.modelSelectionByProvider);
   });
 });

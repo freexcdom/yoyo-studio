@@ -95,6 +95,7 @@ import {
 } from "@t3tools/shared/claudeCompaction";
 import {
   type AgentFeedbackMode,
+  type ComputeMode,
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ClaudeSettings,
@@ -103,6 +104,7 @@ import {
   isCompactionCommandMessage,
   parseGoalCommand,
   type MessageId,
+  mcpServerVariableRecord,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
@@ -131,9 +133,11 @@ import {
   ProviderDriverKind,
   type ProviderInstanceId,
   type ProviderRequestKind,
+  isNotedUserInputAnswer,
   type ProviderUserInputAnswers,
   type ProviderThreadId,
   type RunId,
+  type ResolvedMcpServer,
   type ThreadId,
   resolveIdleCompaction,
   isDelegatedAppThread,
@@ -225,8 +229,12 @@ import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapsh
 import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+  t3OrchestrationSections,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  buildComputeModeInstructions,
+  buildRuntimeInstructions,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 import {
   mcpToolPresentation,
   normalizeMcpText,
@@ -2471,8 +2479,12 @@ export function makeClaudeQueryOptions(input: {
   readonly environment?: NodeJS.ProcessEnv;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
   readonly agentFeedback?: AgentFeedbackMode;
+  readonly computeMode?: ComputeMode | undefined;
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
+  readonly browserToolsAvailable?: boolean | undefined;
+  readonly t3Subagent?: boolean | undefined;
+  readonly t3LinkedEnvironments?: boolean | undefined;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly disallowedTools?: ReadonlyArray<string>;
@@ -2481,6 +2493,7 @@ export function makeClaudeQueryOptions(input: {
   readonly onUserDialog?: ClaudeQueryOptions["onUserDialog"];
   readonly onElicitation?: ClaudeQueryOptions["onElicitation"];
   readonly onStop?: HookCallback;
+  readonly onUserPromptSubmit?: HookCallback;
   readonly supportedDialogKinds?: ClaudeQueryOptions["supportedDialogKinds"];
   readonly allowDangerouslySkipPermissions?: boolean;
   readonly appendSystemPromptFileText?: string;
@@ -2633,12 +2646,22 @@ export function makeClaudeQueryOptions(input: {
         buildRuntimeInstructions({
           harness: "Claude Code",
           agentFeedback,
+          ...(input.computeMode === undefined ? {} : { computeMode: input.computeMode }),
+          subagent: input.t3Subagent,
           runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
         }) +
-          (input.mcpServers === undefined
+          (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
             ? ""
-            : T3_CODE_ORCHESTRATION_INSTRUCTIONS +
-              CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
+            : (input.t3Subagent === true ||
+              input.t3LinkedEnvironments === false ||
+              input.browserToolsAvailable === false
+                ? `\n\n${t3OrchestrationSections({
+                    browser: input.browserToolsAvailable,
+                    subagent: input.t3Subagent,
+                    linkedEnvironments: input.t3LinkedEnvironments,
+                  }).join("\n\n")}\n`
+                : T3_CODE_ORCHESTRATION_INSTRUCTIONS) +
+              (input.t3Subagent === true ? "" : CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS) +
               CLAUDE_SEND_TO_USER_INSTRUCTIONS +
               (deviceInstructions
                 ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
@@ -2646,13 +2669,16 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions || input.onStop !== undefined
+    ...(deviceInstructions || input.onStop !== undefined || input.onUserPromptSubmit !== undefined
       ? {
           hooks: {
             ...(deviceInstructions
               ? { SubagentStart: [{ hooks: [subagentDeviceInstructions] }] }
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
+            ...(input.onUserPromptSubmit === undefined
+              ? {}
+              : { UserPromptSubmit: [{ hooks: [input.onUserPromptSubmit] }] }),
           },
         }
       : {}),
@@ -2753,6 +2779,7 @@ export const readClaudeLaunchArgSettings = Effect.fn("ClaudeAdapterV2.readLaunch
   },
 );
 
+const CLAUDE_T3_MCP_SERVER = "t3-code";
 export const CLAUDE_T3_MCP_TOOL_WILDCARD = "mcp__t3-code__*";
 
 // Keep in sync with OrchestratorToolkit Tool.Readonly annotations; ClaudeAdapterV2.test.ts checks this.
@@ -2770,6 +2797,7 @@ export const CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__t3-code__t3_preview_list",
   "mcp__t3-code__t3_environment_read",
   "mcp__t3-code__t3_environment_links",
+  "mcp__t3-code__t3_mcp_servers_read",
   "mcp__t3-code__t3_theme_read",
   "mcp__t3-code__html_preview",
   "mcp__t3-code__html_render",
@@ -2790,18 +2818,23 @@ export function claudeMcpQueryOverrides(input: {
 }): {
   readonly allowedTools?: ReadonlyArray<string>;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
+  readonly sdkSettings?: ClaudeSdkSettings;
 } {
   const session = input.mcpSession;
   if (session === undefined) {
     return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
   }
+  const tools = session.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
   const mcpAllowedTools = input.readOnlySandbox
     ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
     : [CLAUDE_T3_MCP_TOOL_WILDCARD];
+  // The user's servers are not pre-approved: full access already skips the
+  // prompt, so an allow rule would only bypass the modes that ask to approve.
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
-      "t3-code": {
+      ...claudeUserMcpServers(tools.servers),
+      [CLAUDE_T3_MCP_SERVER]: {
         type: "http",
         url: session.endpoint,
         headers: {
@@ -2810,7 +2843,63 @@ export function claudeMcpQueryOverrides(input: {
         timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
       },
     },
+    ...(tools.disabledSkills.length === 0
+      ? {}
+      : {
+          // The flag-settings layer outranks the user's and project's
+          // settings files, so an "off" here hides the skill from both the
+          // model and the slash menu whatever those files say.
+          sdkSettings: {
+            skillOverrides: Object.fromEntries(
+              tools.disabledSkills.map((name) => [name, "off" as const]),
+            ),
+          },
+        }),
   };
+}
+
+function claudeUserMcpServers(
+  servers: ReadonlyArray<ResolvedMcpServer>,
+): NonNullable<ClaudeQueryOptions["mcpServers"]> {
+  return Object.fromEntries(
+    servers.map((server) => [
+      server.name,
+      server.transport.type === "stdio"
+        ? {
+            type: "stdio" as const,
+            command: server.transport.command,
+            args: [...server.transport.args],
+            env: mcpServerVariableRecord(server.transport.env),
+          }
+        : claudeHttpMcpServer(server.transport),
+    ]),
+  );
+}
+
+type ClaudeHttpMcpServer = Extract<
+  NonNullable<ClaudeQueryOptions["mcpServers"]>[string],
+  { type: "http" }
+>;
+
+/**
+ * The CLI reads a pre-registered OAuth client from `oauth` (`claude mcp add --client-id` writes
+ * the same shape), though the SDK's config type does not list it yet.
+ */
+function claudeHttpMcpServer(transport: Extract<ResolvedMcpServer["transport"], { type: "http" }>) {
+  const { oauth } = transport;
+  return {
+    type: "http" as const,
+    url: transport.url,
+    headers: mcpServerVariableRecord(transport.headers),
+    ...(oauth === undefined
+      ? {}
+      : {
+          oauth: {
+            clientId: oauth.clientId,
+            ...(oauth.clientSecret?.value ? { clientSecret: oauth.clientSecret.value } : {}),
+          },
+        }),
+  } as ClaudeHttpMcpServer;
 }
 
 function providerSession(input: {
@@ -3803,6 +3892,19 @@ function claudeSdkLaunchArgSettings(settings: ClaudeSdkSettings): ClaudeSdkSetti
     : (claudeSdkBypassSettings(decoded.value) as ClaudeSdkSettings);
 }
 
+/** --settings with the thread's skill switches on top: a skill either one turns off stays off. */
+function withThreadSkillSettings(
+  launch: ClaudeSdkSettings | undefined,
+  thread: ClaudeSdkSettings | undefined,
+): ClaudeSdkSettings | undefined {
+  if (launch === undefined || thread === undefined) return launch ?? thread;
+  return {
+    ...launch,
+    ...thread,
+    skillOverrides: { ...launch.skillOverrides, ...thread.skillOverrides },
+  };
+}
+
 const ClaudePromptCacheTtl = Schema.Literals(["5m", "1h"]);
 const decodeClaudePromptCacheTtl = Schema.decodeUnknownOption(ClaudePromptCacheTtl);
 const decodeClaudeSubagentCacheSettings = Schema.decodeUnknownEffect(
@@ -3865,6 +3967,7 @@ export function claudeEffectiveQueryPolicyKey(
   mcpOverrides: {
     readonly allowedTools?: ReadonlyArray<string>;
     readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
+    readonly sdkSettings?: ClaudeSdkSettings;
   },
   // Folders are fixed when a query starts, so a changed list needs a new one.
   workspace?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["workspace"],
@@ -3878,6 +3981,8 @@ export function claudeEffectiveQueryPolicyKey(
         : { allowedTools: mcpOverrides.allowedTools }),
     }),
     mcpServers: mcpOverrides.mcpServers,
+    // Skill switches load at process start, so a change reopens the query.
+    sdkSettings: mcpOverrides.sdkSettings,
   });
 }
 
@@ -5476,6 +5581,10 @@ interface ClaudeLiveQueryContext {
   readonly launchArgSettings: ClaudeSdkSettings | undefined;
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
+  readonly computeModeHookState: {
+    delivered: ComputeMode | undefined;
+    pending: ComputeMode | undefined;
+  };
   selection: CompiledClaudeModelSelection;
   readonly program: string | undefined;
   readonly startedWithApiModelId: string;
@@ -5695,15 +5804,49 @@ export function claudeSdkUserInputAnswers(
   answers: ProviderUserInputAnswers,
 ): NonNullable<AskUserQuestionInput["answers"]> {
   return Object.fromEntries(
-    Object.entries(answers).map(([question, answer]) => [
-      question,
-      Array.isArray(answer)
-        ? answer.filter((value): value is string => typeof value === "string").join(", ")
-        : typeof answer === "string"
-          ? answer
-          : String(answer ?? ""),
-    ]),
+    Object.entries(answers).map(([question, answer]) => {
+      if (isNotedUserInputAnswer(answer)) {
+        return [question, answer.selectedOptionValues.join(", ")];
+      }
+      return [
+        question,
+        Array.isArray(answer)
+          ? answer.filter((value): value is string => typeof value === "string").join(", ")
+          : typeof answer === "string"
+            ? answer
+            : String(answer ?? ""),
+      ];
+    }),
   );
+}
+
+export function claudeSdkUserInputAnnotations(
+  answers: ProviderUserInputAnswers,
+  questions?: ReadonlyArray<OrchestrationV2UserInputQuestion>,
+): AskUserQuestionInput["annotations"] {
+  const entries: Array<[string, NonNullable<AskUserQuestionInput["annotations"]>[string]]> = [];
+  for (const [question, answer] of Object.entries(answers)) {
+    if (!isNotedUserInputAnswer(answer)) continue;
+    const notes = answer.optionNote.trim();
+    if (notes.length === 0) continue;
+    const matchedQuestion = questions?.find((entry) => entry.id === question);
+    const preview =
+      answer.selectedOptionValues.length === 1
+        ? matchedQuestion?.options.find(
+            (option) =>
+              (option.value ?? option.label) === answer.selectedOptionValues[0] ||
+              option.label === answer.selectedOptionValues[0],
+          )?.preview
+        : undefined;
+    entries.push([
+      question,
+      {
+        notes,
+        ...(preview !== undefined ? { preview } : {}),
+      },
+    ]);
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 function claudeTodoSteps(input: unknown): ReadonlyArray<OrchestrationV2PlanStep> {
@@ -5936,6 +6079,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   adapterOptions: ClaudeAdapterV2Options,
 ) {
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+  const gatewaySignInRequired = (threadId: ThreadId, server: string) =>
+    mcpSessions
+      .read(threadId)
+      .pipe(
+        Effect.flatMap((session) =>
+          session?.gatewaySignInRequired === undefined
+            ? Effect.succeed(false)
+            : session.gatewaySignInRequired(server),
+        ),
+      );
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
@@ -9031,8 +9184,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           liveQuery.checkMcpSignIns = statuses.some((status) => status.status === "pending");
           for (const status of statuses) {
             // Every claude.ai connector the user never connected reports this too.
-            if (status.status !== "needs-auth" || status.scope === "claudeai") continue;
             const key = `${liveQuery.nativeThreadId}\u0000${status.name}`;
+            if (status.status === "connected") announcedMcpSignIns.delete(key);
+            if (status.scope === "claudeai") continue;
+            const needsSignIn =
+              status.status === "needs-auth" ||
+              (status.status === "failed" &&
+                (yield* gatewaySignInRequired(context.input.threadId, status.name)));
+            if (!needsSignIn) continue;
             if (announcedMcpSignIns.has(key)) continue;
             announcedMcpSignIns.add(key);
             const nativeItemId = `mcp-sign-in:${context.providerTurnId}:${status.name}`;
@@ -12878,6 +13037,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ),
             );
             if (!(yield* Deferred.isDone(answers))) yield* cancelWithdrawnRequest(artifacts);
+            const sdkAnnotations = claudeSdkUserInputAnnotations(
+              resolvedAnswers,
+              artifacts.turnItem.type === "user_input_request"
+                ? artifacts.turnItem.questions
+                : undefined,
+            );
             return callbackOptions.signal.aborted
               ? ({
                   behavior: "deny",
@@ -12888,6 +13053,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   updatedInput: {
                     questions: toolInput.questions,
                     answers: claudeSdkUserInputAnswers(resolvedAnswers),
+                    ...(sdkAnnotations !== undefined ? { annotations: sdkAnnotations } : {}),
                   },
                   toolUseID: callbackOptions.toolUseID,
                 } satisfies PermissionResult);
@@ -13483,8 +13649,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.startedWithApiModelId !== compiledSelection.apiModelId &&
             claudeProgramWasReplaced(existing.program, yield* readProgram) &&
             !(yield* liveProcessRunsBackgroundWork(existing));
+          const computeModeChanged =
+            existing !== null &&
+            existing.computeModeHookState.delivered !== turnInput.computeMode &&
+            !(yield* liveProcessRunsBackgroundWork(existing));
           if (
             !startsUpdatedProgram &&
+            !computeModeChanged &&
             !turnInput.resume &&
             existing !== null &&
             existing.nativeThreadId === nativeThreadId &&
@@ -13500,6 +13671,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
           if (
             !startsUpdatedProgram &&
+            !computeModeChanged &&
             !turnInput.resume &&
             existing !== null &&
             existing.nativeThreadId === nativeThreadId &&
@@ -13525,6 +13697,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   }),
                 );
             }
+            existing.computeModeHookState.pending =
+              existing.computeModeHookState.delivered !== turnInput.computeMode
+                ? turnInput.computeMode
+                : undefined;
             return existing;
           }
 
@@ -13581,8 +13757,33 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             turnInput.nativeThreadHasTurns ?? turnInput.providerTurnOrdinal > 1;
           const shouldResume =
             resumeSessionAt !== undefined || openedWithResume || hasPersistedProviderTurn;
+          const sdkSettings = withThreadSkillSettings(
+            launchArgSettings === undefined
+              ? undefined
+              : claudeSdkLaunchArgSettings(launchArgSettings),
+            mcpOverrides.sdkSettings,
+          );
+          const computeModeHookState: ClaudeLiveQueryContext["computeModeHookState"] = {
+            delivered: turnInput.computeMode,
+            pending: undefined,
+          };
+          const onUserPromptSubmit: HookCallback = () => {
+            const mode = computeModeHookState.pending;
+            if (mode === undefined) return Promise.resolve({});
+            const instructions = buildComputeModeInstructions(mode);
+            if (instructions === "") return Promise.resolve({});
+            computeModeHookState.delivered = mode;
+            computeModeHookState.pending = undefined;
+            return Promise.resolve({
+              hookSpecificOutput: {
+                hookEventName: "UserPromptSubmit",
+                additionalContext: instructions,
+              },
+            });
+          };
           const queryOptions = makeClaudeQueryOptions({
             agentFeedback: turnInput.agentFeedback ?? "off",
+            ...(turnInput.computeMode === undefined ? {} : { computeMode: turnInput.computeMode }),
             modelSelection: turnInput.modelSelection,
             modelCatalog: catalog,
             nativeThreadId,
@@ -13598,9 +13799,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             // Delegated threads have no one typing, so they never ask for suggestions.
             promptSuggestions:
               !isDelegatedAppThread(turnInput.appThread) && (yield* promptSuggestionsEnabled),
-            ...(launchArgSettings === undefined
-              ? {}
-              : { sdkSettings: claudeSdkLaunchArgSettings(launchArgSettings) }),
+            ...(sdkSettings === undefined ? {} : { sdkSettings }),
             environment: claudeQueryEnvironment(
               adapterOptions.environment,
               turnInput.appThread,
@@ -13617,6 +13816,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? {}
               : { mcpServers: mcpOverrides.mcpServers }),
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
+            browserToolsAvailable: mcpSession?.browserToolsAvailable,
+            t3Subagent: mcpSession?.subagent,
+            t3LinkedEnvironments: mcpSession?.linkedEnvironments,
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}
@@ -13627,6 +13829,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             onUserDialog,
             onElicitation,
             onStop,
+            onUserPromptSubmit,
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
@@ -13689,6 +13892,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             launchArgSettings,
             query: querySession,
             queryPolicyKey,
+            computeModeHookState,
             selection: compiledSelection,
             program,
             startedWithApiModelId: compiledSelection.apiModelId,
@@ -13758,7 +13962,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     // Recorded frames from older CLIs can omit the list.
                     context.checkMcpSignIns = (message.mcp_servers ?? []).some(
                       (server) =>
-                        (server.status === "pending" || server.status === "needs-auth") &&
+                        (server.status === "pending" ||
+                          server.status === "needs-auth" ||
+                          // A server T3 relays fails when T3 must sign it in again.
+                          server.status === "failed") &&
                         // claude.ai connectors the user never connected need a sign-in too.
                         !server.name.startsWith("claude.ai "),
                     );
@@ -14150,8 +14357,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ),
                   );
             if (userMessage !== null && !turnInput.resume) {
+              const previousLastTurn = querySession.lastTurn;
               yield* attachTurn;
-              yield* offerUserMessage;
+              yield* offerUserMessage.pipe(
+                Effect.onError(() =>
+                  offerCommitted
+                    ? Effect.void
+                    : Effect.gen(function* () {
+                        yield* Ref.update(activeTurn, (current) =>
+                          current === context ? null : current,
+                        );
+                        if (querySession.lastTurn === context) {
+                          querySession.lastTurn = previousLastTurn;
+                        }
+                      }),
+                ),
+              );
               return;
             }
             // Transcript reads suspend replay; hold SDK frames until the buffer is applied to preserve order.
@@ -15033,6 +15254,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               );
               return { authorizationUrl };
             }),
+            reconnect: Effect.fn("ClaudeAdapterV2.mcpSignIn.reconnect")(function* ({
+              providerThread,
+              server,
+            }) {
+              const liveQuery = yield* liveQueryForThread(providerThread);
+              yield* liveQuery.query.reconnectMcpServer(server).pipe(
+                Effect.mapError(
+                  () =>
+                    new ProviderMcpSignInError({
+                      server,
+                      detail: `Signed in, but ${server} didn't reconnect. Restart the agent session to use it.`,
+                    }),
+                ),
+              );
+            }),
             complete: Effect.fn("ClaudeAdapterV2.mcpSignIn.complete")(function* ({
               providerThread,
               server,
@@ -15451,7 +15687,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
     const baseEnvironment = yield* mergeClaudeProcessEnvironment(
-      config,
+      { ...config, enabled },
       environment,
       hostEnvironment,
     );

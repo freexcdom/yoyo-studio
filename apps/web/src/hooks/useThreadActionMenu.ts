@@ -2,6 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { requestCustomSnooze } from "../components/CustomSnoozeDialog";
 import { openGuestShareDialog } from "../components/chat/guestShareDialogState";
+import { openRoleProfileDialog } from "../components/roles/roleProfileDialogState";
 import {
   type AtomCommandResult,
   isAtomCommandInterrupted,
@@ -28,12 +29,14 @@ import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { copyThreadReference } from "../lib/copyThreadReference";
 import { m } from "../i18n/messages";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
+import { openThreadWorkspaceDialog, readCanMoveThreadWorkspace } from "../state/threadWorkspace";
 import { threadEnvironment } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { readEnvironmentScope } from "../state/session";
 import {
   readEnvironmentServerConfigLoaded,
   readEnvironmentSupportsAutoSettleOptOut,
+  readEnvironmentSupportsRoleProfiles,
   readThreadShell,
   useProjects,
 } from "../state/entities";
@@ -135,6 +138,7 @@ export function useThreadActionMenu(input: {
         snooze: configLoaded,
         pinning: configLoaded,
         titleRegeneration: configLoaded,
+        roleProfiles: readEnvironmentSupportsRoleProfiles(threadRef.environmentId),
       };
       const isRegeneratingTitle = thread.titleRegeneration != null;
       const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId);
@@ -154,6 +158,9 @@ export function useThreadActionMenu(input: {
         supports,
         snoozePresets,
         canShareWithGuest,
+        canMoveWorkspace:
+          thread.lineage.relationshipToParent !== "subagent" &&
+          readCanMoveThreadWorkspace(threadRef.environmentId),
         canTurnIntoProject: canTurnThreadIntoProject(threadRef),
       });
       const clicked = await settlePromise(() => api.contextMenu.show(items, position));
@@ -271,8 +278,14 @@ export function useThreadActionMenu(input: {
         case "mark-unread":
           markThreadUnread(threadRef);
           return;
+        case "role-profile":
+          openRoleProfileDialog({ threadRef, threadTitle: thread.title });
+          return;
         case "share-guest":
           openGuestShareDialog(threadRef);
+          return;
+        case "move-workspace":
+          openThreadWorkspaceDialog(threadRef, "project");
           return;
         case "turn-into-project": {
           const result = await turnThreadIntoProject(threadRef);

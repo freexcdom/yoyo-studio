@@ -1,6 +1,7 @@
 import { msg } from "gt-react";
 import { m } from "../i18n/messages";
 import {
+  isAgentTriggeredLatestTurn,
   type EnvironmentThreadShell,
   type PendingSubagentRequest,
   presentThreadShell,
@@ -12,6 +13,7 @@ import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3too
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
+import * as Equal from "effect/Equal";
 import type { AtomRegistry } from "effect/reactivity";
 import {
   CircleAlertIcon,
@@ -23,6 +25,7 @@ import {
 import { getClientSettings, subscribeClientSettings } from "../hooks/useSettings";
 import { isWindowsPlatform } from "../lib/utils";
 import { environmentSummaries } from "../state/presentation";
+import { isRoomTriggeredRun } from "../state/rooms/useRoomsController";
 import { environmentShell } from "../state/shell";
 import { environmentThreadShells } from "../state/threads";
 import {
@@ -57,6 +60,29 @@ interface WatchedEnvironment {
   previous: Map<ThreadId, NotificationState>;
   reconnecting: boolean;
   readonly gate: ReturnType<typeof createThreadNotificationGate<ThreadId>>;
+}
+
+function sameNotificationShell(
+  previous: OrchestrationV2ThreadShell,
+  next: OrchestrationV2ThreadShell,
+): boolean {
+  if (previous === next) return true;
+  const relevant = (key: string) =>
+    key !== "latestVisibleMessage" &&
+    key !== "itemCount" &&
+    key !== "visibleItemCount" &&
+    // Older terminal shells use updatedAt as the completion timestamp.
+    (key !== "updatedAt" ||
+      !(
+        previous.status === next.status &&
+        (next.latestRunCompletedAt !== undefined ||
+          next.status === "running" ||
+          next.status === "waiting")
+      ));
+  for (const key of Object.keys(next) as (keyof OrchestrationV2ThreadShell)[]) {
+    if (relevant(key) && !Equal.equals(previous[key], next[key])) return false;
+  }
+  return Object.keys(previous).every((key) => !relevant(key) || Object.hasOwn(next, key));
 }
 
 /**
@@ -137,12 +163,29 @@ export function startThreadNotifications(
   ) => {
     const { thread, status } = state;
     if (
+      (kind === "completion" || status === "failed") &&
+      isRoomTriggeredRun(environmentId, thread.id, thread.latestRun?.runId)
+    ) {
+      return;
+    }
+    if (
       registry
         .get(environmentThreadShells.hiddenThreadKeysAtom)
         .has(threadKey({ environmentId, threadId: thread.id }))
     )
       return;
-    const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
+    const {
+      notificationMode: mode,
+      inAppNotificationsEnabled,
+      muteAgentTriggeredCompletions,
+    } = getClientSettings();
+    if (
+      kind === "completion" &&
+      muteAgentTriggeredCompletions &&
+      isAgentTriggeredLatestTurn(thread)
+    ) {
+      return;
+    }
     const active = activeThread();
     const title =
       kind === "completion"
@@ -327,11 +370,21 @@ export function startThreadNotifications(
     const unsubscribeShell = registry.subscribe(
       environmentShell.stateValueAtom(environmentId),
       (shell) => {
-        threads =
+        const next =
           shell.status === "live" && Option.isSome(shell.snapshot)
             ? shell.snapshot.value.threads
             : null;
+        const previous = threads;
+        threads = next;
         if (threads !== null) {
+          if (
+            !entry.reconnecting &&
+            previous !== null &&
+            previous.length === threads.length &&
+            threads.every((thread, index) => sameNotificationShell(previous[index]!, thread))
+          ) {
+            return;
+          }
           observeThreads(environmentId, entry, threads);
           return;
         }

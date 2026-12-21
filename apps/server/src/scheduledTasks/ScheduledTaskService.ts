@@ -266,6 +266,13 @@ export class ScheduledTaskService extends Context.Service<
   ScheduledTaskService,
   {
     readonly list: () => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
+    readonly find: (id: ScheduledTaskId) => Effect.Effect<ScheduledTask | null, ScheduledTaskError>;
+    /** Like `find`, but waits out a run in progress so `nextRunAt` reflects its completion. */
+    readonly findSettled: (
+      id: ScheduledTaskId,
+    ) => Effect.Effect<ScheduledTask | null, ScheduledTaskError>;
+    /** Synchronous monotonic revision incremented on every scheduled_tasks mutation. */
+    readonly getRevision?: () => number;
     readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
@@ -525,8 +532,12 @@ export const layer = Layer.effect(
     const changesPubSub = yield* PubSub.sliding<void>(1);
     const dueTasks = DueHint.make();
     const pendingWebhooks = DueHint.make();
+    let revision = 0;
     // Every scheduled_tasks write that can change next_run_at, enabled or run state notifies.
-    const notifyChanged = dueTasks.invalidate.pipe(
+    const notifyChanged = Effect.sync(() => {
+      revision += 1;
+    }).pipe(
+      Effect.andThen(dueTasks.invalidate),
       Effect.andThen(PubSub.publish(changesPubSub, undefined)),
       Effect.asVoid,
     );
@@ -613,6 +624,19 @@ export const layer = Layer.effect(
       if (row === undefined) return null;
       return withPolicy(yield* decodeRow(row, yield* readWebhookOrigin));
     });
+
+    // A run's turn can finish before runTask records it, so wait for the completion write.
+    const findSettled = Effect.fn("ScheduledTaskService.findSettled")(function* (
+      id: ScheduledTaskId,
+    ) {
+      // Subscribe before reading so a write between the read and the wait still wakes it.
+      const subscription = yield* PubSub.subscribe(changesPubSub);
+      while (true) {
+        const task = yield* findTask(id);
+        if (task?.lastRunStatus !== "running") return task;
+        yield* PubSub.take(subscription);
+      }
+    }, Effect.scoped);
 
     const findWebhookCredentials = (id: ScheduledTaskId) =>
       getRows(id).pipe(
@@ -2686,6 +2710,9 @@ export const layer = Layer.effect(
 
     return ScheduledTaskService.of({
       list,
+      find: findTask,
+      findSettled,
+      getRevision: () => revision,
       subscribeList,
       upsert,
       setEnabled,

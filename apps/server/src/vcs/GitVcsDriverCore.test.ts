@@ -11,6 +11,7 @@ import { assert, it, describe } from "@effect/vitest";
 import { afterAll, vi } from "vite-plus/test";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -44,6 +45,7 @@ import {
   type WorktreeSubmodules,
 } from "@t3tools/contracts";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as ServerConfig from "../config.ts";
 import {
   isNonRepositoryGitStderr,
@@ -56,6 +58,14 @@ import { autoPullProjects } from "../serverRuntimeStartup.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import { gitConfigEnv } from "./VcsProcess.ts";
+import {
+  isWorktreeTrashDeletionInFlight,
+  isWorktreeTrashName,
+  readCommittedWorktreeTrash,
+  removeLinkedWorktree,
+  removeWorktreeTrashDirectory,
+  WORKTREE_TRASH_PREFIX,
+} from "./worktreeRemoval.ts";
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
 const decodeVcsRef = Schema.decodeUnknownSync(VcsRef);
@@ -288,6 +298,43 @@ describe("Git output collection", () => {
       assert.equal(error.outputLength, 4);
       assert.include(error.detail, "exceeded 3 bytes");
     }).pipe(
+      Effect.provide(
+        layerServerConfig.pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("ends Git output past the cap inside an uninterruptible caller", () =>
+    Effect.gen(function* () {
+      const driver = yield* makeGitVcsDriverCore();
+      const cwd = yield* makeTmpDir();
+      const run = (args: ReadonlyArray<string>, options: Partial<GitVcsDriver.ExecuteGitInput>) =>
+        driver.execute({
+          operation: "test.outputPastCap",
+          cwd,
+          args,
+          timeoutMs: null,
+          ...options,
+        });
+      yield* run(["init", "-q"], {});
+      const blob = (yield* run(["hash-object", "-w", "--stdin"], {
+        stdin: "x".repeat(4 * 1024 * 1024),
+      })).stdout.trim();
+      const readBlob = (appendTruncationMarker: boolean) =>
+        run(["cat-file", "blob", blob], { maxOutputBytes: 1000, appendTruncationMarker }).pipe(
+          Effect.uninterruptible,
+        );
+
+      const truncated = yield* readBlob(true);
+      assert.equal(truncated.stdout.length, 1000);
+      assert.isTrue(truncated.stdoutTruncated);
+
+      const error = yield* readBlob(false).pipe(Effect.flip);
+      assert.include(error.detail, "exceeded 1000 bytes");
+    }).pipe(
+      Effect.scoped,
       Effect.provide(
         layerServerConfig.pipe(
           Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -5007,7 +5054,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             if (
               ChildProcess.isStandardCommand(command) &&
               command.args[0] === "config" &&
-              !command.args.includes("status.showUntrackedFiles")
+              !command.args.includes("status.showUntrackedFiles") &&
+              !command.args.includes("--show-origin")
             ) {
               if (!(yield* Ref.getAndSet(renameClaimed, true))) {
                 yield* git(cwd, ["branch", "-m", "t3/temporary", "feature/named"]).pipe(
@@ -8269,7 +8317,24 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
 
         yield* driver.removeWorktree({ cwd, path: worktreePath, force: true });
 
-        assert.deepEqual(NodeFS.readdirSync(pathService.dirname(worktreePath)), []);
+        assert.isFalse(NodeFS.existsSync(worktreePath));
+        const parentDir = pathService.dirname(worktreePath);
+        if (NodeFS.readdirSync(parentDir).length > 0) {
+          yield* Effect.callback<void>((resume) => {
+            const watcher = NodeFS.watch(parentDir, () => {
+              if (NodeFS.readdirSync(parentDir).length === 0) {
+                watcher.close();
+                resume(Effect.void);
+              }
+            });
+            if (NodeFS.readdirSync(parentDir).length === 0) {
+              watcher.close();
+              resume(Effect.void);
+            }
+            return Effect.sync(() => watcher.close());
+          });
+        }
+        assert.deepEqual(NodeFS.readdirSync(parentDir), []);
         assert.equal(
           yield* fileSystem.readFileString(pathService.join(outside, "keep.txt")),
           "keep\n",
@@ -8332,6 +8397,549 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
         assert.notInclude(registered, "stale");
       }),
+    );
+
+    it.effect.each([false, true])(
+      "atomically renames linked worktree to sibling trash, deregisters only that target, records manifest, and deletes asynchronously (force=%s)",
+      (force) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const pathService = yield* Path.Path;
+          const stateDir = yield* makeTmpDir("git-worktree-state-");
+          const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+          const worktreePath = pathService.join(worktreesRoot, "linked");
+          const branch = `feature/async-trash-${force ? "force" : "clean"}`;
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+
+          yield* driver.createWorktree({
+            cwd,
+            path: worktreePath,
+            refName: initialBranch,
+            newRefName: branch,
+          });
+          if (force) {
+            yield* writeTextFile(worktreePath, "dirty.txt", "untracked\n");
+          }
+
+          const scheduled = yield* Deferred.make<string>();
+          const scheduledPaths: string[] = [];
+          yield* removeLinkedWorktree({
+            operation: "test.removeLinkedWorktree.async",
+            cwd,
+            worktreePath,
+            force,
+            execute: driver.execute,
+            run: (args) => driver.execute({ operation: "test.git", cwd, args }),
+            asyncRemoval: {
+              stateDir,
+              resultOnSuccess: {
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: "",
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              },
+              scheduleBackgroundDelete: (trashPath) =>
+                Effect.sync(() => {
+                  scheduledPaths.push(trashPath);
+                }).pipe(Effect.andThen(Deferred.succeed(scheduled, trashPath)), Effect.asVoid),
+            },
+          });
+
+          const trashPath = yield* Deferred.await(scheduled);
+          assert.deepEqual(scheduledPaths, [trashPath]);
+          assert.isTrue(isWorktreeTrashName(pathService.basename(trashPath)));
+          assert.equal(pathService.dirname(trashPath), worktreesRoot);
+          assert.isFalse(NodeFS.existsSync(worktreePath));
+          assert.isTrue(NodeFS.existsSync(trashPath));
+          assert.deepEqual(
+            (yield* readCommittedWorktreeTrash(stateDir)).map((entry) => entry.trashPath),
+            [pathService.resolve(trashPath)],
+          );
+          // Git metadata and branch lock are already cleared before background deletion runs.
+          const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+          assert.notInclude(registered, branch);
+          yield* git(cwd, ["branch", "-D", branch]);
+
+          const removed = yield* removeWorktreeTrashDirectory(trashPath, { stateDir });
+          assert.isTrue(removed);
+          assert.isFalse(NodeFS.existsSync(trashPath));
+          assert.deepEqual(NodeFS.readdirSync(worktreesRoot), []);
+          assert.deepEqual(yield* readCommittedWorktreeTrash(stateDir), []);
+        }),
+    );
+
+    it.effect("rolls back rename and git admin directory when interrupted before commit", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const pathService = yield* Path.Path;
+        const isWindows = yield* HostProcess.isWindows;
+        const stateDir = yield* makeTmpDir("git-worktree-state-");
+        const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+        const worktreePath = pathService.join(worktreesRoot, "linked");
+        const branch = "feature/interrupt-rollback";
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        yield* driver.createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: branch,
+        });
+        const adminDir = pathService.resolve(
+          worktreePath,
+          (yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"])).trim(),
+        );
+
+        const enteredCommitBarrier = yield* Deferred.make<string>();
+        const scheduledPaths: string[] = [];
+        const fiber = yield* removeLinkedWorktree({
+          operation: "test.removeLinkedWorktree.interrupt",
+          cwd,
+          worktreePath,
+          force: false,
+          execute: driver.execute,
+          run: (args) => driver.execute({ operation: "test.git", cwd, args }),
+          asyncRemoval: {
+            stateDir,
+            resultOnSuccess: {
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: "",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            },
+            beforeCommit: (trashPath) =>
+              Deferred.succeed(enteredCommitBarrier, trashPath).pipe(Effect.andThen(Effect.never)),
+            scheduleBackgroundDelete: (trashPath) =>
+              Effect.sync(() => {
+                scheduledPaths.push(trashPath);
+              }),
+          },
+        }).pipe(Effect.forkChild);
+
+        const stagedTrashPath = yield* Deferred.await(enteredCommitBarrier);
+        assert.isTrue(isWorktreeTrashDeletionInFlight(stagedTrashPath, isWindows));
+        assert.isFalse(NodeFS.existsSync(worktreePath));
+        assert.isTrue(NodeFS.existsSync(stagedTrashPath));
+
+        yield* Fiber.interrupt(fiber);
+        const exit = yield* Fiber.await(fiber);
+        assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+
+        assert.isFalse(isWorktreeTrashDeletionInFlight(stagedTrashPath, isWindows));
+        assert.isTrue(NodeFS.existsSync(worktreePath));
+        assert.isTrue(NodeFS.existsSync(adminDir));
+        assert.deepEqual(NodeFS.readdirSync(worktreesRoot), ["linked"]);
+        assert.deepEqual(scheduledPaths, []);
+        assert.deepEqual(yield* readCommittedWorktreeTrash(stateDir), []);
+        const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+        assert.include(registered, branch);
+      }),
+    );
+
+    it.effect(
+      "rolls back both worktree and git admin directory when interrupted after native admin rename lands",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const realFs = yield* FileSystem.FileSystem;
+          const pathService = yield* Path.Path;
+          const stateDir = yield* makeTmpDir("git-worktree-state-");
+          const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+          const worktreePath = pathService.join(worktreesRoot, "linked");
+          const branch = "feature/admin-rename-interrupt";
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+
+          yield* driver.createWorktree({
+            cwd,
+            path: worktreePath,
+            refName: initialBranch,
+            newRefName: branch,
+          });
+          const adminDir = pathService.resolve(
+            worktreePath,
+            (yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"])).trim(),
+          );
+
+          const adminRenameLanded = yield* Deferred.make<void>();
+          const releaseAdminRenameCallback = yield* Deferred.make<void>();
+          const renameCalls: Array<readonly [string, string]> = [];
+          const wrappedFs: FileSystem.FileSystem = {
+            ...realFs,
+            rename: (oldPath, newPath) => {
+              renameCalls.push([oldPath, newPath]);
+              if (oldPath === adminDir) {
+                return realFs.rename(oldPath, newPath).pipe(
+                  Effect.tap(() => Deferred.succeed(adminRenameLanded, undefined)),
+                  Effect.andThen(Deferred.await(releaseAdminRenameCallback)),
+                );
+              }
+              return realFs.rename(oldPath, newPath);
+            },
+          };
+
+          const scheduledPaths: string[] = [];
+          const fiber = yield* removeLinkedWorktree({
+            operation: "test.removeLinkedWorktree.adminRenameInterrupt",
+            cwd,
+            worktreePath,
+            force: false,
+            execute: driver.execute,
+            run: (args) => driver.execute({ operation: "test.git", cwd, args }),
+            asyncRemoval: {
+              stateDir,
+              resultOnSuccess: {
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: "",
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              },
+              scheduleBackgroundDelete: (trashPath) =>
+                Effect.sync(() => {
+                  scheduledPaths.push(trashPath);
+                }),
+            },
+          }).pipe(Effect.provideService(FileSystem.FileSystem, wrappedFs), Effect.forkChild);
+
+          yield* Deferred.await(adminRenameLanded);
+          assert.isFalse(NodeFS.existsSync(worktreePath));
+          assert.isFalse(NodeFS.existsSync(adminDir));
+
+          // Queue interruption while the native rename callback is still pending.
+          const interruptFiber = yield* Fiber.interrupt(fiber).pipe(Effect.forkChild);
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(releaseAdminRenameCallback, undefined);
+          yield* Fiber.join(interruptFiber);
+
+          const exit = yield* Fiber.await(fiber);
+          assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+          assert.equal(renameCalls.length, 4);
+          assert.isTrue(NodeFS.existsSync(worktreePath));
+          assert.isTrue(NodeFS.existsSync(adminDir));
+          assert.deepEqual(NodeFS.readdirSync(worktreesRoot), ["linked"]);
+          assert.deepEqual(scheduledPaths, []);
+          assert.deepEqual(yield* readCommittedWorktreeTrash(stateDir), []);
+          const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+          assert.include(registered, branch);
+        }),
+    );
+
+    it.effect(
+      "preserves an offline unlocked sibling worktree registration when removing another worktree",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const fileSystem = yield* FileSystem.FileSystem;
+          const pathService = yield* Path.Path;
+          const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+          const offlinePath = pathService.join(worktreesRoot, "offline-sibling");
+          const targetPath = pathService.join(worktreesRoot, "target-worktree");
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+
+          yield* driver.createWorktree({
+            cwd,
+            path: offlinePath,
+            refName: initialBranch,
+            newRefName: "feature/offline-sibling",
+          });
+          yield* driver.createWorktree({
+            cwd,
+            path: targetPath,
+            refName: initialBranch,
+            newRefName: "feature/target-remove",
+          });
+          const offlineAdminDir = pathService.resolve(
+            offlinePath,
+            (yield* git(offlinePath, ["rev-parse", "--absolute-git-dir"])).trim(),
+          );
+          // Simulate an unlocked sibling worktree whose directory is temporarily offline.
+          yield* fileSystem.remove(offlinePath, { recursive: true });
+
+          yield* driver.removeWorktree({ cwd, path: targetPath, force: false });
+
+          assert.isFalse(NodeFS.existsSync(targetPath));
+          const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+          assert.notInclude(registered, "feature/target-remove");
+          assert.include(registered, "feature/offline-sibling");
+          assert.isTrue(NodeFS.existsSync(offlineAdminDir));
+          yield* git(cwd, ["branch", "-D", "feature/target-remove"]);
+        }),
+    );
+
+    it.effect(
+      "retries transient EBUSY errors during background trash deletion and skips symlinks",
+      () =>
+        Effect.gen(function* () {
+          const realFs = yield* FileSystem.FileSystem;
+          const pathService = yield* Path.Path;
+          const isWindows = yield* HostProcess.isWindows;
+          const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+          const trashPath = pathService.join(worktreesRoot, `${WORKTREE_TRASH_PREFIX}retry-test`);
+          yield* realFs.makeDirectory(trashPath, { recursive: true });
+          yield* writeTextFile(trashPath, "locked.txt", "held briefly\n");
+
+          let removeAttempts = 0;
+          const firstBusy = yield* Deferred.make<void>();
+          const secondBusy = yield* Deferred.make<void>();
+          const flakyFs: FileSystem.FileSystem = {
+            ...realFs,
+            remove: (target, options) => {
+              if (target === trashPath) {
+                removeAttempts += 1;
+                if (removeAttempts <= 2) {
+                  const notify = removeAttempts === 1 ? firstBusy : secondBusy;
+                  return Deferred.succeed(notify, undefined).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        PlatformError.systemError({
+                          _tag: "Busy",
+                          module: "FileSystem",
+                          method: "remove",
+                          pathOrDescriptor: target,
+                          cause: Object.assign(new Error("EBUSY"), { code: "EBUSY" }),
+                        }),
+                      ),
+                    ),
+                  );
+                }
+              }
+              return realFs.remove(target, options);
+            },
+          };
+
+          const fiber = yield* removeWorktreeTrashDirectory(trashPath, {
+            retryDelaysMs: [100, 250],
+          }).pipe(Effect.provideService(FileSystem.FileSystem, flakyFs), Effect.forkChild);
+
+          yield* Deferred.await(firstBusy);
+          assert.isTrue(isWorktreeTrashDeletionInFlight(trashPath, isWindows));
+          yield* TestClock.adjust("100 millis");
+          yield* Deferred.await(secondBusy);
+          yield* TestClock.adjust("250 millis");
+
+          const removed = yield* Fiber.join(fiber);
+          assert.isTrue(removed);
+          assert.equal(removeAttempts, 3);
+          assert.isFalse(isWorktreeTrashDeletionInFlight(trashPath, isWindows));
+          assert.isFalse(NodeFS.existsSync(trashPath));
+
+          // Never follow or delete a symlink disguised as a trash directory.
+          const outside = yield* makeTmpDir("git-worktree-trash-outside-");
+          yield* writeTextFile(outside, "keep.txt", "keep\n");
+          const symlinkTrash = pathService.join(worktreesRoot, `${WORKTREE_TRASH_PREFIX}symlink`);
+          NodeFS.symlinkSync(outside, symlinkTrash, "junction");
+
+          const skipped = yield* removeWorktreeTrashDirectory(symlinkTrash);
+          assert.isFalse(skipped);
+          assert.isTrue(NodeFS.lstatSync(symlinkTrash).isSymbolicLink());
+          assert.equal(
+            yield* realFs.readFileString(pathService.join(outside, "keep.txt")),
+            "keep\n",
+          );
+        }),
+    );
+
+    it.effect(
+      "refuses dirty worktree without force without renaming or scheduling background deletion",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const pathService = yield* Path.Path;
+          const stateDir = yield* makeTmpDir("git-worktree-state-");
+          const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+          const worktreePath = pathService.join(worktreesRoot, "linked");
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+
+          yield* driver.createWorktree({
+            cwd,
+            path: worktreePath,
+            refName: initialBranch,
+            newRefName: "feature/dirty-no-rename",
+          });
+          yield* writeTextFile(worktreePath, "draft.txt", "keep me\n");
+
+          const scheduledPaths: string[] = [];
+          const result = yield* Effect.result(
+            removeLinkedWorktree({
+              operation: "test.removeLinkedWorktree.dirty",
+              cwd,
+              worktreePath,
+              force: false,
+              execute: driver.execute,
+              run: (args) => driver.execute({ operation: "test.git", cwd, args }),
+              asyncRemoval: {
+                stateDir,
+                resultOnSuccess: {
+                  exitCode: ChildProcessSpawner.ExitCode(0),
+                  stdout: "",
+                  stderr: "",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                },
+                scheduleBackgroundDelete: (trashPath) =>
+                  Effect.sync(() => {
+                    scheduledPaths.push(trashPath);
+                  }),
+              },
+            }),
+          );
+
+          assert.isTrue(Result.isFailure(result));
+          assert.deepEqual(scheduledPaths, []);
+          assert.deepEqual(yield* readCommittedWorktreeTrash(stateDir), []);
+          assert.deepEqual(NodeFS.readdirSync(worktreesRoot), ["linked"]);
+          assert.equal(
+            NodeFS.readFileSync(pathService.join(worktreePath, "draft.txt"), "utf8"),
+            "keep me\n",
+          );
+        }),
+    );
+
+    it.effect("falls back to synchronous worktree removal when atomic trash rename fails", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const realFs = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        const stateDir = yield* makeTmpDir("git-worktree-state-");
+        const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+        const worktreePath = pathService.join(worktreesRoot, "linked");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        yield* driver.createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/rename-fallback",
+        });
+
+        let renameAttempts = 0;
+        const failingRenameFs: FileSystem.FileSystem = {
+          ...realFs,
+          rename: (oldPath, newPath) => {
+            if (oldPath === worktreePath) {
+              renameAttempts += 1;
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Busy",
+                  module: "FileSystem",
+                  method: "rename",
+                  pathOrDescriptor: oldPath,
+                  cause: Object.assign(new Error("EBUSY"), { code: "EBUSY" }),
+                }),
+              );
+            }
+            return realFs.rename(oldPath, newPath);
+          },
+        };
+
+        const scheduledPaths: string[] = [];
+        yield* removeLinkedWorktree({
+          operation: "test.removeLinkedWorktree.renameFallback",
+          cwd,
+          worktreePath,
+          force: false,
+          execute: driver.execute,
+          run: (args) => driver.execute({ operation: "test.git", cwd, args }),
+          asyncRemoval: {
+            stateDir,
+            resultOnSuccess: {
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: "",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            },
+            scheduleBackgroundDelete: (trashPath) =>
+              Effect.sync(() => {
+                scheduledPaths.push(trashPath);
+              }),
+          },
+        }).pipe(Effect.provideService(FileSystem.FileSystem, failingRenameFs));
+
+        assert.equal(renameAttempts, 1);
+        assert.deepEqual(scheduledPaths, []);
+        assert.deepEqual(yield* readCommittedWorktreeTrash(stateDir), []);
+        assert.isFalse(NodeFS.existsSync(worktreePath));
+        assert.deepEqual(NodeFS.readdirSync(worktreesRoot), []);
+        const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+        assert.notInclude(registered, "feature/rename-fallback");
+      }),
+    );
+
+    it.effect("removes a worktree when cwd is the worktree itself", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const pathService = yield* Path.Path;
+        const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+        const worktreePath = pathService.join(worktreesRoot, "self-cwd");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        yield* driver.createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/self-cwd",
+        });
+
+        yield* driver.removeWorktree({
+          cwd: worktreePath,
+          path: worktreePath,
+          force: true,
+        });
+
+        assert.isFalse(NodeFS.existsSync(worktreePath));
+        const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+        assert.notInclude(registered, "feature/self-cwd");
+      }),
+    );
+
+    it.effect(
+      "removes a Windows worktree with an uppercase .GIT file during synchronous fallback",
+      () =>
+        Effect.gen(function* () {
+          if (!(yield* HostProcess.isWindows)) return;
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const pathService = yield* Path.Path;
+          const realFs = yield* FileSystem.FileSystem;
+          const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+          const worktreePath = pathService.join(worktreesRoot, "upper-git");
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+
+          yield* driver.createWorktree({
+            cwd,
+            path: worktreePath,
+            refName: initialBranch,
+            newRefName: "feature/upper-git",
+          });
+          NodeFS.renameSync(
+            pathService.join(worktreePath, ".git"),
+            pathService.join(worktreePath, ".GIT"),
+          );
+
+          yield* removeLinkedWorktree({
+            operation: "test.removeLinkedWorktree.upperGit",
+            cwd,
+            worktreePath,
+            force: true,
+            execute: driver.execute,
+            run: (args, runCwd) =>
+              driver.execute({ operation: "test.git", cwd: runCwd ?? cwd, args }),
+          }).pipe(Effect.provideService(FileSystem.FileSystem, realFs));
+
+          assert.isFalse(NodeFS.existsSync(worktreePath));
+          const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+          assert.notInclude(registered, "feature/upper-git");
+        }),
     );
   });
 
@@ -10757,6 +11365,221 @@ describe("Windows long path configuration", () => {
       );
     }
   });
+});
+
+it.layer(layerTest)("status config cache", (it) => {
+  const makeStatusConfigReader = (
+    options: { onConfigExit?: Effect.Effect<void>; env?: NodeJS.ProcessEnv } = {},
+  ) =>
+    Effect.gen(function* () {
+      const home = yield* makeTmpDir("git-status-config-home-");
+      const hostEnv = yield* HostProcess.Environment;
+      let reads = 0;
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          const handle = yield* delegate.spawn(command);
+          if (!ChildProcess.isStandardCommand(command) || command.args[0] !== "config") {
+            return handle;
+          }
+          if (
+            command.args.includes("status.showUntrackedFiles") ||
+            command.args.includes("--show-origin")
+          )
+            reads++;
+          return command.args.includes("--show-origin")
+            ? ChildProcessSpawner.makeHandle({
+                ...handle,
+                exitCode: handle.exitCode.pipe(
+                  Effect.tap((code) =>
+                    code === 0 ? (options.onConfigExit ?? Effect.void) : Effect.void,
+                  ),
+                ),
+              })
+            : handle;
+        }),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+      const withHome = Effect.provideService(HostProcess.Environment, {
+        ...hostEnv,
+        HOME: home,
+        GIT_CONFIG_GLOBAL: undefined,
+        XDG_CONFIG_HOME: home,
+        GIT_CONFIG_NOSYSTEM: "1",
+        ...options.env,
+      });
+      const readPaths = (cwd: string) =>
+        driver.statusDetailsLocal(cwd, { includeBranchChanges: false }).pipe(
+          withHome,
+          Effect.map((status) => status.workingTree.files.map((file) => file.path)),
+        );
+      return { driver, home, withHome, readPaths, configReads: () => reads };
+    });
+
+  const setUpStatusInclude = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* makeTmpDir("git-status-include-");
+    const includePath = path.join(cwd, ".git", "included.cfg");
+    yield* initRepoWithCommit(cwd);
+    yield* writeTextFile(cwd, "new/one.txt", "one\n");
+    yield* git(cwd, ["config", "include.path", "./included.cfg"]);
+    const writeStatus = (value: string) =>
+      fs.writeFileString(includePath, `[status]\n\tshowUntrackedFiles = ${value}\n`);
+    yield* writeStatus("all");
+    return { cwd, includePath, writeStatus };
+  });
+
+  it.effect("reuses the status config read until local or global config changes", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir("git-status-config-");
+      const { driver, home, readPaths, withHome, configReads } = yield* makeStatusConfigReader();
+      yield* initRepoWithCommit(cwd);
+      yield* writeTextFile(cwd, "new/one.txt", "one\n");
+      yield* writeTextFile(home, ".gitconfig", "[status]\n\tshowUntrackedFiles = no\n");
+      for (let index = 0; index < 4; index++) {
+        assert.deepEqual(yield* readPaths(cwd), ["new/"]);
+      }
+      assert.equal(configReads(), 1, "Git config subprocesses across four status reads");
+
+      yield* writeTextFile(home, ".gitconfig", "[status]\n\tshowUntrackedFiles = all\n");
+      assert.deepEqual(yield* readPaths(cwd), ["new/one.txt"]);
+      assert.equal(configReads(), 2);
+
+      yield* git(cwd, ["config", "status.showUntrackedFiles", "no"]);
+      assert.deepEqual(yield* readPaths(cwd), ["new/"]);
+      assert.equal(configReads(), 3);
+
+      yield* driver
+        .writeConfigValue({ cwd, key: "status.showUntrackedFiles", value: "all" })
+        .pipe(withHome);
+      assert.deepEqual(yield* readPaths(cwd), ["new/one.txt"]);
+      assert.equal(configReads(), 5, "the writer and the invalidated read each ran once");
+    }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "win32")(
+    "invalidates status when a portable Git installation gains its system config",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTmpDir("git-status-system-");
+        yield* initRepoWithCommit(cwd);
+        yield* writeTextFile(cwd, "new/one.txt", "one\n");
+        const portable = path.join(yield* makeTmpDir("git-portable-"), "portable-git");
+        const bin = path.join(portable, "ucrt64", "bin");
+        const native = yield* resolveSpawnCommand("git", []);
+        assert.isFalse(native.shell);
+        assert.isTrue(path.isAbsolute(native.command));
+        yield* fs.makeDirectory(bin, { recursive: true });
+        yield* fs.copyFile(native.command, path.join(bin, "git.exe"));
+        const { readPaths, withHome, configReads } = yield* makeStatusConfigReader({
+          env: {
+            PATH: `${bin};${path.dirname(native.command)}`,
+            PATHEXT: ".EXE",
+            PROGRAMDATA: path.join(portable, "program-data"),
+            GIT_CONFIG_NOSYSTEM: "0",
+            GIT_CONFIG_SYSTEM: undefined,
+          },
+        });
+        const systemFile = yield* git(cwd, ["var", "GIT_CONFIG_SYSTEM"]).pipe(withHome);
+        const relativePath = path.relative(portable, systemFile);
+        assert.include(
+          [path.join("etc", "gitconfig"), path.join("ucrt64", "etc", "gitconfig")],
+          relativePath,
+        );
+        assert.isFalse(yield* fs.exists(systemFile));
+        for (let index = 0; index < 3; index++) {
+          assert.deepEqual(yield* readPaths(cwd), ["new/"]);
+        }
+        assert.equal(configReads(), 1);
+
+        yield* writeTextFile(portable, relativePath, "[status]\n\tshowUntrackedFiles = no\n");
+        assert.equal(
+          yield* git(cwd, ["config", "--system", "--get", "status.showUntrackedFiles"]).pipe(
+            withHome,
+          ),
+          "no",
+        );
+        assert.deepEqual(yield* readPaths(cwd), ["new/"]);
+        assert.equal(configReads(), 2);
+        assert.deepEqual(yield* readPaths(cwd), ["new/"]);
+        assert.equal(configReads(), 2);
+      }),
+  );
+
+  it.effect("tracks the real status config include after warming from a subdirectory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { cwd, writeStatus } = yield* setUpStatusInclude;
+      const { readPaths, configReads } = yield* makeStatusConfigReader();
+      const subdir = path.join(cwd, "subdir");
+      yield* fs.makeDirectory(subdir);
+
+      assert.deepEqual(yield* readPaths(subdir), ["new/one.txt"]);
+      assert.deepEqual(yield* readPaths(subdir), ["new/one.txt"]);
+      const warmReads = configReads();
+      assert.deepEqual(yield* readPaths(subdir), ["new/one.txt"]);
+      assert.equal(configReads(), warmReads);
+
+      yield* writeStatus("no");
+      const subdirPaths = yield* readPaths(subdir);
+      const rootPaths = yield* readPaths(cwd);
+      assert.deepEqual([subdirPaths, rootPaths], [["new/"], ["new/"]]);
+      assert.equal(configReads(), warmReads + 1);
+    }),
+  );
+
+  it.effect("does not cache a new include changed at config process exit", () =>
+    Effect.gen(function* () {
+      const { cwd, writeStatus } = yield* setUpStatusInclude;
+      let rewroteInclude = false;
+      const { readPaths, configReads } = yield* makeStatusConfigReader({
+        onConfigExit: Effect.suspend(() => {
+          if (rewroteInclude) return Effect.void;
+          rewroteInclude = true;
+          return writeStatus("no").pipe(Effect.orDie);
+        }),
+      });
+
+      yield* readPaths(cwd);
+      assert.isTrue(rewroteInclude, "the real config process exited before the rewrite");
+      assert.deepEqual(yield* readPaths(cwd), ["new/"]);
+      assert.equal(configReads(), 2, "the first observation must not be reused");
+      assert.deepEqual(yield* readPaths(cwd), ["new/"]);
+      assert.equal(configReads(), 2, "an observation bracketed by stable stamps can be reused");
+    }),
+  );
+
+  it.effect("invalidates status config for a same-size include edit with restored mtime", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { cwd, includePath, writeStatus } = yield* setUpStatusInclude;
+      const { readPaths, configReads } = yield* makeStatusConfigReader();
+      const fixedTime = DateTime.toDateUtc(DateTime.makeUnsafe("2024-01-01T00:00:00.000Z"));
+      yield* fs.utimes(includePath, fixedTime, fixedTime);
+      const before = NodeFS.statSync(includePath, { bigint: true });
+      yield* readPaths(cwd);
+      assert.deepEqual(yield* readPaths(cwd), ["new/one.txt"]);
+      const warmReads = configReads();
+
+      yield* writeStatus("no ");
+      yield* fs.utimes(includePath, fixedTime, fixedTime);
+      const after = NodeFS.statSync(includePath, { bigint: true });
+      assert.deepEqual(
+        [after.dev, after.ino, after.size, after.mtimeNs],
+        [before.dev, before.ino, before.size, before.mtimeNs],
+      );
+      assert.notEqual(after.ctimeNs, before.ctimeNs);
+      assert.deepEqual(yield* readPaths(cwd), ["new/"]);
+      assert.equal(configReads(), warmReads + 1);
+    }),
+  );
 });
 
 it.layer(layerTest)("branch change totals after a failed read", (it) => {

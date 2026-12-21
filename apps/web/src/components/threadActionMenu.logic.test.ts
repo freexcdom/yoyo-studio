@@ -88,4 +88,18 @@ describe("buildThreadActionMenuItems", () => {
     const items = buildThreadActionMenuItems({ ...baseState, canRename: false });
     expect(items.filter((item) => item.disabled).map((item) => item.id)).toEqual(["rename"]);
   });
+
+  it("includes change-avatar only when enabled and keeps it usable on read-only clients", () => {
+    const withoutAvatar = buildThreadActionMenuItems(baseState);
+    expect(withoutAvatar.map((item) => item.id)).not.toContain("change-avatar");
+
+    const readOnlyWithAvatar = buildThreadActionMenuItems({
+      ...baseState,
+      canOperate: false,
+      canChangeAvatar: true,
+    });
+    const changeAvatarItem = readOnlyWithAvatar.find((item) => item.id === "change-avatar");
+    expect(changeAvatarItem).toBeDefined();
+    expect(changeAvatarItem?.disabled).not.toBe(true);
+  });
 });

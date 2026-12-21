@@ -208,37 +208,64 @@ const proxyRequest = Effect.fn("desktop.protocol.proxyRequest")(function* (
 const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
   request: Request,
   assetDirectory: string,
+  contentSecurityPolicy: string,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const url = new URL(request.url);
-  if (url.host !== DESKTOP_HOST) return new Response(null, { status: 404 });
+  const headers = new Headers({
+    "content-security-policy": contentSecurityPolicy,
+    "cache-control": "no-cache",
+  });
+  if (url.host !== DESKTOP_HOST) return new Response(null, { status: 404, headers });
   if (request.method !== "GET" && request.method !== "HEAD") {
-    return new Response(null, { status: 405 });
+    return new Response(null, { status: 405, headers });
   }
   const pathname = Option.getOrNull(Option.liftThrowable(decodeURIComponent)(url.pathname));
-  if (pathname === null || pathname.includes("\0")) return new Response(null, { status: 400 });
+  if (pathname === null || pathname.includes("\0"))
+    return new Response(null, { status: 400, headers });
   const root = path.resolve(assetDirectory);
   const assetPath = path.resolve(root, `.${pathname}`);
   if (assetPath !== root && !assetPath.startsWith(root + path.sep)) {
-    return new Response(null, { status: 404 });
+    return new Response(null, { status: 404, headers });
   }
   const stat = yield* fileSystem.stat(assetPath).pipe(Effect.orElseSucceed(() => null));
   let filePath = assetPath;
   if (stat?.type !== "File") {
     const wantsHtml = request.headers.get("accept")?.includes("text/html") ?? false;
     if (path.extname(assetPath) !== "" && !wantsHtml) {
-      return new Response(null, { status: 404 });
+      return new Response(null, { status: 404, headers });
     }
     filePath = path.join(root, "index.html");
   }
-  const contents = yield* fileSystem.readFile(filePath).pipe(Effect.orElseSucceed(() => null));
-  if (contents === null) return new Response(null, { status: 404 });
-  return new Response(request.method === "HEAD" ? null : new Uint8Array(contents), {
-    headers: {
-      "content-type": Option.getOrElse(Mime.getType(filePath), () => "application/octet-stream"),
-    },
-  });
+  let body: Uint8Array<ArrayBuffer> | null = null;
+  if (request.method === "HEAD") {
+    const file =
+      filePath === assetPath
+        ? stat
+        : yield* fileSystem.stat(filePath).pipe(Effect.orElseSucceed(() => null));
+    if (file?.type !== "File") return new Response(null, { status: 404, headers });
+  } else {
+    const contents = yield* fileSystem.readFile(filePath).pipe(Effect.orElseSucceed(() => null));
+    if (contents === null) return new Response(null, { status: 404, headers });
+    body =
+      contents.buffer instanceof ArrayBuffer
+        ? new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength)
+        : Uint8Array.from(contents);
+  }
+  headers.set(
+    "content-type",
+    Option.getOrElse(Mime.getType(filePath), () => "application/octet-stream"),
+  );
+  // Vite publishes flat assets with an eight-character content hash. SPA fallbacks and
+  // fixed-name decoder assets may change with the next installed version.
+  if (
+    filePath === assetPath &&
+    /^\/assets\/[^/\\]+-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+$/.test(pathname)
+  ) {
+    headers.set("cache-control", "public, max-age=31536000, immutable");
+  }
+  return new Response(body, { headers });
 });
 
 /** @public */
@@ -258,9 +285,8 @@ export const make = Effect.gen(function* () {
           try: () => {
             Electron.protocol.handle(input.scheme, async (request) => {
               if ("assetDirectory" in input) {
-                return withContentSecurityPolicy(
-                  await runPromise(serveDesktopAsset(request, input.assetDirectory)),
-                  contentSecurityPolicy,
+                return runPromise(
+                  serveDesktopAsset(request, input.assetDirectory, contentSecurityPolicy),
                 );
               }
               return runPromise(

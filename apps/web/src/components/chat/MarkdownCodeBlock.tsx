@@ -1,7 +1,14 @@
 import { useGT } from "gt-react";
-import { PlayIcon, WrapTextIcon, CheckIcon, CopyIcon } from "lucide-react";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  CopyIcon,
+  PlayIcon,
+  WrapTextIcon,
+} from "lucide-react";
 import { toHtml } from "hast-util-to-html";
-import React, { use, useEffect, useState, type ReactNode } from "react";
+import React, { use, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useClientSettings } from "../../hooks/useSettings";
@@ -21,9 +28,11 @@ import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { HighlightedCodeLines } from "./HighlightedCodeLines";
 import {
+  countCodeBlockLines,
   createHighlightCacheKey,
   estimateHighlightedSize,
   extractFenceLanguage,
+  isCollapsibleCodeBlock,
 } from "./MarkdownCodeBlock.logic";
 import { reportMarkdownActionFailure } from "./markdownActionFailure";
 import { PierreEntryIcon } from "./PierreEntryIcon";
@@ -40,22 +49,44 @@ const THREAD_FIND_IGNORE_PROPS = {
   "data-thread-find-ignore": "",
 } as React.HTMLAttributes<HTMLDivElement>;
 
+function findVerticalScrollContainer(element: HTMLElement | null): HTMLElement | null {
+  if (!element) return null;
+  const timelineScroller = element.closest<HTMLElement>(".messages-timeline-scroll");
+  if (timelineScroller) return timelineScroller;
+  let current = element.parentElement;
+  while (current) {
+    const overflowY = window.getComputedStyle(current).overflowY;
+    if (
+      (overflowY === "auto" || overflowY === "scroll") &&
+      current.scrollHeight > current.clientHeight
+    ) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
+}
+
 export function MarkdownCodeBlockFrame({
   as: Wrapper = "div",
+  frameRef,
   language,
   fenceTitle,
   theme,
   wrapped = true,
+  collapsed = false,
   title,
   actions,
   headerProps,
   children,
 }: {
   as?: React.ElementType;
+  frameRef?: React.Ref<HTMLElement>;
   language: string;
   fenceTitle: string | null;
   theme: "light" | "dark";
   wrapped?: boolean;
+  collapsed?: boolean;
   title?: React.ReactNode;
   actions?: React.ReactNode;
   headerProps?: React.HTMLAttributes<HTMLDivElement>;
@@ -63,15 +94,17 @@ export function MarkdownCodeBlockFrame({
 }) {
   return (
     <Wrapper
+      ref={frameRef}
       dir="ltr"
-      className="chat-markdown-codeblock my-[0.65rem] text-start overflow-hidden rounded-lg border border-border/70 bg-secondary leading-snug dark:border-transparent dark:bg-input/32"
+      className="chat-markdown-codeblock relative my-[0.65rem] text-start overflow-x-clip rounded-lg border border-border/70 bg-secondary leading-snug dark:border-transparent dark:bg-input/32"
       data-language={language}
       data-wrap={wrapped ? "true" : "false"}
+      data-collapsed={collapsed ? "true" : "false"}
     >
       <div
         {...headerProps}
         className={cn(
-          "chat-markdown-codeblock-header flex items-center justify-between gap-2 pt-1.5 pr-1.5 pb-0 pl-3 select-none",
+          "chat-markdown-codeblock-header sticky top-0 z-10 flex items-center justify-between gap-2 rounded-t-lg border-b border-border/45 bg-code py-1.5 pr-1.5 pl-3 select-none",
           headerProps?.className,
         )}
       >
@@ -86,7 +119,7 @@ export function MarkdownCodeBlockFrame({
         )}
         {actions}
       </div>
-      {children}
+      <div className="overflow-hidden rounded-b-lg">{children}</div>
     </Wrapper>
   );
 }
@@ -168,7 +201,46 @@ export function MarkdownCodeBlock({
   const defaultWrapped = useClientSettings((settings) => settings.wordWrap);
   const [wrapOverride, setWrapOverride] = useState<boolean | null>(null);
   const wrapped = wrapOverride ?? defaultWrapped;
+  const lineCount = countCodeBlockLines(code);
+  const canCollapse = isCollapsibleCodeBlock(code, isStreaming);
+  const [collapsed, setCollapsed] = useState(false);
+  const isCollapsed = canCollapse && collapsed;
+  const frameRef = useRef<HTMLElement | null>(null);
+  const pendingScrollAnchorRef = useRef<{
+    container: HTMLElement;
+    beforeTop: number;
+    containerTop: number;
+  } | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores reading scroll position when collapsing a long code block from its sticky header
+  useLayoutEffect(() => {
+    if (!isCollapsed || pendingScrollAnchorRef.current === null) return;
+    const anchor = pendingScrollAnchorRef.current;
+    pendingScrollAnchorRef.current = null;
+    const delta = anchor.beforeTop - anchor.containerTop - 12;
+    anchor.container.scrollTop = Math.max(0, anchor.container.scrollTop + delta);
+  }, [isCollapsed]);
+
+  const handleToggleCollapse = () => {
+    if (!isCollapsed && frameRef.current) {
+      const container = findVerticalScrollContainer(frameRef.current);
+      if (container) {
+        const beforeTop = frameRef.current.getBoundingClientRect().top;
+        const containerTop = container.getBoundingClientRect().top;
+        if (beforeTop < containerTop) {
+          pendingScrollAnchorRef.current = { container, beforeTop, containerTop };
+        }
+      }
+    } else {
+      pendingScrollAnchorRef.current = null;
+    }
+    setCollapsed((previous) => !previous);
+  };
+
   const wrapLabel = wrapped ? gt("Disable line wrap") : gt("Wrap lines");
+  const collapseLabel = isCollapsed
+    ? gt("Expand code block ({count} lines)", { count: lineCount })
+    : gt("Collapse code block ({count} lines)", { count: lineCount });
   const copyLabel = copied ? gt("Copied") : gt("Copy code");
   const command = code.trim();
   const canRun =
@@ -215,10 +287,12 @@ export function MarkdownCodeBlock({
 
   return (
     <MarkdownCodeBlockFrame
+      frameRef={frameRef}
       language={language}
       fenceTitle={fenceTitle}
       theme={theme}
-      wrapped={wrapped}
+      wrapped={canWrap && wrapped}
+      collapsed={isCollapsed}
       headerProps={THREAD_FIND_IGNORE_PROPS}
       actions={
         <span
@@ -226,6 +300,30 @@ export function MarkdownCodeBlock({
           role="toolbar"
           aria-label={gt("Code block actions")}
         >
+          {canCollapse ? (
+            <SharedTooltipTrigger
+              label={collapseLabel}
+              render={
+                <Button
+                  type="button"
+                  variant={isCollapsed ? "secondary" : "ghost-muted"}
+                  size="xs"
+                  aria-expanded={!isCollapsed}
+                  aria-label={collapseLabel}
+                  onClick={handleToggleCollapse}
+                />
+              }
+            >
+              {isCollapsed ? (
+                <ChevronDownIcon className="size-3" />
+              ) : (
+                <ChevronUpIcon className="size-3" />
+              )}
+              <span className="font-mono text-2xs tabular-nums">
+                {gt("{count} lines", { count: lineCount })}
+              </span>
+            </SharedTooltipTrigger>
+          ) : null}
           {canWrap ? (
             <SharedTooltipTrigger
               label={wrapLabel}
@@ -264,7 +362,30 @@ export function MarkdownCodeBlock({
         </span>
       }
     >
-      {children}
+      {isCollapsed ? (
+        <div className="relative">
+          <div className="max-h-72 overflow-hidden" data-testid="code-block-collapsed-preview">
+            {children}
+          </div>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-8 h-16 bg-gradient-to-t from-code via-code/90 to-transparent"
+          />
+          <div className="relative z-[1] flex justify-center border-t border-border/45 bg-code px-3 py-1">
+            <Button
+              type="button"
+              variant="ghost-muted"
+              size="xs"
+              onClick={() => setCollapsed(false)}
+            >
+              <ChevronDownIcon className="size-3.5" />
+              {gt("Expand {count} lines", { count: lineCount })}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        children
+      )}
     </MarkdownCodeBlockFrame>
   );
 }

@@ -1,63 +1,80 @@
-interface ObservedAnimation {
-  element: HTMLElement | SVGElement;
+interface ObservedElement {
   intersecting: boolean;
+  visible: boolean;
+  readonly respectReducedMotion: boolean;
+  readonly update: (visible: boolean) => void;
 }
 
-const animations = new Map<Element, ObservedAnimation>();
+const observedElements = new Map<Element, ObservedElement>();
 let observer: IntersectionObserver | null = null;
 let reducedMotion: MediaQueryList | null = null;
 
-function updateAnimation(animation: ObservedAnimation) {
-  const running =
-    animation.intersecting && document.visibilityState === "visible" && !reducedMotion?.matches;
-  animation.element.style.setProperty("--visible-animation-state", running ? "running" : "paused");
-  animation.element.style.setProperty(
-    "--visible-animation-will-change",
-    running ? "transform" : "auto",
-  );
+function updatePresence(entry: ObservedElement) {
+  const visible =
+    entry.intersecting &&
+    !document.hidden &&
+    document.visibilityState === "visible" &&
+    (!entry.respectReducedMotion || !reducedMotion?.matches);
+  if (visible === entry.visible) return;
+  entry.visible = visible;
+  entry.update(visible);
 }
 
-function updateAnimations() {
-  for (const animation of animations.values()) updateAnimation(animation);
+function updateAll() {
+  for (const entry of observedElements.values()) updatePresence(entry);
 }
 
-export function observeVisibleAnimation(element: HTMLElement | SVGElement | null) {
+export function observeViewportPresence(
+  element: Element | null,
+  update: (visible: boolean) => void,
+  respectReducedMotion = false,
+) {
   if (element === null) return;
-  element.style.setProperty("--visible-animation-state", "paused");
-  element.style.setProperty("--visible-animation-will-change", "auto");
   if (typeof IntersectionObserver === "undefined") return;
 
   if (observer === null) {
     reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-    reducedMotion.addEventListener("change", updateAnimations);
-    document.addEventListener("visibilitychange", updateAnimations);
+    reducedMotion.addEventListener("change", updateAll);
+    document.addEventListener("visibilitychange", updateAll);
     observer = new IntersectionObserver((entries, source) => {
       if (source !== observer) return;
       for (const entry of entries) {
-        const animation = animations.get(entry.target);
-        if (!animation) continue;
-        animation.intersecting = entry.isIntersecting;
-        updateAnimation(animation);
+        const observation = observedElements.get(entry.target);
+        if (!observation) continue;
+        observation.intersecting = entry.isIntersecting;
+        updatePresence(observation);
       }
     });
   }
 
-  const animation = { element, intersecting: false };
-  animations.set(element, animation);
+  const observation = { intersecting: false, visible: false, respectReducedMotion, update };
+  observedElements.set(element, observation);
   observer.observe(element);
 
   return () => {
-    if (animations.get(element) !== animation) return;
-    animations.delete(element);
+    if (observedElements.get(element) !== observation) return;
+    observedElements.delete(element);
     observer?.unobserve(element);
-    element.style.setProperty("--visible-animation-state", "paused");
-    element.style.setProperty("--visible-animation-will-change", "auto");
-    if (animations.size === 0) {
+    if (observedElements.size === 0) {
       observer?.disconnect();
       observer = null;
-      reducedMotion?.removeEventListener("change", updateAnimations);
+      reducedMotion?.removeEventListener("change", updateAll);
       reducedMotion = null;
-      document.removeEventListener("visibilitychange", updateAnimations);
+      document.removeEventListener("visibilitychange", updateAll);
     }
+  };
+}
+
+export function observeVisibleAnimation(element: HTMLElement | SVGElement | null) {
+  if (element === null) return;
+  const update = (running: boolean) => {
+    element.style.setProperty("--visible-animation-state", running ? "running" : "paused");
+    element.style.setProperty("--visible-animation-will-change", running ? "transform" : "auto");
+  };
+  update(false);
+  const stop = observeViewportPresence(element, update, true);
+  return () => {
+    stop?.();
+    update(false);
   };
 }

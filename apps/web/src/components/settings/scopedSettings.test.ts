@@ -484,6 +484,37 @@ describe("scoped settings writes", () => {
       serverWrites: [],
       unavailableReason: "This setting is environment-wide and cannot be overridden by a project.",
     });
+    expect(
+      planScopedSettingsPatch(project, environments, {
+        autoLightenLongThreads: false,
+        autoLightenItemThreshold: 5_000,
+      }),
+    ).toMatchObject({
+      serverWrites: [],
+      unavailableReason: "This setting is environment-wide and cannot be overridden by a project.",
+    });
+  });
+
+  it("writes auto-lighten settings to connected environments and detects mixed values", () => {
+    const plan = planScopedSettingsPatch(all, environments, {
+      autoLightenLongThreads: false,
+      autoLightenItemThreshold: 5_000,
+    });
+    expect(plan.unavailableReason).toBeNull();
+    expect(plan.serverWrites.map((write) => write.patch)).toEqual([
+      { autoLightenLongThreads: false, autoLightenItemThreshold: 5_000 },
+      { autoLightenLongThreads: false, autoLightenItemThreshold: 5_000 },
+    ]);
+
+    const first = environment("First", {
+      settings: { autoLightenLongThreads: true, autoLightenItemThreshold: 3_000 },
+    });
+    const second = environment("Second", {
+      settings: { autoLightenLongThreads: false, autoLightenItemThreshold: 5_000 },
+    });
+    const targets = resolveScopedSettingsTargets(all, [first, second]);
+    expect(scopedSettingsAreMixed(targets, ["autoLightenLongThreads"])).toBe(true);
+    expect(scopedSettingsAreMixed(targets, ["autoLightenItemThreshold"])).toBe(true);
   });
 
   // regression: #35093 client settings saved in project scope overwrote the global default

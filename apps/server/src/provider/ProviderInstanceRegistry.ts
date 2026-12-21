@@ -29,7 +29,12 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
-import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import {
+  copySnapshotProvenance,
+  tagSnapshotInstanceOwner,
+  type AnyProviderDriver,
+  type ProviderInstance,
+} from "@t3tools/provider-core/server/driver";
 
 export class ProviderInstanceRegistry extends Context.Service<
   ProviderInstanceRegistry,
@@ -56,6 +61,7 @@ interface LiveEntry {
   readonly entry: ProviderInstanceConfig;
   readonly secrets: InstanceSecrets;
   readonly setPresentation: (entry: ProviderInstanceConfig) => void;
+  readonly syncRevocationGeneration: Effect.Effect<boolean>;
 }
 
 interface RegistryState {
@@ -73,10 +79,11 @@ const entryEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boole
 const withoutPresentation = ({
   displayName: _displayName,
   accentColor: _accentColor,
+  usageAccess: _usageAccess,
   ...runtime
 }: ProviderInstanceConfig) => runtime;
 
-// Display name and accent colour are only labels; changing them must not stop the instance's sessions.
+// Labels and the usage access grant must not stop the instance's sessions; drivers read the grant live.
 const runtimeEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boolean =>
   Equal.equals(withoutPresentation(a), withoutPresentation(b));
 
@@ -92,7 +99,7 @@ const withLivePresentation = (instance: ProviderInstance, created: ProviderInsta
       if (value) next[key] = value;
       else delete next[key];
     }
-    return next;
+    return tagSnapshotInstanceOwner(copySnapshotProvenance(snapshot, next), wrapped);
   };
   const { snapshot, snapshotForCwd } = instance;
   const wrapped: ProviderInstance = {
@@ -106,6 +113,12 @@ const withLivePresentation = (instance: ProviderInstance, created: ProviderInsta
     snapshot: {
       ...snapshot,
       getSnapshot: Effect.suspend(() => snapshot.getSnapshot).pipe(Effect.map(restamp)),
+      ...(snapshot?.sanitizeSnapshot
+        ? {
+            sanitizeSnapshot: (candidate: ServerProvider) =>
+              snapshot.sanitizeSnapshot!(candidate).pipe(Effect.map(restamp)),
+          }
+        : {}),
       refresh: Effect.suspend(() => snapshot.refresh).pipe(Effect.map(restamp)),
       streamChanges: Stream.suspend(() => snapshot.streamChanges).pipe(Stream.map(restamp)),
     },
@@ -260,6 +273,15 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   readonly entry: ProviderInstanceConfig;
   readonly deferSecrets: boolean;
   readonly carriedSecrets?: InstanceSecrets | undefined;
+  readonly getUsageAccessRevocationGeneration?:
+    | ((instanceId: ProviderInstanceId) => Effect.Effect<number>)
+    | undefined;
+  readonly getUsageAccessState?:
+    | ((instanceId: ProviderInstanceId) => Effect.Effect<{
+        readonly allowed: boolean;
+        readonly revocationGeneration: number;
+      }>)
+    | undefined;
 }): Effect.fn.Return<
   | { readonly kind: "live"; readonly live: LiveEntry }
   | {
@@ -278,6 +300,8 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     entry,
     deferSecrets,
     carriedSecrets,
+    getUsageAccessRevocationGeneration,
+    getUsageAccessState,
   } = input;
   const blocked = input.blockedReason(entry.driver);
   if (blocked !== undefined) {
@@ -367,6 +391,24 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   }
 
   const childScope = yield* Scope.fork(parentScope);
+  let fallbackUsageAccess = entry.usageAccess === "allowed";
+  let localUsageAccessGeneration = 0;
+  const readUsageAccessState = getUsageAccessState
+    ? getUsageAccessState(instanceId)
+    : (getUsageAccessRevocationGeneration
+        ? getUsageAccessRevocationGeneration(instanceId)
+        : Effect.succeed(0)
+      ).pipe(
+        Effect.map((revocationGeneration) => ({
+          allowed: fallbackUsageAccess,
+          revocationGeneration,
+        })),
+      );
+  let lastSeenRevocationGeneration = (yield* readUsageAccessState).revocationGeneration;
+  const usageAccess = readUsageAccessState.pipe(Effect.map((state) => state.allowed));
+  const usageAccessGeneration = readUsageAccessState.pipe(
+    Effect.map((state) => localUsageAccessGeneration + state.revocationGeneration),
+  );
 
   const createResult = yield* driver
     .create({
@@ -375,6 +417,8 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       accentColor: entry.accentColor,
       environment: secrets.environment,
       enabled,
+      usageAccess,
+      usageAccessGeneration,
       config:
         secrets.config.length === 0
           ? typedConfig
@@ -401,9 +445,31 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   }
 
   const { instance, setPresentation } = withLivePresentation(createResult.success, entry);
+  const setLiveEntry = (next: ProviderInstanceConfig) => {
+    setPresentation(next);
+    const nextUsageAccess = next.usageAccess === "allowed";
+    if (nextUsageAccess !== fallbackUsageAccess) {
+      fallbackUsageAccess = nextUsageAccess;
+      localUsageAccessGeneration += 1;
+    }
+  };
+  const syncRevocationGeneration = readUsageAccessState.pipe(
+    Effect.map(({ revocationGeneration: current }) => {
+      if (current === lastSeenRevocationGeneration) return false;
+      lastSeenRevocationGeneration = current;
+      return true;
+    }),
+  );
   return {
     kind: "live" as const,
-    live: { instance, scope: childScope, entry, secrets, setPresentation },
+    live: {
+      instance,
+      scope: childScope,
+      entry,
+      secrets,
+      setPresentation: setLiveEntry,
+      syncRevocationGeneration,
+    },
   };
 });
 
@@ -412,13 +478,29 @@ const makeReconcile = <R>(input: {
   readonly driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>;
   readonly blockedReason: BlockedReason;
   readonly parentScope: Scope.Scope;
+  readonly getUsageAccessRevocationGeneration?:
+    | ((instanceId: ProviderInstanceId) => Effect.Effect<number>)
+    | undefined;
+  readonly getUsageAccessState?:
+    | ((instanceId: ProviderInstanceId) => Effect.Effect<{
+        readonly allowed: boolean;
+        readonly revocationGeneration: number;
+      }>)
+    | undefined;
 }): ((
   configMap: ProviderInstanceConfigMap,
   rebuild?: ReadonlySet<ProviderInstanceId>,
   deferSecrets?: boolean,
   carried?: ReadonlyMap<ProviderInstanceId, InstanceSecrets>,
 ) => Effect.Effect<void, never, R | SecretResolver.SecretResolver>) => {
-  const { state, driversById, blockedReason, parentScope } = input;
+  const {
+    state,
+    driversById,
+    blockedReason,
+    parentScope,
+    getUsageAccessRevocationGeneration,
+    getUsageAccessState,
+  } = input;
   return (configMap, rebuild = new Set(), deferSecrets = false, carried = new Map()) =>
     Effect.gen(function* () {
       const previousEntries = yield* Ref.get(state.entries);
@@ -496,12 +578,28 @@ const makeReconcile = <R>(input: {
 
         const existing = previousEntries.get(instanceId);
         if (existing !== undefined && !replacedIds.has(instanceId)) {
+          const revocationAdvanced = yield* existing.syncRevocationGeneration;
+          const usageAccessChanged = existing.entry.usageAccess !== entry.usageAccess;
           if (entryEqual(existing.entry, entry)) {
             builtEntries.set(instanceId, existing);
           } else {
             existing.setPresentation(entry);
             builtEntries.set(instanceId, { ...existing, entry });
             presentationChanged = true;
+          }
+          if (usageAccessChanged || revocationAdvanced) {
+            const { snapshot } = existing.instance;
+            const allowed = entry.usageAccess === "allowed";
+            const notifyUsageAccess = snapshot.onUsageAccessChanged
+              ? revocationAdvanced && allowed
+                ? snapshot
+                    .onUsageAccessChanged(false)
+                    .pipe(Effect.andThen(snapshot.onUsageAccessChanged(true)))
+                : snapshot.onUsageAccessChanged(allowed)
+              : snapshot.refreshUsage
+                ? snapshot.refreshUsage()
+                : snapshot.refresh;
+            yield* notifyUsageAccess.pipe(Effect.ignore, Effect.forkIn(existing.scope));
           }
           continue;
         }
@@ -521,6 +619,8 @@ const makeReconcile = <R>(input: {
           entry,
           deferSecrets,
           carriedSecrets: carried.get(instanceId),
+          getUsageAccessRevocationGeneration,
+          getUsageAccessState,
         });
         if (result.kind === "live") {
           builtEntries.set(instanceId, result.live);
@@ -572,6 +672,15 @@ export const makeProviderInstanceRegistry = Effect.fn(
   readonly configMap: ProviderInstanceConfigMap;
   /** A reason to show instead of running a driver, such as an administrator's policy. */
   readonly blockedReason?: BlockedReason | undefined;
+  readonly getUsageAccessRevocationGeneration?:
+    | ((instanceId: ProviderInstanceId) => Effect.Effect<number>)
+    | undefined;
+  readonly getUsageAccessState?:
+    | ((instanceId: ProviderInstanceId) => Effect.Effect<{
+        readonly allowed: boolean;
+        readonly revocationGeneration: number;
+      }>)
+    | undefined;
 }): Effect.fn.Return<
   {
     readonly registry: ProviderInstanceRegistry["Service"];
@@ -606,6 +715,8 @@ export const makeProviderInstanceRegistry = Effect.fn(
     driversById,
     blockedReason: input.blockedReason ?? (() => undefined),
     parentScope,
+    getUsageAccessRevocationGeneration: input.getUsageAccessRevocationGeneration,
+    getUsageAccessState: input.getUsageAccessState,
   });
   const configMapRef = yield* Ref.make(input.configMap);
   const semaphore = yield* Semaphore.make(1);
@@ -771,6 +882,15 @@ export const layer = <R>(input: {
   readonly drivers: ReadonlyArray<AnyProviderDriver<R>>;
   readonly configMap: ProviderInstanceConfigMap;
   readonly blockedReason?: BlockedReason | undefined;
+  readonly getUsageAccessRevocationGeneration?:
+    | ((instanceId: ProviderInstanceId) => Effect.Effect<number>)
+    | undefined;
+  readonly getUsageAccessState?:
+    | ((instanceId: ProviderInstanceId) => Effect.Effect<{
+        readonly allowed: boolean;
+        readonly revocationGeneration: number;
+      }>)
+    | undefined;
 }): Layer.Layer<
   ProviderInstanceRegistry | ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
   never,

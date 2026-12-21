@@ -36,7 +36,10 @@ const decodeCaptureFailure = Schema.decodeUnknownEffect(PreviewCaptureFailure);
 
 describe("preview IPC methods", () => {
   const invokeCapture = (
-    method: typeof PreviewIpc.startRecording | typeof PreviewIpc.captureScreenshot,
+    method:
+      | typeof PreviewIpc.startRecording
+      | typeof PreviewIpc.captureScreenshot
+      | typeof PreviewIpc.captureFrame,
     manager: Partial<PreviewManager.PreviewManager["Service"]>,
   ) =>
     Effect.scoped(
@@ -108,6 +111,40 @@ describe("preview IPC methods", () => {
         const failure = yield* decodeCaptureFailure(result);
         for (const phrase of guidance) expect(failure.message).toContain(phrase);
       }),
+  );
+
+  effectIt.effect("captures an in-memory preview frame and normalizes frame capture failures", () =>
+    Effect.gen(function* () {
+      const success = yield* invokeCapture(PreviewIpc.captureFrame, {
+        captureFrame: () =>
+          Effect.succeed({
+            dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+            width: 1280,
+            height: 720,
+          }),
+      });
+      expect(success).toEqual({
+        dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+        width: 1280,
+        height: 720,
+      });
+
+      const failed = yield* invokeCapture(PreviewIpc.captureFrame, {
+        captureFrame: (tabId) =>
+          Effect.fail(
+            new PreviewManager.PreviewOperationError({
+              operation: "captureFrame.capturePage",
+              tabId,
+              cause: new Error("Current display surface not available for capture"),
+            }),
+          ),
+      });
+      expect(failed).toEqual({
+        _tag: "PreviewCaptureFailure",
+        reason: "capture-unavailable",
+        stage: "capture-page",
+      });
+    }),
   );
 
   beforeEach(() => {

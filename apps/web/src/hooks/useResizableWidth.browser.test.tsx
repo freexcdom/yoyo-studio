@@ -5,9 +5,15 @@ import { RESIZABLE_WIDTH_PROPERTY, useResizableWidth } from "./useResizableWidth
 
 const STORAGE_KEY = "test:responsive-panel-width";
 
-function Panel({ defaultWidth }: { defaultWidth: number }) {
+function Panel({
+  defaultWidth,
+  storageKey = STORAGE_KEY,
+}: {
+  defaultWidth: number;
+  storageKey?: string;
+}) {
   const { width, setWidth, handlers } = useResizableWidth({
-    storageKey: STORAGE_KEY,
+    storageKey,
     defaultWidth,
     minWidth: 160,
     maxWidth: 560,
@@ -22,6 +28,30 @@ function Panel({ defaultWidth }: { defaultWidth: number }) {
 }
 
 describe("useResizableWidth", () => {
+  it("shares the saved width only while panels use the same key", async () => {
+    const sharedKey = "test:shared-panel-width";
+    const threadKey = "test:thread-panel-width";
+    using _cleanup = {
+      [Symbol.dispose]() {
+        localStorage.removeItem(sharedKey);
+        localStorage.removeItem(threadKey);
+      },
+    };
+    const panels = (key: string) => (
+      <>
+        <Panel defaultWidth={320} storageKey={sharedKey} />
+        <Panel defaultWidth={280} storageKey={key} />
+      </>
+    );
+    await using screen = await render(panels(sharedKey), { router: false });
+    await screen.getByRole("button", { name: "320" }).click();
+    await expect.element(screen.getByRole("button", { name: "350" }).nth(1)).toBeVisible();
+    await screen.rerender(panels(threadKey));
+    await expect.element(screen.getByRole("button", { name: "280" })).toBeVisible();
+    await screen.rerender(panels(sharedKey));
+    await expect.element(screen.getByRole("button", { name: "350" }).nth(1)).toBeVisible();
+  });
+
   it("follows a responsive default until the user saves a width", async () => {
     const previous = localStorage.getItem(STORAGE_KEY);
     localStorage.removeItem(STORAGE_KEY);

@@ -5,6 +5,7 @@ import {
   isPendingUserInputOptionSelected,
   resolvePendingUserInputAnswer,
   setPendingUserInputCustomAnswer,
+  setPendingUserInputOptionNote,
   togglePendingUserInputOptionSelection,
 } from "./pendingUserInput.ts";
 
@@ -216,4 +217,146 @@ it.each([
   );
 
   expect(JSON.stringify(answers)).toBe(`{"__proto__":${json},"name":"Orchestration-first"}`);
+});
+
+describe("setPendingUserInputOptionNote and optionNote resolution", () => {
+  const multiSelectQuestion = {
+    id: "targets",
+    header: "Targets",
+    question: "Which surfaces should we update?",
+    options: [
+      { label: "Web", value: "web" },
+      { label: "Desktop", value: "desktop" },
+    ],
+    multiSelect: true,
+  } as const;
+
+  it("preserves selected options, clears conflicting customAnswer, and appends trimmed note on single/multi select", () => {
+    const notedSingle = setPendingUserInputOptionNote(
+      singleSelectQuestion,
+      { selectedOptionValues: ["Node.js"], customAnswer: "stale custom" },
+      "  Prefer LTS 22  ",
+    );
+    expect(notedSingle).toEqual({
+      customAnswer: "",
+      selectedOptionValues: ["Node.js"],
+      optionNote: "  Prefer LTS 22  ",
+    });
+    expect(resolvePendingUserInputAnswer(singleSelectQuestion, notedSingle)).toEqual({
+      selectedOptionValues: ["Node.js"],
+      optionNote: "Prefer LTS 22",
+    });
+
+    // Whitespace-only note resolves identically to exact selected option.
+    const blankNoteSingle = setPendingUserInputOptionNote(singleSelectQuestion, notedSingle, "   ");
+    expect(resolvePendingUserInputAnswer(singleSelectQuestion, blankNoteSingle)).toBe("Node.js");
+
+    // Multi-select keeps selectedOptionValues separate from trimmed optionNote, or keeps exact array when note is empty.
+    const notedMulti = setPendingUserInputOptionNote(
+      multiSelectQuestion,
+      { selectedOptionValues: ["web", "desktop"] },
+      "  Ship desktop second ",
+    );
+    expect(resolvePendingUserInputAnswer(multiSelectQuestion, notedMulti)).toEqual({
+      selectedOptionValues: ["web", "desktop"],
+      optionNote: "Ship desktop second",
+    });
+    expect(
+      resolvePendingUserInputAnswer(multiSelectQuestion, {
+        selectedOptionValues: ["web", "desktop"],
+        optionNote: "   ",
+      }),
+    ).toEqual(["web", "desktop"]);
+  });
+
+  it("refuses optionNote when allowCustomAnswer or allowOptionNote is false and ignores stale optionNote on resolution", () => {
+    const existing = { selectedOptionValues: ["second"] as const };
+    expect(setPendingUserInputOptionNote(nativeChoiceQuestion, existing, "extra")).toBe(existing);
+    expect(setPendingUserInputOptionNote(nativeChoiceQuestion, undefined, "extra")).toEqual({});
+    expect(
+      resolvePendingUserInputAnswer(nativeChoiceQuestion, {
+        selectedOptionValues: ["second"],
+        optionNote: "should be ignored",
+      }),
+    ).toBe("second");
+
+    const noNoteQuestion = { ...singleSelectQuestion, allowOptionNote: false };
+    const existingSingle = { selectedOptionValues: ["Node.js"] as const };
+    expect(setPendingUserInputOptionNote(noNoteQuestion, existingSingle, "extra")).toBe(
+      existingSingle,
+    );
+    expect(
+      resolvePendingUserInputAnswer(noNoteQuestion, {
+        selectedOptionValues: ["Node.js"],
+        optionNote: "should be ignored",
+      }),
+    ).toBe("Node.js");
+    expect(
+      setPendingUserInputCustomAnswer(noNoteQuestion, existingSingle, "custom manager"),
+    ).toEqual({
+      customAnswer: "custom manager",
+    });
+  });
+
+  it("retains optionNote across option toggles until multi-select becomes empty, and clears it on customAnswer", () => {
+    const withNote = setPendingUserInputOptionNote(
+      multiSelectQuestion,
+      { selectedOptionValues: ["web"] },
+      "focus perf",
+    );
+    const withSecond = togglePendingUserInputOptionSelection(
+      multiSelectQuestion,
+      withNote,
+      "desktop",
+    );
+    expect(withSecond).toEqual({
+      customAnswer: "",
+      selectedOptionValues: ["web", "desktop"],
+      optionNote: "focus perf",
+    });
+
+    const onlyDesktop = togglePendingUserInputOptionSelection(
+      multiSelectQuestion,
+      withSecond,
+      "web",
+    );
+    expect(onlyDesktop.optionNote).toBe("focus perf");
+
+    const clearedAll = togglePendingUserInputOptionSelection(
+      multiSelectQuestion,
+      onlyDesktop,
+      "desktop",
+    );
+    expect(clearedAll).toEqual({ customAnswer: "" });
+    expect(clearedAll.optionNote).toBeUndefined();
+
+    const switchedToCustom = setPendingUserInputCustomAnswer(
+      multiSelectQuestion,
+      withSecond,
+      "Custom rollout plan",
+    );
+    expect(switchedToCustom).toEqual({ customAnswer: "Custom rollout plan" });
+    expect(switchedToCustom.optionNote).toBeUndefined();
+    expect(switchedToCustom.selectedOptionValues).toBeUndefined();
+  });
+
+  it("prefers non-empty customAnswer over selected option + optionNote and builds complete answer map", () => {
+    expect(
+      resolvePendingUserInputAnswer(singleSelectQuestion, {
+        selectedOptionValues: ["Node.js"],
+        optionNote: "with note",
+        customAnswer: "Full custom override",
+      }),
+    ).toBe("Full custom override");
+
+    expect(
+      buildPendingUserInputAnswers([singleSelectQuestion, multiSelectQuestion], {
+        scope: { selectedOptionValues: ["Orchestration-first"], optionNote: "Stage 1 first" },
+        targets: { selectedOptionValues: ["web"], optionNote: "Chromium verified" },
+      }),
+    ).toEqual({
+      scope: { selectedOptionValues: ["Orchestration-first"], optionNote: "Stage 1 first" },
+      targets: { selectedOptionValues: ["web"], optionNote: "Chromium verified" },
+    });
+  });
 });

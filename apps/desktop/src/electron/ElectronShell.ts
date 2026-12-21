@@ -3,10 +3,14 @@ import {
   isLocalEditorFileUrl,
   REMOTE_CAPABLE_EDITOR_IDS,
   remoteSchemeForEditor,
+  type DesktopOpenInFileManagerInput,
+  type DesktopOpenInFileManagerResult,
   type SystemSettingsPane,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
@@ -67,10 +71,71 @@ export function parseSafeExternalUrl(rawUrl: unknown): Option.Option<string> {
   }
 }
 
+// Allow only Windows drive-letter paths (C:\...) or standard UNC shares (\\server\share...),
+// explicitly rejecting DOS device / Win32 object namespaces (\\.\..., \\?\...) before any fs I/O.
+const WINDOWS_DRIVE_ABSOLUTE_PATH = /^[A-Za-z]:\\/u;
+const WINDOWS_UNC_SHARE_PATH =
+  /^\\\\(?![.?]+(?:\\|$))[^\\/?*"<>|\s]+\\(?![.?]+(?:\\|$))[^\\/?*"<>|]+/u;
+
+function normalizeLocalFileManagerPath(
+  rawPath: string,
+  homeDirectory: string,
+  platform: NodeJS.Platform,
+): string | null {
+  if (rawPath.trim().length === 0 || rawPath.includes("\0")) {
+    return null;
+  }
+  const expanded =
+    rawPath === "~"
+      ? homeDirectory
+      : rawPath.startsWith("~/") || rawPath.startsWith("~\\")
+        ? `${homeDirectory.replace(/[\\/]+$/u, "")}${rawPath.slice(1)}`
+        : rawPath;
+  if (platform === "win32") {
+    const normalized = expanded.replaceAll("/", "\\");
+    if (
+      normalized === "\\\\." ||
+      normalized === "\\\\?" ||
+      normalized.startsWith("\\\\.\\") ||
+      normalized.startsWith("\\\\?\\")
+    ) {
+      return null;
+    }
+    if (!WINDOWS_DRIVE_ABSOLUTE_PATH.test(normalized) && !WINDOWS_UNC_SHARE_PATH.test(normalized)) {
+      return null;
+    }
+    return normalized;
+  }
+  if (!expanded.startsWith("/")) {
+    return null;
+  }
+  return expanded.replace(/\/+/gu, "/");
+}
+
+function showItemInFileManager(
+  resolvedPath: string,
+): Effect.Effect<DesktopOpenInFileManagerResult> {
+  return Effect.sync((): DesktopOpenInFileManagerResult => {
+    try {
+      Electron.shell.showItemInFolder(resolvedPath);
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "open-failed",
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
+}
+
 export class ElectronShell extends Context.Service<
   ElectronShell,
   {
     readonly openExternal: (rawUrl: unknown) => Effect.Effect<boolean>;
+    readonly openInFileManager: (
+      input: DesktopOpenInFileManagerInput,
+    ) => Effect.Effect<DesktopOpenInFileManagerResult, never, FileSystem.FileSystem>;
     readonly openSystemSettings: (pane: SystemSettingsPane) => Effect.Effect<boolean>;
     readonly copyText: (text: string) => Effect.Effect<void>;
   }
@@ -88,6 +153,61 @@ export const make = ElectronShell.of({
             () => false,
           ),
         ),
+    });
+  }),
+  openInFileManager: Effect.fn("ElectronShell.openInFileManager")(function* (input) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const platform = yield* HostProcess.Platform;
+    const homeDirectory = yield* HostProcess.HomeDirectory;
+
+    const resolvedPath = normalizeLocalFileManagerPath(input.path, homeDirectory, platform);
+    if (resolvedPath === null) {
+      return {
+        ok: false,
+        code: "invalid-path",
+        message: "Path must be an absolute local path.",
+      } as const;
+    }
+
+    const statResult = yield* fileSystem.stat(resolvedPath).pipe(Effect.result);
+    if (statResult._tag === "Failure") {
+      if (statResult.failure.reason._tag === "NotFound") {
+        return {
+          ok: false,
+          code: "not-found",
+          message: `No file or folder exists at ${resolvedPath}`,
+        } as const;
+      }
+      return {
+        ok: false,
+        code: "open-failed",
+        message: statResult.failure.message,
+      } as const;
+    }
+
+    // Never call shell.openPath on a non-directory file: on Windows that executes .exe/.bat/.cmd/.ps1.
+    if (input.reveal === true || statResult.success.type !== "Directory") {
+      return yield* showItemInFileManager(resolvedPath);
+    }
+
+    return yield* Effect.promise(async (): Promise<DesktopOpenInFileManagerResult> => {
+      try {
+        const errorMessage = await Electron.shell.openPath(resolvedPath);
+        if (errorMessage.trim().length > 0) {
+          return {
+            ok: false,
+            code: "open-failed",
+            message: errorMessage,
+          };
+        }
+        return { ok: true };
+      } catch (error) {
+        return {
+          ok: false,
+          code: "open-failed",
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
     });
   }),
   openSystemSettings: Effect.fn("ElectronShell.openSystemSettings")(function (pane) {

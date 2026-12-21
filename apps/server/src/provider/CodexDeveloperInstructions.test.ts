@@ -79,6 +79,20 @@ describe("Codex device context", () => {
   });
 });
 
+it("gives a delegated Codex thread concise PR and orchestration instructions", () => {
+  const context = buildCodexAdditionalContext(
+    { model: "gpt-6.1-sol" },
+    { browser: false, device: false, subagent: true, linkedEnvironments: false },
+  );
+  const text = Object.values(context)
+    .map((entry) => entry.value)
+    .join("\n");
+  NodeAssert.ok(text.includes("Delegated children never watch PRs"));
+  NodeAssert.ok(!text.includes("watch_pull_request"));
+  NodeAssert.ok(!text.includes("t3_environment_link"));
+  NodeAssert.ok(!text.includes("preview_status"));
+});
+
 function runtimeInstructions(runtime: Parameters<typeof buildCodexAdditionalContext>[0]) {
   return buildCodexAdditionalContext(runtime).t3_code_runtime!.value;
 }

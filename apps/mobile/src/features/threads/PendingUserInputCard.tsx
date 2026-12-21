@@ -34,6 +34,7 @@ import {
 import { useLiveThreadLinkLabels } from "../../state/entities";
 import {
   isPendingUserInputOptionSelected,
+  type PendingUserInputAnswer,
   type PendingUserInputDraftAnswer,
 } from "@t3tools/client-runtime/state/pending-user-input";
 import type { PendingUserInput } from "../../lib/threadActivity";
@@ -53,7 +54,7 @@ export interface PendingUserInputCardProps {
   readonly onLayout?: (event: LayoutChangeEvent) => void;
   readonly onInputFocusChange?: (focused: boolean) => void;
   readonly drafts: Record<string, PendingUserInputDraftAnswer>;
-  readonly answers: Record<string, string | ReadonlyArray<string>> | null;
+  readonly answers: Record<string, PendingUserInputAnswer> | null;
   readonly respondingUserInputId: RuntimeRequestId | null;
   readonly onSelectOption: (
     requestId: RuntimeRequestId,

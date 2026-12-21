@@ -67,8 +67,14 @@ import { ProviderInstanceIcon, providerTextColor } from "./ProviderInstanceIcon"
 import { cn } from "~/lib/utils";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
 import { subagentResumedSince } from "./V2LifecycleRow.logic";
+import { WorktreeDelegateHandoffCard } from "./WorktreeDelegateHandoffCard";
+import {
+  parseDelegateHandoffBrief,
+  scopeChildShellForSubagent,
+  shouldRenderWorktreeHandoffCard,
+} from "./worktreeDelegateHandoff";
 import { Button, InlineButton } from "../ui/button";
-import { T3Wordmark } from "../T3Wordmark";
+import { YoyoStudioLogo } from "../YoyoStudioLogo";
 
 export type { HandoffTimelineRun } from "@t3tools/client-runtime/handoff";
 
@@ -148,7 +154,7 @@ export function V2LifecycleRow(props: {
     return (
       <WorkLogRow
         data-v2-item-type={item.type}
-        icon={<T3Wordmark className="size-4 text-icon-muted" aria-hidden />}
+        icon={<YoyoStudioLogo className="size-4 shrink-0" aria-hidden />}
         label={
           item.title ? (
             <T>
@@ -462,10 +468,44 @@ function SubagentTimelineLink(props: {
     environmentThreadDetails.threadAtom(props.parentRef),
     (thread) => thread?.projection.subagents.find((agent) => agent.id === props.subagentId) ?? null,
   );
+  const threadId = props.threadId;
+  const ownsLiveShellState = useAtomValue(
+    environmentThreadDetails.threadAtom(props.parentRef),
+    (thread) => {
+      if (threadId === null) return false;
+      const siblings = thread?.projection.subagents.filter(
+        (candidate) => candidate.childThreadId === threadId,
+      );
+      if (!siblings || siblings.length <= 1) return true;
+      const activeSiblings = siblings.filter(
+        (candidate) => !SETTLED_SUBAGENT_STATUSES.has(candidate.status),
+      );
+      const pool = activeSiblings.length > 0 ? activeSiblings : siblings;
+      let latest = pool[0]!;
+      let latestMillis = DateTime.toEpochMillis(
+        latest.completedAt ?? latest.updatedAt ?? latest.startedAt,
+      );
+      for (let index = 1; index < pool.length; index += 1) {
+        const candidate = pool[index]!;
+        const candidateMillis = DateTime.toEpochMillis(
+          candidate.completedAt ?? candidate.updatedAt ?? candidate.startedAt,
+        );
+        if (candidateMillis >= latestMillis) {
+          latest = candidate;
+          latestMillis = candidateMillis;
+        }
+      }
+      return latest.id === props.subagentId;
+    },
+  );
   const remote = props.remote ?? agent?.remoteChild;
   const gt = useGT();
   const m = useMessages();
-  const threadId = props.threadId;
+  const rawChildShell =
+    useThreadShell(
+      threadId !== null ? scopeThreadRef(props.parentRef.environmentId, threadId) : null,
+    )?.source ?? null;
+  const childShell = scopeChildShellForSubagent(rawChildShell, ownsLiveShellState);
   // A task in a linked environment opens there, or read-only through this one.
   const remoteOpener = useLinkedThreadOpener(props.parentRef, remote, props.title);
   const trigger = useSideThreadTrigger();
@@ -491,15 +531,49 @@ function SubagentTimelineLink(props: {
     startedAt: isoOrNull(agent?.startedAt ?? props.startedAt),
     completedAt: isoOrNull(agent?.completedAt ?? props.completedAt),
   };
+  const brief = parseDelegateHandoffBrief(result);
+  const avatar = (
+    <EnvironmentSubagentAvatar
+      environmentId={props.parentRef.environmentId}
+      providerInstanceId={props.providerInstanceId}
+      driver={props.driver}
+      remote={remote}
+      status={status ?? undefined}
+    />
+  );
+  if (
+    shouldRenderWorktreeHandoffCard({
+      origin: props.origin,
+      childShell,
+      result,
+      error: childShell?.lastError ?? (failed ? rawDetail : null),
+      decisions: brief.decisions,
+    })
+  ) {
+    return (
+      <WorktreeDelegateHandoffCard
+        avatar={avatar}
+        title={props.title}
+        status={status}
+        liveStatus={liveStatus}
+        statusLabel={statusLabel}
+        settled={settled}
+        result={result}
+        progress={progress}
+        brief={brief}
+        childShell={childShell}
+        remote={remote}
+        timing={timing}
+        eventTimestamp={props.event?.timestamp}
+        open={open}
+        panel={panel}
+        trigger={trigger}
+      />
+    );
+  }
   const content = (
     <>
-      <EnvironmentSubagentAvatar
-        environmentId={props.parentRef.environmentId}
-        providerInstanceId={props.providerInstanceId}
-        driver={props.driver}
-        remote={remote}
-        status={status ?? undefined}
-      />
+      {avatar}
       <span className="min-w-0 flex-1">
         <span className="flex items-baseline gap-2">
           <span className="min-w-0 truncate text-xs font-medium text-foreground">

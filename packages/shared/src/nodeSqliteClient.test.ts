@@ -22,6 +22,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
 
+import * as HostProcess from "./HostProcess.ts";
 import * as SqliteClient from "./nodeSqliteClient.ts";
 
 const startedWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
@@ -29,11 +30,17 @@ const workerExits = vi.hoisted(() => new WeakMap<NodeWorkerThreads.Worker, Promi
 const silentWorkers = vi.hoisted(() => ({ on: false, readyOnTerminate: false }));
 const failingWorkers = vi.hoisted(() => ({ message: undefined as string | undefined }));
 const checkpointWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
+const workerFileAliases = vi.hoisted(() => new Map<string, string>());
 
 vi.mock("node:worker_threads", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeWorkerThreads>();
   class RecordedWorker extends actual.Worker {
     constructor(...args: ConstructorParameters<typeof actual.Worker>) {
+      const options = args[1];
+      const filename = workerFileAliases.get(options?.workerData?.filename);
+      if (filename !== undefined && options !== undefined) {
+        args[1] = { ...options, workerData: { ...options.workerData, filename } };
+      }
       super(
         ...((silentWorkers.on
           ? ["setInterval(() => {}, 1 << 30);", { eval: true }]
@@ -76,6 +83,157 @@ const countEntries = (sql: SqlClient.SqlClient) =>
     sql<{ count: number }>`SELECT COUNT(*) AS count FROM entries`,
     (rows) => rows[0]?.count,
   );
+
+it.effect("batches bound queries on the pinned snapshot and keeps typed values and errors", () =>
+  withReaderClient((sql) =>
+    Effect.gen(function* () {
+      yield* sql`CREATE TABLE related(count INTEGER)`;
+      yield* sql`INSERT INTO related VALUES (1)`;
+      const opened = yield* Deferred.make<void>();
+      const written = yield* Deferred.make<void>();
+      const snapshot = yield* SqliteClient.readOnly(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            assert.equal(yield* countEntries(sql), 1);
+            const worker = startedWorkers.at(-1)!;
+            using requests = vi.spyOn(worker, "postMessage");
+            yield* Deferred.succeed(opened, undefined);
+            yield* Deferred.await(written);
+            const rows = yield* SqliteClient.readBatch(sql, [
+              sql<{ name: string }>`SELECT name FROM entries WHERE name = ${"first"}`,
+              sql<{ count: bigint }>`SELECT count FROM related`,
+              undefined,
+              sql<{
+                value: bigint;
+                data: Uint8Array;
+              }>`SELECT ${9_007_199_254_740_993n} AS value, ${new Uint8Array([0, 5, 255])} AS data`,
+            ]).pipe(Effect.provideService(SqlClient.SafeIntegers, true));
+            assert.lengthOf(requests.mock.calls, 1);
+            assert.deepEqual(rows, [
+              [{ name: "first" }],
+              [{ count: 1n }],
+              [],
+              [{ value: 9_007_199_254_740_993n, data: new Uint8Array([0, 5, 255]) }],
+            ]);
+          }),
+        ),
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(opened);
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`UPDATE entries SET name = 'second'`;
+          yield* sql`UPDATE related SET count = 2`;
+        }),
+      );
+      yield* Deferred.succeed(written, undefined);
+      yield* Fiber.join(snapshot);
+
+      const invalid = yield* SqliteClient.readBatch(sql, [
+        sql`SELECT count FROM related`,
+        sql`SELECT * FROM absent_table`,
+      ]).pipe(Effect.flip);
+      assert.isTrue(SqlError.isSqlError(invalid));
+      assert.equal(invalid.reason.operation, "prepare");
+      assert.include(String(invalid.reason.cause), "absent_table");
+      assert.deepEqual(
+        yield* SqliteClient.readBatch(sql, [
+          sql`SELECT name FROM entries`,
+          sql`SELECT count FROM related`,
+        ]),
+        [[{ name: "second" }], [{ count: 2 }]],
+      );
+
+      const [many, next] = yield* SqliteClient.readBatch(sql, [
+        sql`WITH RECURSIVE numbers(n) AS (
+          VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 17000
+        ) SELECT n FROM numbers`,
+        sql`SELECT count FROM related`,
+      ]);
+      assert.lengthOf(many, 17000);
+      assert.deepEqual(many.at(-1), { n: 17000 });
+      assert.deepEqual(next, [{ count: 2 }]);
+    }),
+  ),
+);
+
+it.effect("interrupts a pending reader batch and rolls back the same connection", () =>
+  withReaderClient((sql) =>
+    Effect.gen(function* () {
+      const read = SqliteClient.readBatch(sql, [sql`SELECT name FROM entries`, sql`SELECT 1 AS n`]);
+      yield* read;
+      const worker = startedWorkers.at(-1)!;
+      const post = worker.postMessage.bind(worker);
+      const waiting = yield* Deferred.make<void>();
+      let queued: object | undefined;
+      using _requests = vi.spyOn(worker, "postMessage").mockImplementation((input: object) => {
+        if ("batch" in input) {
+          queued = input;
+          Deferred.doneUnsafe(waiting, Effect.void);
+          return;
+        }
+        if ("sql" in input && input.sql === "ROLLBACK" && queued !== undefined) {
+          post(queued);
+          queued = undefined;
+        }
+        post(input);
+      });
+      const reader = yield* Effect.forkChild(read);
+      yield* Deferred.await(waiting);
+      const exit = yield* Fiber.interrupt(reader).pipe(Effect.andThen(Fiber.await(reader)));
+      assert.isTrue(Exit.hasInterrupts(exit));
+      assert.isUndefined(queued);
+      assert.equal(yield* countEntries(sql).pipe(SqliteClient.readOnly), 1);
+    }),
+  ),
+);
+
+it.effect("leaves mmap disabled on memory databases and UNC paths", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "sqlite-unc-test-" });
+    const backingFile = path.join(directory, "test.sqlite");
+    const unc = "\\\\.\\UNC\\localhost\\t3-sqlite-test-only\\test.sqlite";
+    yield* Effect.acquireUseRelease(
+      Effect.sync(() => workerFileAliases.set(unc, backingFile)),
+      () =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`PRAGMA journal_mode = WAL`;
+          assert.deepEqual(yield* sql`PRAGMA mmap_size`, [{ mmap_size: 0 }]);
+          assert.deepEqual(
+            yield* SqliteClient.readBatch(sql, [
+              sql`PRAGMA mmap_size`,
+              sql`PRAGMA cache_size`,
+              sql`PRAGMA temp_store`,
+            ]),
+            [[{ mmap_size: 0 }], [{ cache_size: -16384 }], [{ temp_store: 2 }]],
+          );
+        }).pipe(
+          Effect.provide(
+            SqliteClient.layer({
+              filename: unc,
+              memoryMap: true,
+              writerWorker: true,
+              readerWorker: true,
+            }),
+          ),
+        ),
+      () =>
+        Effect.sync(() => {
+          workerFileAliases.delete(unc);
+        }),
+    );
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      assert.deepEqual(yield* SqliteClient.readBatch(sql, [sql`PRAGMA mmap_size`]), [[]]);
+    }).pipe(
+      Effect.provide(
+        SqliteClient.layer({ filename: ":memory:", memoryMap: true, readerWorker: true }),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 const layer = it.layer(SqliteClient.layer({ filename: ":memory:" }));
 
@@ -668,10 +826,17 @@ it.effect("uses the writer when the reader cannot open the database", () =>
       yield* sql`PRAGMA journal_mode = WAL`;
       yield* sql`CREATE TABLE entries(name TEXT NOT NULL)`;
       yield* sql`INSERT INTO entries VALUES ('kept')`;
-      yield* (yield* FileSystem.FileSystem).remove(filename);
       const startedBefore = startedWorkers.length;
-
-      assert.equal(yield* sql.withTransaction(countEntries(sql)).pipe(SqliteClient.readOnly), 1);
+      const firstRead = sql.withTransaction(countEntries(sql)).pipe(SqliteClient.readOnly);
+      const fallback = yield* Effect.acquireUseRelease(
+        Effect.sync(() => workerFileAliases.set(filename, filename + ".missing")),
+        () => firstRead,
+        () =>
+          Effect.sync(() => {
+            workerFileAliases.delete(filename);
+          }),
+      );
+      assert.equal(fallback, 1);
       assert.equal(yield* sql.withTransaction(countEntries(sql)).pipe(SqliteClient.readOnly), 1);
 
       // A read beside an open read transaction must not start a worker on the next slot.
@@ -1047,4 +1212,325 @@ it.effect("keeps writes moving while an outside reader pins the WAL, then trims 
       assert.deepEqual(yield* sql`SELECT COUNT(*) FROM blobs`.values, [[23]]);
     }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([false, true])(
+  "only drains small positive incremental_vacuum batches (writerWorker=%s)",
+  (writerWorker) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-inc-vacuum-" });
+      const filename = writerWorker ? path.join(directory, "state.sqlite") : ":memory:";
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA auto_vacuum = INCREMENTAL`;
+        yield* sql`VACUUM`;
+        yield* sql`CREATE TABLE discarded (value BLOB)`;
+        yield* sql`INSERT INTO discarded VALUES (zeroblob(1048576))`;
+        yield* sql`DROP TABLE discarded`;
+        const freelist = sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`.pipe(
+          Effect.map((rows) => rows[0]?.freelist_count ?? 0),
+        );
+        const before = yield* freelist;
+        assert.isAbove(before, 16);
+
+        assert.lengthOf(yield* sql`PRAGMA incremental_vacuum(4)`, 4);
+        assert.equal(before - (yield* freelist), 4);
+
+        const beforeZero = yield* freelist;
+        assert.isEmpty(yield* sql`PRAGMA incremental_vacuum(0)`);
+        assert.isAbove(yield* freelist, 0);
+        assert.isAtMost(beforeZero - (yield* freelist), 1);
+
+        const beforeOverflow = yield* freelist;
+        assert.isEmpty(yield* sql`PRAGMA incremental_vacuum(10000)`);
+        assert.isAbove(yield* freelist, 0);
+        assert.isAtMost(beforeOverflow - (yield* freelist), 1);
+      }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker })));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("allows concurrent reader workers and foreground writes during withoutMemoryMapping", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-mmap-lease-" });
+    const filename = path.join(directory, "state.sqlite");
+    const windows = yield* HostProcess.isWindows;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`PRAGMA journal_mode = WAL`;
+      yield* sql`CREATE TABLE entries(name TEXT NOT NULL)`;
+      yield* sql`INSERT INTO entries VALUES ('initial')`;
+      const mmapSize = sql<{ readonly mmap_size: number }>`PRAGMA mmap_size`;
+      const writerMmap = yield* mmapSize;
+      if (windows) {
+        assert.deepEqual(writerMmap, [{ mmap_size: 268435456 }]);
+      }
+      // Pre-open reader slot 0 while keeping slot 1 lazy.
+      assert.deepEqual(yield* SqliteClient.readOnly(mmapSize), writerMmap);
+
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const lease = yield* SqliteClient.withoutMemoryMapping(
+        sql,
+        Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+
+      // Concurrent leases serialize on Windows without blocking readers or writes; pass-through elsewhere.
+      const secondEntered = yield* Deferred.make<void>();
+      const secondRelease = yield* Deferred.make<void>();
+      const secondLease = yield* SqliteClient.withoutMemoryMapping(
+        sql,
+        Deferred.succeed(secondEntered, undefined).pipe(
+          Effect.andThen(Deferred.await(secondRelease)),
+        ),
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Effect.yieldNow;
+      assert.equal(yield* Deferred.isDone(secondEntered), !windows);
+
+      const concurrentWork = Effect.gen(function* () {
+        const slot0Held = yield* Deferred.make<void>();
+        const slot0Release = yield* Deferred.make<void>();
+        const slot0 = yield* SqliteClient.readOnly(
+          sql.withTransaction(
+            mmapSize.pipe(
+              Effect.tap(() => Deferred.succeed(slot0Held, undefined)),
+              Effect.tap(() => Deferred.await(slot0Release)),
+            ),
+          ),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(slot0Held);
+        // Slot 0 is occupied, so slot 1 opens lazily while mappings are disabled.
+        const [slot1Mmap] = yield* Effect.all(
+          [
+            SqliteClient.readOnly(mmapSize),
+            sql.withTransaction(sql`INSERT INTO entries VALUES ('during-lease')`),
+          ],
+          { concurrency: 2 },
+        );
+        yield* Deferred.succeed(slot0Release, undefined);
+        const slot0Mmap = yield* Fiber.join(slot0);
+        return { slot0Mmap, slot1Mmap };
+      }).pipe(
+        Effect.timeoutOption("2 seconds"),
+        Effect.onExit(() => Deferred.succeed(release, undefined)),
+      );
+
+      const result = yield* concurrentWork;
+      yield* Fiber.join(lease);
+      if (result._tag !== "Some") {
+        assert.fail("reads and writes must not block on withoutMemoryMapping");
+      }
+      if (windows) {
+        assert.deepEqual(result.value.slot0Mmap, [{ mmap_size: 0 }]);
+        assert.deepEqual(result.value.slot1Mmap, [{ mmap_size: 0 }]);
+      }
+
+      // Second lease enters once the first completes; interrupting it still restores mappings.
+      yield* Deferred.await(secondEntered);
+      yield* Fiber.interrupt(secondLease);
+      assert.deepEqual(yield* mmapSize, writerMmap);
+      assert.deepEqual(yield* SqliteClient.readOnly(mmapSize), writerMmap);
+      assert.deepEqual(yield* SqliteClient.readOnly(sql`SELECT name FROM entries ORDER BY rowid`), [
+        { name: "initial" },
+        { name: "during-lease" },
+      ]);
+    }).pipe(
+      Effect.provide(
+        SqliteClient.layer({
+          filename,
+          readerWorker: true,
+          writerWorker: true,
+          memoryMap: true,
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live.each([
+  { label: "non-windows", platform: "linux" as const, memoryMap: true },
+  { label: "unmapped", platform: "win32" as const, memoryMap: false },
+])("passes through concurrent withoutMemoryMapping leases ($label)", ({ platform, memoryMap }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-mmap-passthrough-" });
+    const filename = path.join(directory, "state.sqlite");
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`PRAGMA journal_mode = WAL`;
+      const firstEntered = yield* Deferred.make<void>();
+      const firstRelease = yield* Deferred.make<void>();
+      const secondEntered = yield* Deferred.make<void>();
+      const first = yield* SqliteClient.withoutMemoryMapping(
+        sql,
+        Deferred.succeed(firstEntered, undefined).pipe(
+          Effect.andThen(Deferred.await(firstRelease)),
+        ),
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(firstEntered);
+      const second = yield* SqliteClient.withoutMemoryMapping(
+        sql,
+        Deferred.succeed(secondEntered, undefined),
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      const entered = yield* Deferred.await(secondEntered).pipe(Effect.timeoutOption("1 second"));
+      yield* Deferred.succeed(firstRelease, undefined);
+      yield* Fiber.join(first);
+      yield* Fiber.join(second);
+      assert.equal(entered._tag, "Some");
+    }).pipe(
+      Effect.provide(
+        SqliteClient.layer({
+          filename,
+          readerWorker: true,
+          writerWorker: true,
+          memoryMap,
+        }),
+      ),
+      Effect.provideService(HostProcess.Platform, platform),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live.each([false, true])(
+  "prevents overlapping short reads from starving mapping cleanup and step-1 cancellation (interrupt=%s)",
+  (interrupt) =>
+    Effect.gen(function* () {
+      if (!(yield* HostProcess.isWindows)) return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-mmap-barrier-" });
+      const filename = path.join(directory, "state.sqlite");
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA journal_mode = WAL`;
+        yield* sql`CREATE TABLE entries(name TEXT NOT NULL)`;
+        yield* sql`INSERT INTO entries VALUES ('seed')`;
+        const mmapSize = sql<{ readonly mmap_size: number }>`PRAGMA mmap_size`;
+        const writerMmap = yield* mmapSize;
+        assert.deepEqual(writerMmap, [{ mmap_size: 268435456 }]);
+        assert.deepEqual(yield* SqliteClient.readOnly(mmapSize), writerMmap);
+
+        const leaseEntered = yield* Deferred.make<void>();
+        const leaseRelease = yield* Deferred.make<void>();
+        const lease = yield* SqliteClient.withoutMemoryMapping(
+          sql,
+          Deferred.succeed(leaseEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(leaseRelease)),
+          ),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(leaseEntered);
+
+        const readerAHeld = yield* Deferred.make<void>();
+        const readerARelease = yield* Deferred.make<void>();
+        const readerA = yield* SqliteClient.readOnly(
+          sql.withTransaction(
+            Deferred.succeed(readerAHeld, undefined).pipe(
+              Effect.andThen(Deferred.await(readerARelease)),
+            ),
+          ),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(readerAHeld);
+
+        const nextLeaseEntered = yield* Deferred.make<void>();
+        const nextLeaseRelease = yield* Deferred.make<void>();
+        const nextLease = yield* SqliteClient.withoutMemoryMapping(
+          sql,
+          Deferred.succeed(nextLeaseEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(nextLeaseRelease)),
+          ),
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+
+        const stopLease = interrupt
+          ? yield* Fiber.interrupt(lease).pipe(Effect.forkChild({ startImmediately: true }))
+          : (yield* Deferred.succeed(leaseRelease, undefined),
+            yield* Fiber.join(lease).pipe(Effect.forkChild({ startImmediately: true })));
+        yield* eventLoopTurn;
+
+        // A new read arriving after cleanup starts waiting must not jump ahead of take(4).
+        const readerBHeld = yield* Deferred.make<void>();
+        const readerBRelease = yield* Deferred.make<void>();
+        const readerB = yield* SqliteClient.readOnly(
+          sql.withTransaction(
+            mmapSize.pipe(
+              Effect.tap(() => Deferred.succeed(readerBHeld, undefined)),
+              Effect.tap(() => Deferred.await(readerBRelease)),
+            ),
+          ),
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* eventLoopTurn;
+        const jumpedAhead = yield* Deferred.isDone(readerBHeld);
+
+        // Releasing readerA alone must finish cleanup even while readerBRelease is still unresolved.
+        yield* Deferred.succeed(readerARelease, undefined);
+        const cleanupResult = yield* Fiber.join(stopLease).pipe(Effect.timeoutOption("2 seconds"));
+        yield* Deferred.succeed(readerBRelease, undefined);
+        const nextEnteredResult = yield* Deferred.await(nextLeaseEntered).pipe(
+          Effect.timeoutOption("2 seconds"),
+        );
+        yield* Deferred.succeed(nextLeaseRelease, undefined);
+        yield* Fiber.join(readerA);
+        yield* Fiber.join(nextLease);
+        const readerBMmap = yield* Fiber.join(readerB);
+
+        assert.isFalse(jumpedAhead, "new reads must queue behind a waiting mapping switch");
+        assert.equal(
+          cleanupResult._tag,
+          "Some",
+          "mapping cleanup must not starve behind new reads",
+        );
+        assert.equal(nextEnteredResult._tag, "Some", "next lease must enter once cleanup finishes");
+        assert.isTrue(readerBMmap[0]?.mmap_size === 0 || readerBMmap[0]?.mmap_size === 268435456);
+        assert.deepEqual(yield* mmapSize, writerMmap);
+
+        // Interrupting Step 1 while waiting for readerC must open the gate for queued readerD.
+        const readerCHeld = yield* Deferred.make<void>();
+        const readerCRelease = yield* Deferred.make<void>();
+        const readerC = yield* SqliteClient.readOnly(
+          sql.withTransaction(
+            Deferred.succeed(readerCHeld, undefined).pipe(
+              Effect.andThen(Deferred.await(readerCRelease)),
+            ),
+          ),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(readerCHeld);
+
+        const cancelledLease = yield* SqliteClient.withoutMemoryMapping(sql, Effect.void).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* eventLoopTurn;
+
+        const readerDHeld = yield* Deferred.make<void>();
+        const readerD = yield* SqliteClient.readOnly(
+          mmapSize.pipe(Effect.tap(() => Deferred.succeed(readerDHeld, undefined))),
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* eventLoopTurn;
+        const readerDJumpedAhead = yield* Deferred.isDone(readerDHeld);
+
+        yield* Fiber.interrupt(cancelledLease);
+        const readerDResult = yield* Fiber.join(readerD).pipe(Effect.timeoutOption("2 seconds"));
+        yield* Deferred.succeed(readerCRelease, undefined);
+        yield* Fiber.join(readerC);
+
+        assert.isFalse(readerDJumpedAhead, "new reads must queue behind step-1 mapping switch");
+        if (readerDResult._tag !== "Some") {
+          assert.fail("interrupting step-1 mapping switch must reopen the gate for queued reads");
+        }
+        assert.deepEqual(readerDResult.value, writerMmap);
+        assert.deepEqual(yield* mmapSize, writerMmap);
+      }).pipe(
+        Effect.provide(
+          SqliteClient.layer({
+            filename,
+            readerWorker: true,
+            writerWorker: true,
+            memoryMap: true,
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

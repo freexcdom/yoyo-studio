@@ -101,6 +101,7 @@ export function createSidebarSortingStrategy(input: {
   cardHeight?: number;
   slimHeight?: number;
   boundaryLabelHeight?: number;
+  unmountedHeights?: ReadonlyMap<string, number>;
 }): SortingStrategy {
   if (input.enabled === false) return () => stationary;
   const { items } = input;
@@ -199,6 +200,8 @@ export function createSidebarSortingStrategy(input: {
           ? cardHeight
           : slimHeight;
       const moved = item.kind === "thread" && item.key === active.key;
+      const unmountedHeight =
+        item.kind === "thread" ? input.unmountedHeights?.get(item.key) : undefined;
       return item.kind === "marker" &&
         (item.marker === "pinned-header" || item.marker === "pinned-divider")
         ? labelHeight
@@ -206,7 +209,8 @@ export function createSidebarSortingStrategy(input: {
           ? slimHeight
           : moved
             ? fallback
-            : (rect?.height ?? fallback);
+            : (rect?.height ??
+              (unmountedHeight === undefined ? fallback : unmountedHeight * scale));
     });
     const firstShelf = items.findIndex(isShelfHeader);
     const shelfRect = rects[firstShelf];

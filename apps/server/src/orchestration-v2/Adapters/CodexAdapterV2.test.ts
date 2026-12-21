@@ -1,4 +1,6 @@
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
+import { codexSupportsRestartSteerReceipts, recordCodexSteers } from "./CodexSteerReceipts.ts";
+import { parseSemver } from "@t3tools/shared/semver";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
   makeProviderTextDeltaCoalescer,
@@ -51,6 +53,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
@@ -64,6 +67,7 @@ import { TestClock } from "effect/testing";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Scope from "effect/Scope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 
 import packageJson from "../../../package.json" with { type: "json" };
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -74,7 +78,9 @@ import * as Orchestrator from "../Orchestrator.ts";
 import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import type { ProviderUsageLimitsReport } from "@t3tools/provider-core/server/snapshot";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
+import { expandEnvironmentReferences } from "../../mcp/mcpEnvironmentReferences.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
@@ -122,6 +128,51 @@ describe("CodexAdapterV2 context usage", () => {
       reasoningOutputTokens: 1_000,
       updatedAt: "2026-08-29T00:00:00.000Z",
     });
+  });
+});
+
+describe("CodexAdapterV2 restart steer receipts", () => {
+  it("gates restart steer receipts to stable Codex 0.166.0 or newer", () => {
+    assert.isFalse(codexSupportsRestartSteerReceipts(null));
+    assert.isFalse(codexSupportsRestartSteerReceipts(parseSemver("0.165.9")));
+    assert.isFalse(codexSupportsRestartSteerReceipts(parseSemver("0.166.0-rc.1")));
+    assert.isFalse(codexSupportsRestartSteerReceipts(parseSemver("0.166.0-alpha.1")));
+    assert.isFalse(codexSupportsRestartSteerReceipts(parseSemver("0.166.1-rc.1")));
+    assert.isFalse(codexSupportsRestartSteerReceipts(parseSemver("0.167.0-alpha.1")));
+    assert.isFalse(codexSupportsRestartSteerReceipts(parseSemver("1.0.0-beta.2")));
+    assert.isTrue(codexSupportsRestartSteerReceipts(parseSemver("0.166.0")));
+    assert.isTrue(codexSupportsRestartSteerReceipts(parseSemver("1.0.0")));
+  });
+
+  it("only the replacement prompt's own receipt consumes its pending steers, once", () => {
+    const messageId = MessageId.make("replacement");
+    const carriedSteerMessageIds = [MessageId.make("one"), MessageId.make("two")];
+    const turn = {
+      subagent: null,
+      input: {
+        threadId: ThreadId.make("thread"),
+        runId: RunId.make("run"),
+        message: {
+          messageId,
+          carriedSteerMessageIds,
+          text: "one\n\ntwo\n\nreplace",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      },
+    } as const;
+    assert.deepEqual(recordCodexSteers({ ...turn, subagent: {} }, messageId), []);
+    assert.deepEqual(recordCodexSteers(turn, "another-message"), []);
+    assert.deepEqual(recordCodexSteers(turn, null), []);
+    assert.deepEqual(
+      recordCodexSteers(turn, messageId).map((event) => [event.messageId, event.status]),
+      [
+        ["one", "completed"],
+        ["two", "completed"],
+      ],
+    );
+    assert.deepEqual(recordCodexSteers(turn, messageId), []);
   });
 });
 
@@ -328,6 +379,118 @@ describe("CodexAdapterV2 runtime policy", () => {
       assert.isDefined(withT3.additionalContext?.["t3_code_runtime"]);
     }),
   );
+
+  it.effect(
+    "injects global computeMode silently into additionalContext without mutating user input text",
+    () =>
+      Effect.gen(function* () {
+        const policy = {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: null,
+        } as const;
+        const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+        const userText = "帮我检查一下顶部栏布局";
+
+        const withoutMode = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-compute-none",
+          codexInput: [{ type: "text", text: userText }],
+          runtimePolicy: policy,
+          modelSelection,
+        });
+        assert.isUndefined(withoutMode.additionalContext?.["t3_code_compute_mode"]);
+
+        for (const computeMode of ["mixed", "google_only", "codex_only"] as const) {
+          const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+            nativeThreadId: `native-compute-${computeMode}`,
+            codexInput: [{ type: "text", text: userText }],
+            runtimePolicy: policy,
+            modelSelection,
+            computeMode,
+          });
+          assert.deepEqual(params.input, [{ type: "text", text: userText }]);
+          assert.equal(params.additionalContext?.["t3_code_compute_mode"]?.kind, "application");
+          assert.include(
+            params.additionalContext?.["t3_code_compute_mode"]?.value ?? "",
+            `<compute_mode mode="${computeMode}">`,
+          );
+        }
+      }),
+  );
+
+  it.effect(
+    "defaults gpt-6 series turns to high reasoning and standard service tier while honoring manual overrides",
+    () =>
+      Effect.gen(function* () {
+        const policy = {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: null,
+        } as const;
+        for (const model of [
+          "gpt-6.2-sol",
+          "gpt-6.2-astra",
+          "gpt-6.1-sol",
+          "gpt-6-sol",
+          "gpt-6-astra",
+          "openai.gpt-6.2-sol",
+        ] as const) {
+          const defaulted = yield* CodexAdapterV2.buildCodexTurnStartParams({
+            nativeThreadId: `native-default-${model}`,
+            codexInput: [{ type: "text", text: "test" }],
+            runtimePolicy: policy,
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model },
+            hasT3Mcp: true,
+          });
+          assert.equal(defaulted.effort, "high");
+          assert.equal(defaulted.serviceTier, "default");
+          assert.equal(defaulted.collaborationMode?.settings.reasoning_effort, "high");
+          assert.include(
+            defaulted.additionalContext?.["t3_code_runtime"]?.value ?? "",
+            "with high reasoning effort",
+          );
+
+          const overridden = yield* CodexAdapterV2.buildCodexTurnStartParams({
+            nativeThreadId: `native-override-${model}`,
+            codexInput: [{ type: "text", text: "test" }],
+            runtimePolicy: policy,
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model,
+              options: [
+                { id: "reasoningEffort", value: "low" },
+                { id: "serviceTier", value: "priority" },
+              ],
+            },
+          });
+          assert.equal(overridden.effort, "low");
+          assert.equal(overridden.serviceTier, "priority");
+          assert.equal(overridden.collaborationMode?.settings.reasoning_effort, "low");
+        }
+
+        const managed = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-managed-gpt6",
+          codexInput: [{ type: "text", text: "test" }],
+          runtimePolicy: policy,
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.2-sol" },
+          omitServiceTier: true,
+        });
+        assert.equal(managed.effort, "high");
+        assert.isUndefined(managed.serviceTier);
+
+        const catalogUnsupported = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-unsupported-gpt6",
+          codexInput: [{ type: "text", text: "test" }],
+          runtimePolicy: policy,
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-mini" },
+          defaultReasoningEffort: null,
+          defaultServiceTier: null,
+        });
+        assert.isUndefined(catalogUnsupported.effort);
+        assert.isUndefined(catalogUnsupported.serviceTier);
+        assert.notProperty(catalogUnsupported.collaborationMode?.settings, "reasoning_effort");
+      }),
+  );
 });
 
 describe("CodexAdapterV2 native protocol logging", () => {
@@ -404,7 +567,11 @@ describe("CodexAdapterV2 native protocol logging", () => {
           params: {
             threadId: "native-1",
             id: "evt-1",
-            http_headers: { Authorization: "Bearer secret-codex-token" },
+            http_headers: {
+              Authorization: "Bearer secret-codex-token",
+              "X-Access-Key": "secret-access-key",
+            },
+            env: { AWS_ACCESS_KEY_ID: "secret-aws-key" },
             usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
           },
         },
@@ -431,11 +598,174 @@ describe("CodexAdapterV2 native protocol logging", () => {
             params: {
               threadId: "native-1",
               id: "evt-1",
-              http_headers: { Authorization: "[REDACTED]" },
+              // A user MCP server's variables are hidden whatever they're called.
+              http_headers: { Authorization: "[REDACTED]", "X-Access-Key": "[REDACTED]" },
+              env: { AWS_ACCESS_KEY_ID: "[REDACTED]" },
               usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
             },
           },
         },
+      });
+    }),
+  );
+
+  it.effect("redacts expanded MCP command, args, url, env, and http_headers in native logs", () =>
+    Effect.gen(function* () {
+      const writes: Array<{
+        readonly event: unknown;
+        readonly threadId: ThreadId | null;
+      }> = [];
+      const logger: ProviderEventLoggers.EventNdjsonLogger = {
+        filePath: "/tmp/events.log",
+        write: (event, threadId) =>
+          Effect.sync(() => {
+            writes.push({ event, threadId });
+          }),
+        close: () => Effect.void,
+      };
+      const providerSessionId = ProviderSessionId.make("provider-session-mcp-redact");
+      const protocolLogger = CodexAdapterV2.makeCodexAppServerProtocolLogger({
+        nativeEventLogger: logger,
+        providerSessionId,
+      });
+      assert.notEqual(protocolLogger, undefined);
+      if (protocolLogger === undefined) {
+        return;
+      }
+
+      const markers = {
+        CMD_SECRET: "SYNTHETIC_MCP_ENV_SECRET_CMD_111",
+        ARG_SECRET: "SYNTHETIC_MCP_ENV_SECRET_ARG_222",
+        URL_SECRET: "SYNTHETIC_MCP_ENV_SECRET_URL_333",
+        ENV_SECRET: "SYNTHETIC_MCP_ENV_SECRET_ENV_444",
+        HDR_SECRET: "SYNTHETIC_MCP_ENV_SECRET_HDR_555",
+        OAUTH_ID_SECRET: "SYNTHETIC_MCP_ENV_SECRET_OAUTH_ID_666",
+        OAUTH_CLIENT_SECRET: "SYNTHETIC_MCP_ENV_SECRET_OAUTH_SEC_777",
+      } as const;
+      const expanded = expandEnvironmentReferences(
+        [
+          {
+            name: "stdio-srv",
+            transport: {
+              type: "stdio",
+              command: "/opt/${CMD_SECRET}/bin/mcp",
+              args: ["--auth", "${ARG_SECRET}"],
+              env: [{ name: "API_TOKEN", value: "${ENV_SECRET}", sensitive: false }],
+            },
+          },
+          {
+            name: "http-srv",
+            transport: {
+              type: "http",
+              url: "https://mcp.example.com/sse?key=${URL_SECRET}",
+              headers: [{ name: "X-Api-Key", value: "${HDR_SECRET}", sensitive: false }],
+              oauth: {
+                clientId: "${OAUTH_ID_SECRET}",
+                clientSecret: { value: "${OAUTH_CLIENT_SECRET}", sensitive: false },
+              },
+            },
+          },
+        ],
+        (name) => markers[name as keyof typeof markers],
+      );
+      assert.deepEqual(expanded.missing, []);
+      const stdioServer = expanded.servers[0]!;
+      const httpServer = expanded.servers[1]!;
+      assert.equal(stdioServer.transport.type, "stdio");
+      assert.equal(httpServer.transport.type, "http");
+      if (stdioServer.transport.type !== "stdio" || httpServer.transport.type !== "http") {
+        return;
+      }
+
+      yield* protocolLogger({
+        direction: "outgoing",
+        stage: "decoded",
+        payload: {
+          id: 10,
+          method: "thread/start",
+          params: {
+            config: {
+              "shell_environment_policy.set.T3CODE_THREAD_ID": "thread-mcp-redact",
+              "mcp_servers.stdio-srv": {
+                command: stdioServer.transport.command,
+                args: [...stdioServer.transport.args],
+                env: Object.fromEntries(stdioServer.transport.env.map((v) => [v.name, v.value])),
+              },
+              "mcp_servers.http-srv": {
+                url: httpServer.transport.url,
+                http_headers: Object.fromEntries(
+                  httpServer.transport.headers.map((v) => [v.name, v.value]),
+                ),
+                oauth: {
+                  client_id: httpServer.transport.oauth?.clientId,
+                  client_secret: httpServer.transport.oauth?.clientSecret?.value,
+                },
+              },
+              "mcp_servers.dotted.command": stdioServer.transport.command,
+              "mcp_servers.dotted.args": [...stdioServer.transport.args],
+              "mcp_servers.dotted.url": httpServer.transport.url,
+              "mcp_servers.dotted.oauth.client_secret":
+                httpServer.transport.oauth?.clientSecret?.value,
+            },
+          },
+        },
+      });
+      yield* protocolLogger({
+        direction: "incoming",
+        stage: "decoded",
+        payload: {
+          id: 11,
+          result: {
+            config: {
+              mcp_servers: {
+                "stdio-srv": {
+                  command: stdioServer.transport.command,
+                  args: [...stdioServer.transport.args],
+                  env: Object.fromEntries(stdioServer.transport.env.map((v) => [v.name, v.value])),
+                },
+                "http-srv": {
+                  url: httpServer.transport.url,
+                  http_headers: Object.fromEntries(
+                    httpServer.transport.headers.map((v) => [v.name, v.value]),
+                  ),
+                  oauth: {
+                    client_id: httpServer.transport.oauth?.clientId,
+                    client_secret: httpServer.transport.oauth?.clientSecret?.value,
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      const serialized = JSON.stringify(writes);
+      for (const marker of Object.values(markers)) {
+        assert.isFalse(
+          serialized.includes(marker),
+          `Expected native protocol log not to include ${marker}`,
+        );
+      }
+      assert.equal(writes.length, 2);
+      const firstEvent = writes[0]!.event as {
+        event: { payload: { params: { config: unknown } } };
+      };
+      assert.deepEqual(firstEvent.event.payload.params.config, {
+        "shell_environment_policy.set.T3CODE_THREAD_ID": "thread-mcp-redact",
+        "mcp_servers.stdio-srv": {
+          command: "[REDACTED]",
+          args: ["[REDACTED]", "[REDACTED]"],
+          env: { API_TOKEN: "[REDACTED]" },
+        },
+        "mcp_servers.http-srv": {
+          url: "[REDACTED]",
+          http_headers: { "X-Api-Key": "[REDACTED]" },
+          oauth: { client_id: "[REDACTED]", client_secret: "[REDACTED]" },
+        },
+        "mcp_servers.dotted.command": "[REDACTED]",
+        "mcp_servers.dotted.args": ["[REDACTED]", "[REDACTED]"],
+        "mcp_servers.dotted.url": "[REDACTED]",
+        "mcp_servers.dotted.oauth.client_secret": "[REDACTED]",
       });
     }),
   );
@@ -698,6 +1028,7 @@ function codexReplayPreamble(input: {
   readonly prompt: string;
   readonly sentPrompt?: string;
   readonly effort?: string;
+  readonly userAgent?: string;
   readonly turnPolicy?: Pick<
     typeof CodexClient.V2TurnStartParams.Type,
     "approvalPolicy" | "sandboxPolicy"
@@ -728,7 +1059,7 @@ function codexReplayPreamble(input: {
       frame: {
         id: 1,
         result: {
-          userAgent: "T3 Code/0.156.1",
+          userAgent: input.userAgent ?? "T3 Code/0.156.1",
           codexHome: "/tmp/codex-home",
           platformFamily: "unix",
           platformOs: "macos",
@@ -843,6 +1174,7 @@ function codexReplayPreamble(input: {
 function withConfigReadBeforeTurnStart(
   entries: ReadonlyArray<CodexReplay.CodexAppServerReplayEntry>,
   threadName = CODEX_TEST_THREAD_TITLE,
+  configValues: Record<string, unknown> = {},
 ): Array<CodexReplay.CodexAppServerReplayEntry> {
   const result: Array<CodexReplay.CodexAppServerReplayEntry> = [];
   let offset = 0;
@@ -880,7 +1212,7 @@ function withConfigReadBeforeTurnStart(
         exchanges.push([
           "config/read",
           { ...(params.cwd === undefined ? {} : { cwd: params.cwd }), includeLayers: false },
-          { config: {}, origins: {} },
+          { config: configValues, origins: {} },
         ]);
       }
       if (frame.method === "turn/start") {
@@ -891,7 +1223,7 @@ function withConfigReadBeforeTurnStart(
         exchanges.push([
           "config/read",
           { cwd: params.cwd, includeLayers: false },
-          { config: {}, origins: {} },
+          { config: configValues, origins: {} },
         ]);
       }
       for (const [method, requestParams, response] of exchanges) {
@@ -928,8 +1260,12 @@ function withConfigReadBeforeTurnStart(
 function withConfigReads(
   transcript: CodexReplay.CodexAppServerReplayTranscript,
   threadName?: string,
+  configValues?: Record<string, unknown>,
 ): CodexReplay.CodexAppServerReplayTranscript {
-  return { ...transcript, entries: withConfigReadBeforeTurnStart(transcript.entries, threadName) };
+  return {
+    ...transcript,
+    entries: withConfigReadBeforeTurnStart(transcript.entries, threadName, configValues),
+  };
 }
 
 function makeCodexReplayTranscript(input: {
@@ -1168,6 +1504,163 @@ describe("CodexAdapterV2 process exit", () => {
       );
       assert.equal(runningAgents, 0);
     }).pipe(Effect.provide(factoryLayer));
+  });
+
+  it.effect("passes isolatedModelCatalogPath and its validated executable to app-server", () => {
+    const spawns: Array<{ command: string; args: readonly string[] }> = [];
+    const factoryLayer = CodexAdapterV2.layerAppServerClientFactory.pipe(
+      Layer.provide(Layer.mock(PortScanner.PortDiscovery)({ trackAgent: () => () => {} })),
+      Layer.provide(
+        Layer.succeed(ProviderEventLoggers.ProviderEventLoggers, {
+          native: undefined,
+          canonical: undefined,
+        }),
+      ),
+      Layer.provide(
+        Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) => {
+            if (command._tag === "StandardCommand") {
+              spawns.push({
+                command: command.command,
+                args: command.args.map((word) =>
+                  typeof word === "string" ? word : Redacted.value(word),
+                ),
+              });
+            }
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(999_999_997),
+                exitCode: Effect.never,
+                isRunning: Effect.succeed(true),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.never,
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          }),
+        ),
+      ),
+    );
+    const catalogPath = String.raw`C:\Users\alice\.t3\caches\codex-model-catalog\abc.json`;
+    return Effect.gen(function* () {
+      const executablePath =
+        (yield* HostProcess.Platform) === "win32"
+          ? String.raw`C:\synthetic\codex.exe`
+          : "/synthetic/codex";
+      const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+        instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+        settings: DEFAULT_CODEX_SETTINGS,
+        environment: {},
+        clientFactory: yield* CodexAdapterV2.CodexAppServerClientFactory,
+        digest: yield* Digest.Digest,
+        fileSystem: yield* FileSystem.FileSystem,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+        serverConfig: yield* ProviderReplayHarness.makeReplayServerConfig("codex-catalog").pipe(
+          Effect.orDie,
+        ),
+        resolveIsolatedModelCatalog: (cwd) =>
+          Effect.sync(() => {
+            assert.equal(cwd, "/fixture/trusted-project");
+            return { executablePath, catalogPath };
+          }),
+      });
+      yield* Effect.scoped(
+        adapter.openSession({
+          threadId: ThreadId.make("thread-codex-catalog"),
+          providerSessionId: ProviderSessionId.make("session-codex-catalog"),
+          runtimePolicy: { ...CODEX_TEST_RUNTIME_POLICY, cwd: "/fixture/trusted-project" },
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+        }),
+      );
+      assert.deepEqual(spawns, [
+        {
+          command: executablePath,
+          args: [
+            "app-server",
+            "-c",
+            "thread_unload_delay_secs=0",
+            "-c",
+            `model_catalog_json=${JSON.stringify(catalogPath)}`,
+          ],
+        },
+      ]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          factoryLayer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+        ),
+      ),
+    );
+  });
+
+  it.effect("stops the app-server's systemd scope once its session closes", () => {
+    const stoppedUnits: Array<string> = [];
+    const agentScope: AgentScopeShape = {
+      wrap: ({ command, args }) =>
+        Effect.succeed({ command, args, unit: "t3code-codex-test.scope" }),
+      oomKilled: () => Effect.succeed(false),
+      stop: (unit) => Effect.sync(() => void stoppedUnits.push(unit)),
+      kill: () => Effect.succeed(false),
+      clear: () => Effect.void,
+    };
+    const factoryLayer = CodexAdapterV2.layerAppServerClientFactory.pipe(
+      Layer.provide(Layer.mock(PortScanner.PortDiscovery)({ trackAgent: () => () => {} })),
+      Layer.provide(
+        Layer.succeed(ProviderEventLoggers.ProviderEventLoggers, {
+          native: undefined,
+          canonical: undefined,
+        }),
+      ),
+      Layer.provide(
+        Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.gen(function* () {
+              const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+              return ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(999_999_998),
+                exitCode: Deferred.await(exited),
+                isRunning: Deferred.isDone(exited).pipe(Effect.map((done) => !done)),
+                kill: () => Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)),
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.never,
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              });
+            }),
+          ),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const factory = yield* CodexAdapterV2.CodexAppServerClientFactory;
+      yield* Effect.scoped(
+        factory.open({
+          instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          threadId: ThreadId.make("thread-codex-scope"),
+          providerSessionId: ProviderSessionId.make("session-codex-scope"),
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          settings: DEFAULT_CODEX_SETTINGS,
+          environment: {},
+        }),
+      );
+      // A daemon the agent detached with setsid stays in this scope after the app-server exits.
+      assert.deepStrictEqual(stoppedUnits, ["t3code-codex-test.scope"]);
+    }).pipe(Effect.provide(factoryLayer), Effect.provideService(AgentScope, agentScope));
   });
 });
 
@@ -1707,6 +2200,176 @@ describe("CodexAdapterV2 session initialize", () => {
   );
 });
 
+describe("CodexAdapterV2 live credits account binding", () => {
+  it.effect.each([
+    {
+      scenario: "workspace switch during the initial read",
+      duringInitialRead: true,
+      workspace: "ws-2",
+    },
+    {
+      scenario: "workspace switch after initial binding",
+      duringInitialRead: false,
+      workspace: "ws-2",
+    },
+    {
+      scenario: "same-account notification during the initial read",
+      duringInitialRead: true,
+      workspace: "ws-1",
+    },
+  ])("handles a $scenario", ({ duringInitialRead, workspace }) =>
+    Effect.gen(function* () {
+      const input = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+      const processed = yield* Queue.unbounded<void>();
+      const initialResponse = yield* Deferred.make<Effect.Effect<unknown>>();
+      const rechecking = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
+      const allowRecheck = yield* Deferred.make<void>();
+      const balances = new Map([
+        ["ws-1", "44281"],
+        ["ws-2", "75"],
+      ]);
+      let currentWorkspace = "ws-1";
+      let pauseInitialRead = duringInitialRead;
+      let accountNotified = false;
+      const emit = (frame: unknown) =>
+        Queue.offer(input, new TextEncoder().encode(JSON.stringify(frame) + "\n"));
+      const client = yield* CodexClient.make(
+        Stdio.make({
+          args: Effect.succeed([]),
+          stdin: Stream.fromQueue(input),
+          stdout: () =>
+            Sink.forEach((chunk: string | Uint8Array) =>
+              Effect.gen(function* () {
+                const { id, method } = JSON.parse(
+                  typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
+                ) as { readonly id?: number; readonly method: string };
+                if (method === "initialize") {
+                  yield* emit({
+                    id,
+                    result: {
+                      userAgent: "codex/0.171.0",
+                      codexHome: "/tmp/codex-home",
+                      platformFamily: "unix",
+                      platformOs: "macos",
+                    },
+                  });
+                }
+                if (method === "account/rateLimits/read") {
+                  const response = emit({
+                    id,
+                    result: {
+                      accountId: currentWorkspace,
+                      rateLimits: {},
+                      rateLimitsByLimitId: null,
+                    },
+                  });
+                  if (pauseInitialRead) {
+                    pauseInitialRead = false;
+                    yield* Deferred.succeed(initialResponse, response);
+                  } else {
+                    yield* response;
+                  }
+                }
+              }),
+            ),
+          stderr: () => Sink.drain,
+        }),
+      );
+      yield* client.handleUnknownServerNotification((method) =>
+        method === "test/processed"
+          ? Queue.offer(processed, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      );
+      const notify = (method: string, params: unknown) =>
+        emit({ method, params }).pipe(
+          Effect.andThen(emit({ method: "test/processed", params: {} })),
+          Effect.andThen(Queue.take(processed)),
+        );
+      const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+        instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+        settings: DEFAULT_CODEX_SETTINGS,
+        environment: {},
+        compatibility: () => Effect.undefined,
+        clientFactory: { open: () => Effect.succeed(client) },
+        resolveUsageLimitsReporter: (client) =>
+          Effect.gen(function* () {
+            if (accountNotified) {
+              yield* Deferred.succeed(rechecking, yield* Effect.fiber);
+              yield* Deferred.await(allowRecheck);
+            }
+            const { accountId } = yield* client.request("account/rateLimits/read", null);
+            if (!accountId) return;
+            return {
+              accountKey: accountId,
+              report: (update: ProviderUsageLimitsReport) =>
+                Effect.sync(() => {
+                  if (update.credits?.balance) balances.set(accountId, update.credits.balance);
+                  return true;
+                }),
+            };
+          }).pipe(Effect.orDie),
+        digest: yield* Digest.Digest,
+        fileSystem: yield* FileSystem.FileSystem,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+        serverConfig: yield* ProviderReplayHarness.makeReplayServerConfig(
+          "codex-credit-account",
+        ).pipe(Effect.orDie),
+      });
+      const opening = yield* adapter
+        .openSession({
+          threadId: ThreadId.make("thread-credit-account"),
+          providerSessionId: ProviderSessionId.make("session-credit-account"),
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        })
+        .pipe(Effect.forkScoped);
+      const releaseInitial = duringInitialRead ? yield* Deferred.await(initialResponse) : undefined;
+      if (releaseInitial === undefined) yield* Fiber.join(opening);
+
+      currentWorkspace = workspace;
+      accountNotified = true;
+      yield* notify("account/updated", { authMode: "chatgpt", planType: "pro" });
+      if (releaseInitial !== undefined) {
+        yield* releaseInitial;
+        yield* Fiber.join(opening);
+      }
+      const pushCredits = () =>
+        notify("account/rateLimits/updated", {
+          rateLimits: {
+            credits: {
+              hasCredits: true,
+              unlimited: false,
+              balance: workspace === "ws-1" ? "44280" : "74",
+            },
+          },
+        });
+      if (duringInitialRead) {
+        yield* pushCredits();
+        assert.strictEqual(balances.get("ws-1"), "44281");
+      }
+
+      yield* Deferred.succeed(allowRecheck, undefined);
+      yield* Fiber.await(yield* Deferred.await(rechecking));
+      yield* pushCredits();
+      assert.strictEqual(balances.get("ws-1"), workspace === "ws-1" ? "44280" : "44281");
+      assert.strictEqual(
+        balances.get("ws-2"),
+        duringInitialRead && workspace === "ws-2" ? "74" : "75",
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+});
+
 describe("CodexAdapterV2 post-settle continuation", () => {
   // The harness notifies after every recorded event or continuation, so a wait
   // re-checks exactly when the state it reads changes. Subscribing before the
@@ -1734,6 +2397,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     promptSuggestions: Effect.Effect<boolean> = Effect.succeed(false),
     onNotification: (method: string) => Effect.Effect<void> = () => Effect.void,
     models?: CodexAdapterV2.CodexAdapterV2Options["models"],
+    adapterOverrides?: {
+      readonly settings?: CodexAdapterV2.CodexAdapterV2Options["settings"] | undefined;
+      readonly readCodexBoostMode?:
+        | CodexAdapterV2.CodexAdapterV2Options["readCodexBoostMode"]
+        | undefined;
+      readonly onCodexBoostExpired?:
+        | CodexAdapterV2.CodexAdapterV2Options["onCodexBoostExpired"]
+        | undefined;
+      readonly resolveRuntime?: CodexAdapterV2.CodexAdapterV2Options["resolveRuntime"] | undefined;
+      readonly configValues?: Record<string, unknown> | undefined;
+    },
   ) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1746,7 +2420,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         [];
       const commandStopWatchers: Array<PortScanner.AgentCommandStopWatcher> = [];
       const driver = yield* CodexReplay.makeReplayDriver(
-        withConfigReads(transcript),
+        withConfigReads(transcript, undefined, adapterOverrides?.configValues),
         beforeEmitInbound === undefined ? {} : { beforeEmitInbound },
       );
       const clientFactory: CodexAdapterV2.CodexAppServerClientFactoryShape = {
@@ -1793,11 +2467,20 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       };
       const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
         instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
-        settings: DEFAULT_CODEX_SETTINGS,
+        settings: adapterOverrides?.settings ?? DEFAULT_CODEX_SETTINGS,
         environment: {},
         clientFactory,
         ...(onUsageLimits ? { onUsageLimits } : {}),
         ...(models ? { models } : {}),
+        ...(adapterOverrides?.readCodexBoostMode
+          ? { readCodexBoostMode: adapterOverrides.readCodexBoostMode }
+          : {}),
+        ...(adapterOverrides?.onCodexBoostExpired
+          ? { onCodexBoostExpired: adapterOverrides.onCodexBoostExpired }
+          : {}),
+        ...(adapterOverrides?.resolveRuntime
+          ? { resolveRuntime: adapterOverrides.resolveRuntime }
+          : {}),
         digest: yield* Digest.Digest,
         fileSystem,
         idAllocator,
@@ -2297,7 +2980,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         makeCodexReplayTranscript({
           scenario: "steer-app-context",
           entries: [
-            ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Work." }),
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId,
+              prompt: "Work.",
+            }),
             ...steerFrame(4, [note, "What did the app report?"]),
             ...steerFrame(5, ["And now?"]),
             {
@@ -2361,6 +3048,332 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.effect.each([
+    {
+      codex: "records it before ack",
+      recorded: "before-ack",
+      rejected: false,
+      end: "completed",
+    },
+    {
+      codex: "records it after ack",
+      recorded: "after-ack",
+      rejected: false,
+      end: "completed",
+    },
+    {
+      codex: "drops it on Stop",
+      recorded: "never",
+      rejected: false,
+      end: "interrupted",
+    },
+    {
+      codex: "rejects it",
+      recorded: "never",
+      rejected: true,
+      end: "completed",
+    },
+  ] as const)("a steer stays pending until Codex records it: Codex $codex", (scenario) =>
+    Effect.gen(function* () {
+      const nativeThreadId = `steer-delivery-thread-${scenario.end}-${scenario.recorded}-${scenario.rejected}`;
+      const nativeTurnId = `steer-delivery-turn-${scenario.end}-${scenario.recorded}-${scenario.rejected}`;
+      const steerMessageId = MessageId.make("message-steer-delivery");
+      const steerItem = {
+        type: "userMessage",
+        id: "steer-delivery-item",
+        clientId: steerMessageId,
+        content: [{ type: "text", text: "Use the smaller change.", text_elements: [] }],
+      };
+      const recordEntries = (["item/started", "item/completed"] as const).map((method) => ({
+        type: "emit_inbound" as const,
+        label: method,
+        frame: {
+          method,
+          params: { threadId: nativeThreadId, turnId: nativeTurnId, item: steerItem },
+        },
+      }));
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: `steer-delivery-${scenario.end}-${scenario.recorded}-${scenario.rejected}`,
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId,
+              prompt: "Work.",
+              userAgent: "T3 Code/0.166.0",
+            }),
+            {
+              type: "expect_outbound",
+              label: "turn/steer",
+              frame: {
+                id: 4,
+                method: "turn/steer",
+                params: {
+                  threadId: nativeThreadId,
+                  clientUserMessageId: steerMessageId,
+                  expectedTurnId: nativeTurnId,
+                  input: [{ type: "text", text: "Use the smaller change." }],
+                },
+              },
+            },
+            ...(scenario.recorded === "before-ack" ? recordEntries : []),
+            {
+              type: "emit_inbound",
+              frame: scenario.rejected
+                ? { id: 4, error: { code: -32600, message: "no active turn to steer" } }
+                : { id: 4, result: { turnId: nativeTurnId } },
+            },
+            ...(scenario.recorded === "after-ack" ? recordEntries : []),
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: scenario.end }),
+                },
+              },
+            },
+          ],
+        }),
+      );
+      const turnInput = makeCodexTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make(
+          `steer-delivery-${scenario.end}-${scenario.recorded}-${scenario.rejected}`,
+        ),
+        text: "Work.",
+      });
+      yield* harness.runtime.startTurn(turnInput);
+      yield* harness.until(() =>
+        harness.events.some(
+          (event) =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.nativeTurnRef?.nativeId === nativeTurnId,
+        ),
+      );
+      const providerTurnId = harness.events.flatMap((event) =>
+        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+      )[0];
+      assert.isDefined(providerTurnId);
+      if (providerTurnId === undefined) return;
+      const steered = yield* harness.runtime
+        .steerTurn({
+          ...turnInput,
+          providerTurnId,
+          message: {
+            ...turnInput.message,
+            messageId: steerMessageId,
+            text: "Use the smaller change.",
+          },
+        })
+        .pipe(Effect.exit);
+      assert.equal(Exit.isFailure(steered), scenario.rejected);
+      yield* harness.firstTerminal;
+      assert.equal(harness.terminalEvents()[0]?.status, scenario.end);
+      assert.deepEqual(
+        harness.events.flatMap((event) =>
+          event.type === "steer.updated"
+            ? [{ messageId: event.messageId, status: event.status, runId: event.runId }]
+            : [],
+        ),
+        [
+          { messageId: steerMessageId, status: "pending", runId: turnInput.runId },
+          ...(scenario.rejected || scenario.recorded !== "never"
+            ? [{ messageId: steerMessageId, status: "completed", runId: turnInput.runId }]
+            : []),
+        ],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect.each([
+    { userAgent: "T3 Code/0.166.0-rc.1", expected: false },
+    { userAgent: "T3 Code/0.166.1-rc.1", expected: false },
+    { userAgent: "T3 Code/0.167.0-alpha.1", expected: false },
+    { userAgent: "T3 Code/1.0.0-beta.2", expected: false },
+    { userAgent: "T3 Code/0.166.0", expected: true },
+    { userAgent: "T3 Code/1.0.0", expected: true },
+  ] as const)(
+    "negotiates restart steer receipts strictly for stable >= 0.166.0 ($userAgent)",
+    ({ userAgent, expected }) =>
+      Effect.gen(function* () {
+        const safeId = userAgent.replace(/[^a-zA-Z0-9.-]/g, "_");
+        const nativeThreadId = `steer-version-thread-${safeId}`;
+        const nativeTurnId = `steer-version-turn-${safeId}`;
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: `steer-version-${safeId}`,
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId,
+                prompt: "Check version.",
+                userAgent,
+              }),
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          }),
+        );
+        assert.equal(harness.runtime.supportsRestartSteerReceipts?.(), expected);
+        const turnInput = makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(`steer-version-${safeId}`),
+          text: "Check version.",
+        });
+        yield* harness.runtime.startTurn(turnInput);
+        yield* harness.firstTerminal;
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each(["omitted", "null"] as const)(
+    "keeps legacy Codex 0.156.1 steers free of pending receipt tracking when clientId is %s",
+    (clientIdMode) =>
+      Effect.gen(function* () {
+        const nativeThreadId = `legacy-steer-thread-${clientIdMode}`;
+        const nativeTurnId = `legacy-steer-turn-${clientIdMode}`;
+        const steerMessageId = MessageId.make(`message-legacy-steer-${clientIdMode}`);
+        const steerItem = {
+          type: "userMessage",
+          id: `legacy-steer-item-${clientIdMode}`,
+          ...(clientIdMode === "null" ? { clientId: null } : {}),
+          content: [{ type: "text", text: "Legacy steer.", text_elements: [] }],
+        };
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: `legacy-steer-${clientIdMode}`,
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId,
+                prompt: "Work.",
+                userAgent: "T3 Code/0.156.1",
+              }),
+              {
+                type: "expect_outbound",
+                label: "turn/steer",
+                frame: {
+                  id: 4,
+                  method: "turn/steer",
+                  params: {
+                    threadId: nativeThreadId,
+                    expectedTurnId: nativeTurnId,
+                    input: [{ type: "text", text: "Legacy steer." }],
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: { id: 4, result: { turnId: nativeTurnId } },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "item/started",
+                  params: { threadId: nativeThreadId, turnId: nativeTurnId, item: steerItem },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "item/completed",
+                  params: { threadId: nativeThreadId, turnId: nativeTurnId, item: steerItem },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          }),
+        );
+        assert.isFalse(harness.runtime.supportsRestartSteerReceipts?.());
+        const turnInput = makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(`legacy-steer-${clientIdMode}`),
+          text: "Work.",
+        });
+        yield* harness.runtime.startTurn(turnInput);
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.nativeTurnRef?.nativeId === nativeTurnId,
+          ),
+        );
+        const providerTurnId = harness.events.flatMap((event) =>
+          event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+        )[0];
+        assert.isDefined(providerTurnId);
+        if (providerTurnId === undefined) return;
+        yield* harness.runtime.steerTurn({
+          ...turnInput,
+          providerTurnId,
+          message: {
+            ...turnInput.message,
+            messageId: steerMessageId,
+            text: "Legacy steer.",
+          },
+        });
+        yield* harness.firstTerminal;
+        assert.deepEqual(
+          harness.events.filter((event) => event.type === "steer.updated"),
+          [],
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("a speed change with no message updates Codex's next-turn settings", () =>
     Effect.gen(function* () {
       const nativeThreadId = "picker-tier-thread";
@@ -2369,7 +3382,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         makeCodexReplayTranscript({
           scenario: "picker-service-tier",
           entries: [
-            ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Work." }),
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId,
+              prompt: "Work.",
+              userAgent: "T3 Code/0.166.0",
+            }),
             {
               type: "expect_outbound",
               label: "thread/settings/update",
@@ -2863,6 +3881,108 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
       });
       assert.deepEqual(threadSources, [undefined, "subagent"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("adds the user's MCP servers and skill switches as their own config keys", () =>
+    Effect.gen(function* () {
+      const scenario = "user-mcp-servers";
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        environmentId: EnvironmentId.make("environment-codex-user-tools"),
+        threadId: ThreadId.make(`thread-${scenario}`),
+        providerSessionId: `provider-session-${scenario}`,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer secret-codex-token",
+        browserToolsAvailable: true,
+        tools: {
+          servers: [
+            {
+              name: "linear",
+              transport: {
+                type: "http",
+                url: "https://mcp.linear.app/mcp",
+                headers: [{ name: "Authorization", value: "Bearer lin", sensitive: true }],
+              },
+            },
+            {
+              name: "gmail",
+              transport: {
+                type: "http",
+                url: "https://gmailmcp.googleapis.com/mcp/v1",
+                headers: [],
+                oauth: {
+                  clientId: "client-id",
+                  clientSecret: { value: "client-secret", sensitive: true },
+                },
+              },
+            },
+          ],
+          disabledSkills: ["grill-me"],
+          fingerprint: "a",
+        },
+      });
+      const requests: Array<{ readonly config: Record<string, unknown> }> = [];
+      yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario,
+          // The thread's skill switches are owned config, which replay checks.
+          entries: codexReplayPreamble({
+            nativeThreadId: "user-mcp-thread",
+            nativeTurnId: "unused",
+            prompt: "unused",
+          })
+            .slice(0, 5)
+            .map((entry) =>
+              entry.type === "expect_outbound" && entry.label === "thread/start"
+                ? {
+                    ...entry,
+                    frame: {
+                      id: 2,
+                      method: "thread/start",
+                      params: {
+                        config: {
+                          ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+                          skills: { config: [{ name: "grill-me", enabled: false }] },
+                        },
+                      },
+                    },
+                  }
+                : entry,
+            ),
+        }),
+        () => Effect.void,
+        (method, params) =>
+          Effect.sync(() => {
+            if (method === "thread/start") {
+              requests.push(params as { readonly config: Record<string, unknown> });
+            }
+          }),
+      );
+      const config = requests[0]?.config ?? {};
+      // One key per server, so launch-argument servers survive like with t3-code.
+      assert.deepEqual(config["mcp_servers.linear"], {
+        url: "https://mcp.linear.app/mcp",
+        http_headers: { Authorization: "Bearer lin" },
+      });
+      // A client the user registered with Google, which offers no self-registration.
+      assert.deepEqual(config["mcp_servers.gmail"], {
+        url: "https://gmailmcp.googleapis.com/mcp/v1",
+        http_headers: {},
+        oauth: { client_id: "client-id", client_secret: "client-secret" },
+      });
+      assert.isUndefined(config.mcp_servers);
+      assert.deepEqual(config.skills, { config: [{ name: "grill-me", enabled: false }] });
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -3674,7 +4794,18 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           event.type === "runtime_request.updated" ? [event.runtimeRequest] : [],
         )[0];
       yield* harness.until(() => questionItem() !== undefined && request() !== undefined);
-      const publishedId = questionItem()!.questions[0]!.id;
+      const publishedQuestion = questionItem()!.questions[0]!;
+      assert.equal(publishedQuestion.allowOptionNote, false);
+      const rejectedNote = yield* harness.runtime
+        .respondToRuntimeRequest({
+          requestId: request()!.id,
+          answers: {
+            [publishedQuestion.id]: { selectedOptionValues: ["A"], optionNote: "B" },
+          },
+        })
+        .pipe(Effect.result);
+      assert.equal(rejectedNote._tag, "Failure");
+      const publishedId = publishedQuestion.id;
       yield* harness.runtime.respondToRuntimeRequest({
         requestId: request()!.id,
         answers: { [publishedId]: ["A"] },
@@ -4441,6 +5572,3277 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.effect(
+    "only injects automatic gpt-6 high/default turn params when verified by a non-custom live catalog entry",
+    () =>
+      Effect.gen(function* () {
+        const verifiedCapabilities = {
+          optionDescriptors: [
+            {
+              id: "reasoningEffort",
+              label: "Reasoning",
+              type: "select" as const,
+              options: [
+                { id: "low", label: "Low" },
+                { id: "medium", label: "Medium" },
+                { id: "high", label: "High", isDefault: true },
+              ],
+              currentValue: "high",
+            },
+            {
+              id: "serviceTier",
+              label: "Service Tier",
+              type: "select" as const,
+              options: [
+                { id: "default", label: "Standard", isDefault: true },
+                { id: "priority", label: "Fast" },
+                { id: "ultrafast", label: "Ultrafast" },
+              ],
+              currentValue: "default",
+            },
+          ],
+        };
+        const builtInGpt62Sol: ServerProviderModel = {
+          slug: "gpt-6.2-sol",
+          name: "GPT-6.2-Sol",
+          isCustom: false,
+          capabilities: verifiedCapabilities,
+        };
+        const builtInGpt54: ServerProviderModel = {
+          slug: "gpt-5.4",
+          name: "GPT-5.4",
+          isCustom: false,
+          capabilities: verifiedCapabilities,
+        };
+        const customGpt6Alias: ServerProviderModel = {
+          slug: "gpt-6-custom-alias",
+          name: "GPT-6 Custom Alias",
+          isCustom: true,
+          capabilities: verifiedCapabilities,
+        };
+        const builtInGpt6MiniNoHigh: ServerProviderModel = {
+          slug: "gpt-6-mini",
+          name: "GPT-6 Mini",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select" as const,
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "medium", label: "Medium", isDefault: true },
+                ],
+                currentValue: "medium",
+              },
+            ],
+          },
+        };
+
+        const runTurnStartCheck = (testCase: {
+          readonly name: string;
+          readonly model: string;
+          readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
+          readonly models: ReadonlyArray<ServerProviderModel>;
+          readonly expectedEffort?: string;
+          readonly expectedServiceTier?: string;
+        }) =>
+          Effect.gen(function* () {
+            const nativeThreadId = `thread-${testCase.name}`;
+            const nativeTurnId = `turn-${testCase.name}`;
+            const capturedTurnStarts: Array<Record<string, unknown>> = [];
+            const transcript = makeCodexReplayTranscript({
+              scenario: `catalog-default-${testCase.name}`,
+              entries: [
+                ...codexReplayPreamble({
+                  nativeThreadId,
+                  nativeTurnId,
+                  prompt: "Check defaults.",
+                }).slice(0, 5),
+                {
+                  type: "expect_outbound",
+                  label: "turn/start",
+                  frame: {
+                    id: 3,
+                    method: "turn/start",
+                    params: {
+                      threadId: nativeThreadId,
+                      input: [{ type: "text", text: "Check defaults." }],
+                      cwd: "/workspace",
+                      model: testCase.model,
+                      approvalPolicy: {
+                        granular: {
+                          mcp_elicitations: true,
+                          request_permissions: false,
+                          rules: false,
+                          sandbox_approval: false,
+                          skill_approval: false,
+                        },
+                      },
+                      approvalsReviewer: "user",
+                      sandboxPolicy: { type: "dangerFullAccess" },
+                      summary: "auto",
+                      ...(testCase.expectedEffort === undefined
+                        ? {}
+                        : { effort: testCase.expectedEffort }),
+                      ...(testCase.expectedServiceTier === undefined
+                        ? {}
+                        : { serviceTier: testCase.expectedServiceTier }),
+                      collaborationMode: {
+                        mode: "default",
+                        settings: {
+                          model: testCase.model,
+                          ...(testCase.expectedEffort === undefined
+                            ? {}
+                            : { reasoning_effort: testCase.expectedEffort }),
+                        },
+                      },
+                    },
+                  },
+                },
+                {
+                  type: "emit_inbound",
+                  frame: {
+                    id: 3,
+                    result: {
+                      turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+                    },
+                  },
+                },
+                {
+                  type: "emit_inbound",
+                  frame: {
+                    method: "turn/started",
+                    params: {
+                      threadId: nativeThreadId,
+                      turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+                    },
+                  },
+                },
+                {
+                  type: "emit_inbound",
+                  frame: {
+                    method: "turn/completed",
+                    params: {
+                      threadId: nativeThreadId,
+                      turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                    },
+                  },
+                },
+              ],
+            });
+            const harness = yield* makeCodexReplayHarness(
+              transcript,
+              () => Effect.void,
+              (method, params) =>
+                method === "turn/start" && Predicate.isObject(params)
+                  ? Effect.sync(() => {
+                      capturedTurnStarts.push(params);
+                    })
+                  : Effect.void,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              Effect.succeed(testCase.models),
+            );
+            const modelSelection: ModelSelection = {
+              instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+              model: testCase.model,
+              ...(testCase.options ? { options: testCase.options } : {}),
+            };
+            yield* harness.runtime.startTurn({
+              ...makeCodexTestTurnInput({
+                threadId: harness.threadId,
+                providerThread: harness.providerThread,
+                now: yield* DateTime.now,
+                attemptId: RunAttemptId.make(`attempt-${testCase.name}`),
+                text: "Check defaults.",
+              }),
+              modelSelection,
+            });
+            yield* harness.firstTerminal;
+            assert.equal(harness.terminalEvents()[0]?.status, "completed");
+            assert.equal(capturedTurnStarts.length, 1);
+            const sent = capturedTurnStarts[0]!;
+            assert.equal(sent["effort"], testCase.expectedEffort);
+            assert.equal(sent["serviceTier"], testCase.expectedServiceTier);
+            const collab = sent["collaborationMode"];
+            const settings =
+              Predicate.isObject(collab) && Predicate.isObject(collab["settings"])
+                ? collab["settings"]
+                : undefined;
+            assert.equal(settings?.["reasoning_effort"], testCase.expectedEffort);
+          }).pipe(Effect.scoped);
+
+        const explicitOptions = [
+          { id: "reasoningEffort", value: "medium" },
+          { id: "serviceTier", value: "ultrafast" },
+        ] as const;
+
+        // 1. Verified non-custom live catalog entry injects high + default and still honors explicit choices.
+        yield* runTurnStartCheck({
+          name: "verified-builtin-default",
+          model: "gpt-6.2-sol",
+          models: [builtInGpt62Sol],
+          expectedEffort: "high",
+          expectedServiceTier: "default",
+        });
+        yield* runTurnStartCheck({
+          name: "verified-builtin-explicit",
+          model: "gpt-6.2-sol",
+          options: explicitOptions,
+          models: [builtInGpt62Sol],
+          expectedEffort: "medium",
+          expectedServiceTier: "ultrafast",
+        });
+
+        // 2. Empty/refreshing or non-matching catalog omits automatic fields while keeping explicit choices.
+        for (const [label, models] of [
+          ["empty-catalog", []],
+          ["other-model-only", [builtInGpt54]],
+        ] as const) {
+          for (const model of ["gpt-6-mini", "gpt-6.2-sol"] as const) {
+            yield* runTurnStartCheck({
+              name: `${label}-${model}-omits-auto`,
+              model,
+              models,
+            });
+            yield* runTurnStartCheck({
+              name: `${label}-${model}-keeps-explicit`,
+              model,
+              options: explicitOptions,
+              models,
+              expectedEffort: "medium",
+              expectedServiceTier: "ultrafast",
+            });
+          }
+        }
+
+        // 3. Custom gateway alias with borrowed capabilities omits automatic fields while keeping explicit choices.
+        yield* runTurnStartCheck({
+          name: "custom-alias-omits-auto",
+          model: "gpt-6-custom-alias",
+          models: [builtInGpt54, customGpt6Alias],
+        });
+        yield* runTurnStartCheck({
+          name: "custom-alias-keeps-explicit",
+          model: "gpt-6-custom-alias",
+          options: explicitOptions,
+          models: [builtInGpt54, customGpt6Alias],
+          expectedEffort: "medium",
+          expectedServiceTier: "ultrafast",
+        });
+
+        // 4. Built-in gpt-6 model lacking high effort and serviceTier omits automatic fields.
+        yield* runTurnStartCheck({
+          name: "builtin-no-high-omits-auto",
+          model: "gpt-6-mini",
+          models: [builtInGpt6MiniNoHigh],
+        });
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "elevates serviceTier per turn during active Codex Boost mode without mutating modelSelection and resets on expiry",
+    () =>
+      Effect.gen(function* () {
+        const builtInGpt62Sol: ServerProviderModel = {
+          slug: "gpt-6.2-sol",
+          name: "GPT-6.2 Sol",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "high", label: "High", isDefault: true },
+                ],
+                currentValue: "high",
+              },
+              {
+                id: "serviceTier",
+                label: "Speed",
+                type: "select",
+                options: [
+                  { id: "default", label: "Standard", isDefault: true },
+                  { id: "priority", label: "Fast" },
+                  { id: "ultrafast", label: "Ultrafast" },
+                ],
+                currentValue: "default",
+              },
+            ],
+          },
+        };
+        const builtInGpt62Astra: ServerProviderModel = {
+          slug: "gpt-6.2-astra",
+          name: "GPT-6.2 Astra",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "serviceTier",
+                label: "Speed",
+                type: "select",
+                options: [
+                  { id: "default", label: "Standard", isDefault: true },
+                  { id: "priority", label: "Fast" },
+                ],
+                currentValue: "default",
+              },
+            ],
+          },
+        };
+        const builtInFastOnly: ServerProviderModel = {
+          slug: "gpt-5.4-fast",
+          name: "GPT-5.4 Fast",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "serviceTier",
+                label: "Speed",
+                type: "select",
+                options: [
+                  { id: "default", label: "Standard", isDefault: true },
+                  { id: "fast", label: "Fast" },
+                ],
+                currentValue: "default",
+              },
+            ],
+          },
+        };
+        const bareCustomAlias: ServerProviderModel = {
+          slug: "gpt-6-bare-alias",
+          name: "GPT-6 Bare Alias",
+          isCustom: true,
+          capabilities: builtInGpt62Sol.capabilities,
+        };
+        const explicitCustomModelCapabilities = {
+          optionDescriptors: [
+            {
+              id: "serviceTier",
+              label: "Speed",
+              type: "select" as const,
+              options: [
+                { id: "default", label: "Standard", isDefault: true },
+                { id: "priority", label: "Fast" },
+              ],
+              currentValue: "default",
+            },
+          ],
+        };
+        const explicitCustomModel: ServerProviderModel = {
+          slug: "gpt-6-explicit-custom",
+          name: "GPT-6 Explicit Custom",
+          isCustom: true,
+          capabilities: explicitCustomModelCapabilities,
+        };
+
+        const runBoostCase = (testCase: {
+          readonly name: string;
+          readonly model: string;
+          readonly options?: ModelSelection["options"];
+          readonly models: ReadonlyArray<ServerProviderModel>;
+          readonly customModels?: CodexSettings["customModels"];
+          readonly boost: {
+            readonly enabled: boolean;
+            readonly tier?: "fast" | "ultrafast";
+            readonly autoDisableAt: string | null;
+          };
+          readonly omitServiceTier?: boolean;
+          readonly expectedEffort?: string;
+          readonly expectedServiceTier?: string;
+          readonly expectedExpiredCalls?: number;
+          readonly turnStartedBeforeResponse?: boolean;
+        }) =>
+          Effect.gen(function* () {
+            const capturedTurnStarts: Array<Record<string, unknown>> = [];
+            const capturedProviderTurns: Array<OrchestrationV2ProviderTurn> = [];
+            let expiredCalls = 0;
+            const nativeThreadId = `native-thread-boost-${testCase.name}`;
+            const nativeTurnId = `native-turn-boost-${testCase.name}`;
+            const turnStartReply: CodexReplay.CodexAppServerReplayEntry = {
+              type: "emit_inbound",
+              frame: {
+                id: 3,
+                result: {
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+                },
+              },
+            };
+            const turnStartedNotification: CodexReplay.CodexAppServerReplayEntry = {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/started",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+                },
+              },
+            };
+            const transcript = makeCodexReplayTranscript({
+              scenario: `boost-${testCase.name}`,
+              entries: [
+                ...codexReplayPreamble({
+                  nativeThreadId,
+                  nativeTurnId,
+                  prompt: "Check boost.",
+                }).slice(0, 5),
+                {
+                  type: "expect_outbound",
+                  label: "turn/start",
+                  frame: {
+                    id: 3,
+                    method: "turn/start",
+                    params: {
+                      threadId: nativeThreadId,
+                      input: [{ type: "text", text: "Check boost." }],
+                      cwd: "/workspace",
+                      model: testCase.model,
+                      approvalPolicy: {
+                        granular: {
+                          mcp_elicitations: true,
+                          request_permissions: false,
+                          rules: false,
+                          sandbox_approval: false,
+                          skill_approval: false,
+                        },
+                      },
+                      approvalsReviewer: "user",
+                      sandboxPolicy: { type: "dangerFullAccess" },
+                      summary: "auto",
+                      ...(testCase.expectedEffort === undefined
+                        ? {}
+                        : { effort: testCase.expectedEffort }),
+                      ...(testCase.expectedServiceTier === undefined
+                        ? {}
+                        : { serviceTier: testCase.expectedServiceTier }),
+                      collaborationMode: {
+                        mode: "default",
+                        settings: {
+                          model: testCase.model,
+                          ...(testCase.expectedEffort === undefined
+                            ? {}
+                            : { reasoning_effort: testCase.expectedEffort }),
+                        },
+                      },
+                    },
+                  },
+                },
+                ...(testCase.turnStartedBeforeResponse
+                  ? [turnStartedNotification, turnStartReply]
+                  : [turnStartReply, turnStartedNotification]),
+                {
+                  type: "emit_inbound",
+                  frame: {
+                    method: "turn/completed",
+                    params: {
+                      threadId: nativeThreadId,
+                      turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                    },
+                  },
+                },
+              ],
+            });
+            const harness = yield* makeCodexReplayHarness(
+              transcript,
+              (event) =>
+                event.type === "provider_turn.updated"
+                  ? Effect.sync(() => {
+                      capturedProviderTurns.push(event.providerTurn);
+                    })
+                  : Effect.void,
+              (method, params) =>
+                method === "turn/start" && Predicate.isObject(params)
+                  ? Effect.sync(() => {
+                      capturedTurnStarts.push(params);
+                    })
+                  : Effect.void,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              Effect.succeed(testCase.models),
+              {
+                ...(testCase.customModels
+                  ? {
+                      settings: {
+                        ...DEFAULT_CODEX_SETTINGS,
+                        customModels: testCase.customModels,
+                      },
+                    }
+                  : {}),
+                readCodexBoostMode: Effect.succeed(testCase.boost),
+                onCodexBoostExpired: Effect.sync(() => {
+                  expiredCalls += 1;
+                }),
+                ...(testCase.omitServiceTier
+                  ? {
+                      resolveRuntime: Effect.succeed({
+                        config: DEFAULT_CODEX_SETTINGS,
+                        environment: {},
+                        revision: "token-sharing-test",
+                      }),
+                    }
+                  : {}),
+              },
+            );
+            const originalOptions = testCase.options
+              ? testCase.options.map((entry) => ({ ...entry }))
+              : undefined;
+            const modelSelection: ModelSelection = {
+              instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+              model: testCase.model,
+              ...(testCase.options ? { options: testCase.options } : {}),
+            };
+            yield* harness.runtime.startTurn({
+              ...makeCodexTestTurnInput({
+                threadId: harness.threadId,
+                providerThread: harness.providerThread,
+                now: yield* DateTime.now,
+                attemptId: RunAttemptId.make(`attempt-boost-${testCase.name}`),
+                text: "Check boost.",
+              }),
+              modelSelection,
+            });
+            yield* harness.firstTerminal;
+            assert.equal(harness.terminalEvents()[0]?.status, "completed");
+            assert.equal(capturedTurnStarts.length, 1);
+            assert.equal(capturedTurnStarts[0]?.["serviceTier"], testCase.expectedServiceTier);
+            assert.equal(expiredCalls, testCase.expectedExpiredCalls ?? 0);
+            // Both running and completed provider_turn.updated records carry the actual wire tier.
+            const runningTurn = capturedProviderTurns.find((turn) => turn.status === "running");
+            const completedTurn = capturedProviderTurns.find((turn) => turn.status === "completed");
+            assert.equal(runningTurn?.serviceTier, testCase.expectedServiceTier);
+            assert.equal(completedTurn?.serviceTier, testCase.expectedServiceTier);
+            // Boost must never mutate the caller's saved ModelSelection.
+            assert.deepEqual(modelSelection.options, originalOptions);
+          }).pipe(Effect.scoped);
+
+        const futureDeadline = DateTime.formatIso(DateTime.makeUnsafe(60_000));
+        const expiredDeadline = DateTime.formatIso(DateTime.makeUnsafe(0));
+
+        // 1. Boost active elevates verified live catalog models to their highest supported tier,
+        //    covering both turn/start-response-first and turn/started-notification-first paths.
+        yield* runBoostCase({
+          name: "sol-ultrafast",
+          model: "gpt-6.2-sol",
+          options: [{ id: "serviceTier", value: "default" }],
+          models: [builtInGpt62Sol],
+          boost: { enabled: true, autoDisableAt: futureDeadline },
+          expectedEffort: "high",
+          expectedServiceTier: "ultrafast",
+        });
+        yield* runBoostCase({
+          name: "sol-ultrafast-notification-first",
+          model: "gpt-6.2-sol",
+          options: [{ id: "serviceTier", value: "default" }],
+          models: [builtInGpt62Sol],
+          boost: { enabled: true, autoDisableAt: futureDeadline },
+          expectedEffort: "high",
+          expectedServiceTier: "ultrafast",
+          turnStartedBeforeResponse: true,
+        });
+        yield* runBoostCase({
+          name: "astra-priority",
+          model: "gpt-6.2-astra",
+          options: [{ id: "serviceTier", value: "default" }],
+          models: [builtInGpt62Astra],
+          boost: { enabled: true, autoDisableAt: null },
+          expectedServiceTier: "priority",
+        });
+        yield* runBoostCase({
+          name: "fast-only",
+          model: "gpt-5.4-fast",
+          models: [builtInFastOnly],
+          boost: { enabled: true, autoDisableAt: futureDeadline },
+          expectedServiceTier: "fast",
+        });
+
+        // 1b. tier: "fast" caps gpt-6.2-sol at "priority" (never "ultrafast"), even when the
+        //     saved thread selection is "default" or "ultrafast", without mutating ModelSelection.
+        yield* runBoostCase({
+          name: "sol-fast-tier-from-default",
+          model: "gpt-6.2-sol",
+          options: [{ id: "serviceTier", value: "default" }],
+          models: [builtInGpt62Sol],
+          boost: { enabled: true, tier: "fast", autoDisableAt: futureDeadline },
+          expectedEffort: "high",
+          expectedServiceTier: "priority",
+        });
+        yield* runBoostCase({
+          name: "sol-fast-tier-caps-ultrafast",
+          model: "gpt-6.2-sol",
+          options: [{ id: "serviceTier", value: "ultrafast" }],
+          models: [builtInGpt62Sol],
+          boost: { enabled: true, tier: "fast", autoDisableAt: futureDeadline },
+          expectedEffort: "high",
+          expectedServiceTier: "priority",
+        });
+        yield* runBoostCase({
+          name: "fast-only-under-fast-tier",
+          model: "gpt-5.4-fast",
+          models: [builtInFastOnly],
+          boost: { enabled: true, tier: "fast", autoDisableAt: futureDeadline },
+          expectedServiceTier: "fast",
+        });
+        yield* runBoostCase({
+          name: "token-sharing-omits-fast-tier",
+          model: "gpt-6.2-sol",
+          options: [{ id: "serviceTier", value: "default" }],
+          models: [builtInGpt62Sol],
+          boost: { enabled: true, tier: "fast", autoDisableAt: futureDeadline },
+          omitServiceTier: true,
+          expectedEffort: "high",
+        });
+
+        // 2. Token-sharing sessions strictly omit serviceTier even when boost is active.
+        yield* runBoostCase({
+          name: "token-sharing-omits",
+          model: "gpt-6.2-sol",
+          options: [{ id: "serviceTier", value: "default" }],
+          models: [builtInGpt62Sol],
+          boost: { enabled: true, autoDisableAt: futureDeadline },
+          omitServiceTier: true,
+          expectedEffort: "high",
+        });
+
+        // 3. Empty/missing catalog and bare custom aliases do not inject unverified tiers.
+        yield* runBoostCase({
+          name: "empty-catalog-skips",
+          model: "gpt-6.2-sol",
+          models: [],
+          boost: { enabled: true, autoDisableAt: futureDeadline },
+        });
+        yield* runBoostCase({
+          name: "bare-custom-alias-skips",
+          model: "gpt-6-bare-alias",
+          models: [builtInGpt62Sol, bareCustomAlias],
+          customModels: ["gpt-6-bare-alias"],
+          boost: { enabled: true, autoDisableAt: futureDeadline },
+        });
+
+        // 4. Custom model with user-declared capabilities honors its declared boost tier.
+        yield* runBoostCase({
+          name: "explicit-custom-boosts",
+          model: "gpt-6-explicit-custom",
+          models: [builtInGpt62Sol, explicitCustomModel],
+          customModels: [
+            {
+              slug: "gpt-6-explicit-custom",
+              name: "GPT-6 Explicit Custom",
+              capabilities: explicitCustomModelCapabilities,
+            },
+          ],
+          boost: { enabled: true, autoDisableAt: futureDeadline },
+          expectedServiceTier: "priority",
+        });
+
+        // 5. Disabled or expired boost immediately restores saved tier; expired triggers reset.
+        yield* runBoostCase({
+          name: "disabled-restores-default",
+          model: "gpt-6.2-sol",
+          options: [{ id: "serviceTier", value: "default" }],
+          models: [builtInGpt62Sol],
+          boost: { enabled: false, autoDisableAt: null },
+          expectedEffort: "high",
+          expectedServiceTier: "default",
+        });
+        yield* runBoostCase({
+          name: "expired-restores-and-resets",
+          model: "gpt-6.2-sol",
+          options: [{ id: "serviceTier", value: "default" }],
+          models: [builtInGpt62Sol],
+          boost: { enabled: true, autoDisableAt: expiredDeadline },
+          expectedEffort: "high",
+          expectedServiceTier: "default",
+          expectedExpiredCalls: 1,
+        });
+
+        // 6. Capacity retry after mid-turn applyServiceTier + Boost disabled sends saved default (never sticky ultrafast).
+        yield* Effect.gen(function* () {
+          const boostRef = yield* Ref.make<{
+            readonly enabled: boolean;
+            readonly autoDisableAt: string | null;
+          }>({ enabled: true, autoDisableAt: futureDeadline });
+          const nativeThreadId = "native-thread-boost-retry-isolation";
+          const firstNativeTurnId = "native-turn-boost-retry-0";
+          const retryNativeTurnId = "native-turn-boost-retry-1";
+          const capacityError = {
+            message: "Selected model is at capacity. Please try a different model.",
+            codexErrorInfo: "serverOverloaded",
+          };
+          const allowFailure = yield* Deferred.make<void>();
+          const capturedTurnStarts: Array<Record<string, unknown>> = [];
+          const capturedProviderTurns: Array<OrchestrationV2ProviderTurn> = [];
+          const savedSelection: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-6.2-sol",
+            options: [{ id: "serviceTier", value: "default" }],
+          };
+          const transcript = makeCodexReplayTranscript({
+            scenario: "boost-capacity-retry-isolation",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: firstNativeTurnId,
+                prompt: "Retry cleanly.",
+              }).slice(0, 5),
+              {
+                type: "expect_outbound",
+                label: "turn/start-initial",
+                frame: {
+                  id: 3,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Retry cleanly." }],
+                    cwd: "/workspace",
+                    model: "gpt-6.2-sol",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    effort: "high",
+                    serviceTier: "ultrafast",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-6.2-sol", reasoning_effort: "high" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 3,
+                  result: {
+                    turn: makeCodexReplayTurn({ id: firstNativeTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: firstNativeTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "thread/settings/update",
+                frame: {
+                  id: 4,
+                  method: "thread/settings/update",
+                  params: { threadId: nativeThreadId, serviceTier: "ultrafast" },
+                },
+              },
+              { type: "emit_inbound", frame: { id: 4, result: {} } },
+              {
+                type: "emit_inbound",
+                label: "capacity-failure-error",
+                frame: {
+                  method: "error",
+                  params: {
+                    threadId: nativeThreadId,
+                    turnId: firstNativeTurnId,
+                    willRetry: false,
+                    error: capacityError,
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: {
+                      ...makeCodexReplayTurn({ id: firstNativeTurnId, status: "failed" }),
+                      error: capacityError,
+                    },
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/start-retry",
+                frame: {
+                  id: 5,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [],
+                    cwd: "/workspace",
+                    model: "gpt-6.2-sol",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    effort: "high",
+                    serviceTier: "default",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-6.2-sol", reasoning_effort: "high" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 5,
+                  result: {
+                    turn: makeCodexReplayTurn({ id: retryNativeTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: retryNativeTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: retryNativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            (event) =>
+              event.type === "provider_turn.updated"
+                ? Effect.sync(() => {
+                    capturedProviderTurns.push(event.providerTurn);
+                  })
+                : Effect.void,
+            (method, params) =>
+              method === "turn/start" && Predicate.isObject(params)
+                ? Effect.sync(() => {
+                    capturedTurnStarts.push(params);
+                  })
+                : Effect.void,
+            undefined,
+            (entry) =>
+              entry.label === "capacity-failure-error" ? Deferred.await(allowFailure) : Effect.void,
+            undefined,
+            undefined,
+            undefined,
+            Effect.succeed([builtInGpt62Sol]),
+            {
+              readCodexBoostMode: Ref.get(boostRef),
+            },
+          );
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-boost-retry-isolation"),
+              text: "Retry cleanly.",
+            }),
+            modelSelection: savedSelection,
+          });
+          // Mid-turn settings update while Boost is still ON sends ultrafast without polluting explicitServiceTier.
+          yield* (
+            harness.runtime.applyModelSelection?.({
+              providerThread: harness.providerThread,
+              modelSelection: savedSelection,
+            }) ?? Effect.void
+          );
+          // Turn Boost OFF before the capacity failure triggers automatic retry.
+          yield* Ref.set(boostRef, { enabled: false, autoDisableAt: null });
+          yield* Deferred.succeed(allowFailure, undefined);
+          yield* TestClock.adjust("10 seconds");
+          yield* harness.firstTerminal;
+          assert.equal(harness.terminalEvents()[0]?.status, "completed");
+          assert.equal(capturedTurnStarts.length, 2);
+          assert.equal(capturedTurnStarts[0]?.["serviceTier"], "ultrafast");
+          assert.equal(capturedTurnStarts[1]?.["serviceTier"], "default");
+          const finalCompletedTurn = capturedProviderTurns.findLast(
+            (turn) => turn.status === "completed",
+          );
+          assert.equal(finalCompletedTurn?.serviceTier, "default");
+        }).pipe(Effect.scoped);
+
+        // 7. Same native thread, model without explicit serviceTier or gpt-6 override (gpt-5.4-fast):
+        //    Turn 1 (Boost ON) sends "fast"; Turn 2 (Boost OFF) explicitly restores baseline "default";
+        //    Turn 3 (Boost still OFF) omits serviceTier again without mutating modelSelection.
+        yield* Effect.gen(function* () {
+          const boostRef = yield* Ref.make<{
+            readonly enabled: boolean;
+            readonly autoDisableAt: string | null;
+          }>({ enabled: true, autoDisableAt: futureDeadline });
+          const nativeThreadId = "native-thread-boost-sticky-restore";
+          const turn1Id = "native-turn-boost-sticky-1";
+          const turn2Id = "native-turn-boost-sticky-2";
+          const turn3Id = "native-turn-boost-sticky-3";
+          const capturedTurnStarts: Array<Record<string, unknown>> = [];
+          const capturedProviderTurns: Array<OrchestrationV2ProviderTurn> = [];
+          const terminalCount = yield* Ref.make(0);
+          const turn1Done = yield* Deferred.make<void>();
+          const turn2Done = yield* Deferred.make<void>();
+          const turn3Done = yield* Deferred.make<void>();
+          const savedSelectionWithoutTier: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-5.4-fast",
+          };
+          const transcript = makeCodexReplayTranscript({
+            scenario: "boost-sticky-restore-next-turn",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: turn1Id,
+                prompt: "Turn 1 boosted.",
+              }).slice(0, 5),
+              {
+                type: "expect_outbound",
+                label: "turn/start-1",
+                frame: {
+                  id: 3,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Turn 1 boosted." }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4-fast",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    serviceTier: "fast",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4-fast" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 3,
+                  result: { turn: makeCodexReplayTurn({ id: turn1Id, status: "inProgress" }) },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn1Id, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn1Id, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/start-2",
+                frame: {
+                  id: 4,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Turn 2 unboosted." }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4-fast",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    serviceTier: "default",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4-fast" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 4,
+                  result: { turn: makeCodexReplayTurn({ id: turn2Id, status: "inProgress" }) },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn2Id, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn2Id, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/start-3",
+                frame: {
+                  id: 5,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Turn 3 steady." }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4-fast",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4-fast" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 5,
+                  result: { turn: makeCodexReplayTurn({ id: turn3Id, status: "inProgress" }) },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn3Id, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn3Id, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            (event) =>
+              Effect.gen(function* () {
+                if (event.type === "provider_turn.updated") {
+                  capturedProviderTurns.push(event.providerTurn);
+                } else if (event.type === "turn.terminal") {
+                  const n = yield* Ref.updateAndGet(terminalCount, (count) => count + 1);
+                  if (n === 1) yield* Deferred.succeed(turn1Done, undefined);
+                  if (n === 2) yield* Deferred.succeed(turn2Done, undefined);
+                  if (n === 3) yield* Deferred.succeed(turn3Done, undefined);
+                }
+              }),
+            (method, params) =>
+              method === "turn/start" && Predicate.isObject(params)
+                ? Effect.sync(() => {
+                    capturedTurnStarts.push(params);
+                  })
+                : Effect.void,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            Effect.succeed([builtInFastOnly]),
+            {
+              readCodexBoostMode: Ref.get(boostRef),
+            },
+          );
+
+          // Turn 1: Boost ON -> elevates to "fast".
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-sticky-1"),
+              text: "Turn 1 boosted.",
+            }),
+            modelSelection: savedSelectionWithoutTier,
+          });
+          yield* Deferred.await(turn1Done);
+
+          // Turn 2: Boost OFF on the SAME native thread -> explicitly restores baseline "default".
+          yield* Ref.set(boostRef, { enabled: false, autoDisableAt: null });
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-sticky-2"),
+              text: "Turn 2 unboosted.",
+            }),
+            providerTurnOrdinal: 2,
+            modelSelection: savedSelectionWithoutTier,
+          });
+          yield* Deferred.await(turn2Done);
+
+          // Turn 3: Boost still OFF -> baseline already restored, omits serviceTier cleanly.
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-sticky-3"),
+              text: "Turn 3 steady.",
+            }),
+            providerTurnOrdinal: 3,
+            modelSelection: savedSelectionWithoutTier,
+          });
+          yield* Deferred.await(turn3Done);
+
+          assert.equal(capturedTurnStarts.length, 3);
+          assert.equal(capturedTurnStarts[0]?.["serviceTier"], "fast");
+          assert.equal(capturedTurnStarts[1]?.["serviceTier"], "default");
+          assert.equal(capturedTurnStarts[2]?.["serviceTier"], undefined);
+          assert.equal(savedSelectionWithoutTier.options, undefined);
+          const completedTurns = capturedProviderTurns.filter(
+            (turn) => turn.status === "completed",
+          );
+          assert.equal(completedTurns.length, 3);
+          assert.equal(completedTurns[0]?.serviceTier, "fast");
+          assert.equal(completedTurns[1]?.serviceTier, "default");
+          assert.equal(completedTurns[2]?.serviceTier, undefined);
+        }).pipe(Effect.scoped);
+
+        // 8. Same native thread, gpt-5.4-fast WITHOUT explicit serviceTier:
+        //    Boost ON -> mid-turn applyModelSelection -> Boost OFF -> capacity retry
+        //    explicitly restores "default" without mutating modelSelection.
+        yield* Effect.gen(function* () {
+          const boostRef = yield* Ref.make<{
+            readonly enabled: boolean;
+            readonly autoDisableAt: string | null;
+          }>({ enabled: true, autoDisableAt: futureDeadline });
+          const nativeThreadId = "native-thread-boost-sticky-retry";
+          const firstNativeTurnId = "native-turn-boost-sticky-retry-0";
+          const retryNativeTurnId = "native-turn-boost-sticky-retry-1";
+          const capacityError = {
+            message: "Selected model is at capacity. Please try a different model.",
+            codexErrorInfo: "serverOverloaded",
+          };
+          const allowFailure = yield* Deferred.make<void>();
+          const capturedTurnStarts: Array<Record<string, unknown>> = [];
+          const capturedProviderTurns: Array<OrchestrationV2ProviderTurn> = [];
+          const savedSelectionWithoutTier: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-5.4-fast",
+          };
+          const transcript = makeCodexReplayTranscript({
+            scenario: "boost-sticky-retry-no-explicit-tier",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: firstNativeTurnId,
+                prompt: "Retry without explicit tier.",
+              }).slice(0, 5),
+              {
+                type: "expect_outbound",
+                label: "turn/start-initial",
+                frame: {
+                  id: 3,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Retry without explicit tier." }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4-fast",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    serviceTier: "fast",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4-fast" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 3,
+                  result: {
+                    turn: makeCodexReplayTurn({ id: firstNativeTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: firstNativeTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "thread/settings/update",
+                frame: {
+                  id: 4,
+                  method: "thread/settings/update",
+                  params: { threadId: nativeThreadId, serviceTier: "fast" },
+                },
+              },
+              { type: "emit_inbound", frame: { id: 4, result: {} } },
+              {
+                type: "emit_inbound",
+                label: "capacity-failure-error",
+                frame: {
+                  method: "error",
+                  params: {
+                    threadId: nativeThreadId,
+                    turnId: firstNativeTurnId,
+                    willRetry: false,
+                    error: capacityError,
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: {
+                      ...makeCodexReplayTurn({ id: firstNativeTurnId, status: "failed" }),
+                      error: capacityError,
+                    },
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/start-retry",
+                frame: {
+                  id: 5,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [],
+                    cwd: "/workspace",
+                    model: "gpt-5.4-fast",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    serviceTier: "default",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4-fast" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 5,
+                  result: {
+                    turn: makeCodexReplayTurn({ id: retryNativeTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: retryNativeTurnId, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: retryNativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            (event) =>
+              event.type === "provider_turn.updated"
+                ? Effect.sync(() => {
+                    capturedProviderTurns.push(event.providerTurn);
+                  })
+                : Effect.void,
+            (method, params) =>
+              method === "turn/start" && Predicate.isObject(params)
+                ? Effect.sync(() => {
+                    capturedTurnStarts.push(params);
+                  })
+                : Effect.void,
+            undefined,
+            (entry) =>
+              entry.label === "capacity-failure-error" ? Deferred.await(allowFailure) : Effect.void,
+            undefined,
+            undefined,
+            undefined,
+            Effect.succeed([builtInFastOnly]),
+            {
+              readCodexBoostMode: Ref.get(boostRef),
+            },
+          );
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-sticky-retry"),
+              text: "Retry without explicit tier.",
+            }),
+            modelSelection: savedSelectionWithoutTier,
+          });
+          yield* (
+            harness.runtime.applyModelSelection?.({
+              providerThread: harness.providerThread,
+              modelSelection: savedSelectionWithoutTier,
+            }) ?? Effect.void
+          );
+          yield* Ref.set(boostRef, { enabled: false, autoDisableAt: null });
+          yield* Deferred.succeed(allowFailure, undefined);
+          yield* TestClock.adjust("10 seconds");
+          yield* harness.firstTerminal;
+          assert.equal(harness.terminalEvents()[0]?.status, "completed");
+          assert.equal(capturedTurnStarts.length, 2);
+          assert.equal(capturedTurnStarts[0]?.["serviceTier"], "fast");
+          assert.equal(capturedTurnStarts[1]?.["serviceTier"], "default");
+          assert.equal(savedSelectionWithoutTier.options, undefined);
+          const finalCompletedTurn = capturedProviderTurns.findLast(
+            (turn) => turn.status === "completed",
+          );
+          assert.equal(finalCompletedTurn?.serviceTier, "default");
+        }).pipe(Effect.scoped);
+
+        // 9. First Boost elevation occurs mid-turn via applyModelSelection after a non-Boost start:
+        //    preserves config.service_tier ("priority") as the pre-Boost baseline instead of "default".
+        yield* Effect.gen(function* () {
+          const builtInGpt54Ultrafast: ServerProviderModel = {
+            slug: "gpt-5.4",
+            name: "GPT-5.4",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "serviceTier",
+                  label: "Speed",
+                  type: "select",
+                  options: [
+                    { id: "default", label: "Standard", isDefault: true },
+                    { id: "priority", label: "Fast" },
+                    { id: "ultrafast", label: "Ultrafast" },
+                  ],
+                  currentValue: "priority",
+                },
+              ],
+            },
+          };
+          const boostRef = yield* Ref.make<{
+            readonly enabled: boolean;
+            readonly autoDisableAt: string | null;
+          }>({ enabled: false, autoDisableAt: null });
+          const nativeThreadId = "native-thread-boost-midturn-config-baseline";
+          const turn1Id = "native-turn-boost-midturn-1";
+          const turn2Id = "native-turn-boost-midturn-2";
+          const allowTurn1Complete = yield* Deferred.make<void>();
+          const terminalCount = yield* Ref.make(0);
+          const turn1Done = yield* Deferred.make<void>();
+          const turn2Done = yield* Deferred.make<void>();
+          const capturedTurnStarts: Array<Record<string, unknown>> = [];
+          const capturedProviderTurns: Array<OrchestrationV2ProviderTurn> = [];
+          const selectionWithoutTier: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-5.4",
+          };
+          const transcript = makeCodexReplayTranscript({
+            scenario: "boost-midturn-preserves-config-service-tier",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: turn1Id,
+                prompt: "Turn 1 config priority.",
+              }).slice(0, 5),
+              {
+                type: "expect_outbound",
+                label: "turn/start-1",
+                frame: {
+                  id: 3,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Turn 1 config priority." }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 3,
+                  result: { turn: makeCodexReplayTurn({ id: turn1Id, status: "inProgress" }) },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn1Id, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "thread/settings/update",
+                frame: {
+                  id: 4,
+                  method: "thread/settings/update",
+                  params: { threadId: nativeThreadId, serviceTier: "ultrafast" },
+                },
+              },
+              { type: "emit_inbound", frame: { id: 4, result: {} } },
+              {
+                type: "emit_inbound",
+                label: "turn1-completed",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn1Id, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/start-2",
+                frame: {
+                  id: 5,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Turn 2 restores priority." }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    serviceTier: "priority",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 5,
+                  result: { turn: makeCodexReplayTurn({ id: turn2Id, status: "inProgress" }) },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn2Id, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn2Id, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            (event) =>
+              Effect.gen(function* () {
+                if (event.type === "provider_turn.updated") {
+                  capturedProviderTurns.push(event.providerTurn);
+                } else if (event.type === "turn.terminal") {
+                  const n = yield* Ref.updateAndGet(terminalCount, (count) => count + 1);
+                  if (n === 1) yield* Deferred.succeed(turn1Done, undefined);
+                  if (n === 2) yield* Deferred.succeed(turn2Done, undefined);
+                }
+              }),
+            (method, params) =>
+              method === "turn/start" && Predicate.isObject(params)
+                ? Effect.sync(() => {
+                    capturedTurnStarts.push(params);
+                  })
+                : Effect.void,
+            undefined,
+            (entry) =>
+              entry.label === "turn1-completed" ? Deferred.await(allowTurn1Complete) : Effect.void,
+            undefined,
+            undefined,
+            undefined,
+            Effect.succeed([builtInGpt54Ultrafast]),
+            {
+              readCodexBoostMode: Ref.get(boostRef),
+              configValues: { service_tier: "priority" },
+            },
+          );
+
+          // Turn 1 starts with Boost OFF; config/read reports service_tier = "priority".
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-midturn-baseline-1"),
+              text: "Turn 1 config priority.",
+            }),
+            modelSelection: selectionWithoutTier,
+          });
+          // Mid-turn: enable Boost and apply settings -> sends "ultrafast" while recording baseline "priority".
+          yield* Ref.set(boostRef, { enabled: true, autoDisableAt: futureDeadline });
+          yield* (
+            harness.runtime.applyModelSelection?.({
+              providerThread: harness.providerThread,
+              modelSelection: selectionWithoutTier,
+            }) ?? Effect.void
+          );
+          yield* Deferred.succeed(allowTurn1Complete, undefined);
+          yield* Deferred.await(turn1Done);
+
+          // Turn Boost OFF -> Turn 2 on the same thread must restore "priority" (not "default").
+          yield* Ref.set(boostRef, { enabled: false, autoDisableAt: null });
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-midturn-baseline-2"),
+              text: "Turn 2 restores priority.",
+            }),
+            providerTurnOrdinal: 2,
+            modelSelection: selectionWithoutTier,
+          });
+          yield* Deferred.await(turn2Done);
+
+          assert.equal(capturedTurnStarts.length, 2);
+          assert.equal(capturedTurnStarts[0]?.["serviceTier"], undefined);
+          assert.equal(capturedTurnStarts[1]?.["serviceTier"], "priority");
+          const completedTurns = capturedProviderTurns.filter(
+            (turn) => turn.status === "completed",
+          );
+          assert.equal(completedTurns.length, 2);
+          assert.equal(completedTurns[0]?.serviceTier, "ultrafast");
+          assert.equal(completedTurns[1]?.serviceTier, "priority");
+        }).pipe(Effect.scoped);
+
+        // 10. Failed thread/archive RPC must NOT discard the thread's pre-Boost baseline.
+        yield* Effect.gen(function* () {
+          const boostRef = yield* Ref.make<{
+            readonly enabled: boolean;
+            readonly autoDisableAt: string | null;
+          }>({ enabled: true, autoDisableAt: futureDeadline });
+          const nativeThreadId = "native-thread-boost-archive-failure";
+          const turn1Id = "native-turn-boost-archive-1";
+          const turn2Id = "native-turn-boost-archive-2";
+          const terminalCount = yield* Ref.make(0);
+          const turn1Done = yield* Deferred.make<void>();
+          const turn2Done = yield* Deferred.make<void>();
+          const capturedTurnStarts: Array<Record<string, unknown>> = [];
+          const selectionWithoutTier: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-5.4-fast",
+          };
+          const transcript = makeCodexReplayTranscript({
+            scenario: "boost-archive-failure-preserves-baseline",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: turn1Id,
+                prompt: "Turn 1 boosted before archive fail.",
+              }).slice(0, 5),
+              {
+                type: "expect_outbound",
+                label: "turn/start-1",
+                frame: {
+                  id: 3,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Turn 1 boosted before archive fail." }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4-fast",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    serviceTier: "fast",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4-fast" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 3,
+                  result: { turn: makeCodexReplayTurn({ id: turn1Id, status: "inProgress" }) },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn1Id, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn1Id, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "thread/archive",
+                frame: {
+                  id: 4,
+                  method: "thread/archive",
+                  params: { threadId: nativeThreadId },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 4,
+                  error: { code: -32000, message: "archive rejected" },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/start-2",
+                frame: {
+                  id: 5,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Turn 2 after failed archive." }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4-fast",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    serviceTier: "default",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4-fast" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 5,
+                  result: { turn: makeCodexReplayTurn({ id: turn2Id, status: "inProgress" }) },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn2Id, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn2Id, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            (event) =>
+              Effect.gen(function* () {
+                if (event.type === "turn.terminal") {
+                  const n = yield* Ref.updateAndGet(terminalCount, (count) => count + 1);
+                  if (n === 1) yield* Deferred.succeed(turn1Done, undefined);
+                  if (n === 2) yield* Deferred.succeed(turn2Done, undefined);
+                }
+              }),
+            (method, params) =>
+              method === "turn/start" && Predicate.isObject(params)
+                ? Effect.sync(() => {
+                    capturedTurnStarts.push(params);
+                  })
+                : Effect.void,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            Effect.succeed([builtInFastOnly]),
+            {
+              readCodexBoostMode: Ref.get(boostRef),
+            },
+          );
+
+          // Turn 1: Boost ON -> sends "fast".
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-archive-fail-1"),
+              text: "Turn 1 boosted before archive fail.",
+            }),
+            modelSelection: selectionWithoutTier,
+          });
+          yield* Deferred.await(turn1Done);
+
+          // Unload with archive: true fails -> baseline must stay intact.
+          const archiveExit = yield* Effect.exit(
+            harness.runtime.unloadThread?.({
+              providerThread: harness.providerThread,
+              archive: true,
+            }) ?? Effect.void,
+          );
+          assert.isTrue(Exit.isFailure(archiveExit));
+
+          // Turn Boost OFF -> Turn 2 on the same unarchived thread must still restore "default".
+          yield* Ref.set(boostRef, { enabled: false, autoDisableAt: null });
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-archive-fail-2"),
+              text: "Turn 2 after failed archive.",
+            }),
+            providerTurnOrdinal: 2,
+            modelSelection: selectionWithoutTier,
+          });
+          yield* Deferred.await(turn2Done);
+
+          assert.equal(capturedTurnStarts.length, 2);
+          assert.equal(capturedTurnStarts[0]?.["serviceTier"], "fast");
+          assert.equal(capturedTurnStarts[1]?.["serviceTier"], "default");
+        }).pipe(Effect.scoped);
+
+        // 11. Implicit non-Boost turn (omitting serviceTier) must NOT overwrite a previously
+        //     confirmed native thread tier ("fast") with config.service_tier ("priority").
+        yield* Effect.gen(function* () {
+          const builtInGpt54AllTiers: ServerProviderModel = {
+            slug: "gpt-5.4",
+            name: "GPT-5.4",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "serviceTier",
+                  label: "Speed",
+                  type: "select",
+                  options: [
+                    { id: "default", label: "Standard", isDefault: true },
+                    { id: "fast", label: "Fast" },
+                    { id: "priority", label: "Priority" },
+                    { id: "ultrafast", label: "Ultrafast" },
+                  ],
+                  currentValue: "priority",
+                },
+              ],
+            },
+          };
+          const boostRef = yield* Ref.make<{
+            readonly enabled: boolean;
+            readonly autoDisableAt: string | null;
+          }>({ enabled: false, autoDisableAt: null });
+          const nativeThreadId = "native-thread-boost-confirmed-tier-preserved";
+          const turnIds = [
+            "native-turn-confirmed-1",
+            "native-turn-confirmed-2",
+            "native-turn-confirmed-3",
+            "native-turn-confirmed-4",
+          ] as const;
+          const terminalCount = yield* Ref.make(0);
+          const doneSignals = [
+            yield* Deferred.make<void>(),
+            yield* Deferred.make<void>(),
+            yield* Deferred.make<void>(),
+            yield* Deferred.make<void>(),
+          ] as const;
+          const capturedTurnStarts: Array<Record<string, unknown>> = [];
+          const explicitFastSelection: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-5.4",
+            options: [{ id: "serviceTier", value: "fast" }],
+          };
+          const implicitSelection: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-5.4",
+          };
+          const makeTurnExchange = (
+            id: number,
+            nativeTurnId: string,
+            prompt: string,
+            expectedServiceTier?: string,
+          ): ReadonlyArray<CodexReplay.CodexAppServerReplayEntry> => [
+            {
+              type: "expect_outbound",
+              label: `turn/start-${id}`,
+              frame: {
+                id,
+                method: "turn/start",
+                params: {
+                  threadId: nativeThreadId,
+                  input: [{ type: "text", text: prompt }],
+                  cwd: "/workspace",
+                  model: "gpt-5.4",
+                  approvalPolicy: {
+                    granular: {
+                      mcp_elicitations: true,
+                      request_permissions: false,
+                      rules: false,
+                      sandbox_approval: false,
+                      skill_approval: false,
+                    },
+                  },
+                  approvalsReviewer: "user",
+                  sandboxPolicy: { type: "dangerFullAccess" },
+                  summary: "auto",
+                  ...(expectedServiceTier === undefined
+                    ? {}
+                    : { serviceTier: expectedServiceTier }),
+                  collaborationMode: {
+                    mode: "default",
+                    settings: { model: "gpt-5.4" },
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                id,
+                result: { turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }) },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/started",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                },
+              },
+            },
+          ];
+          const transcript = makeCodexReplayTranscript({
+            scenario: "boost-preserves-confirmed-native-tier",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: turnIds[0],
+                prompt: "Turn 1 explicit fast.",
+              }).slice(0, 5),
+              ...makeTurnExchange(3, turnIds[0], "Turn 1 explicit fast.", "fast"),
+              ...makeTurnExchange(4, turnIds[1], "Turn 2 implicit preserves fast."),
+              ...makeTurnExchange(5, turnIds[2], "Turn 3 boosted ultrafast.", "ultrafast"),
+              ...makeTurnExchange(6, turnIds[3], "Turn 4 restores fast.", "fast"),
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            (event) =>
+              event.type === "turn.terminal"
+                ? Effect.gen(function* () {
+                    const n = yield* Ref.updateAndGet(terminalCount, (count) => count + 1);
+                    const signal = doneSignals[n - 1];
+                    if (signal !== undefined) yield* Deferred.succeed(signal, undefined);
+                  })
+                : Effect.void,
+            (method, params) =>
+              method === "turn/start" && Predicate.isObject(params)
+                ? Effect.sync(() => {
+                    capturedTurnStarts.push(params);
+                  })
+                : Effect.void,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            Effect.succeed([builtInGpt54AllTiers]),
+            {
+              readCodexBoostMode: Ref.get(boostRef),
+              configValues: { service_tier: "priority" },
+            },
+          );
+
+          // Turn 1: explicit "fast" confirmed on native thread.
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-confirmed-1"),
+              text: "Turn 1 explicit fast.",
+            }),
+            modelSelection: explicitFastSelection,
+          });
+          yield* Deferred.await(doneSignals[0]);
+
+          // Turn 2: non-Boost implicit turn (omits serviceTier) -> keeps confirmed "fast", not config "priority".
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-confirmed-2"),
+              text: "Turn 2 implicit preserves fast.",
+            }),
+            providerTurnOrdinal: 2,
+            modelSelection: implicitSelection,
+          });
+          yield* Deferred.await(doneSignals[1]);
+
+          // Turn 3: Boost ON -> elevates to "ultrafast" while recording baseline "fast".
+          yield* Ref.set(boostRef, { enabled: true, autoDisableAt: futureDeadline });
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-confirmed-3"),
+              text: "Turn 3 boosted ultrafast.",
+            }),
+            providerTurnOrdinal: 3,
+            modelSelection: implicitSelection,
+          });
+          yield* Deferred.await(doneSignals[2]);
+
+          // Turn 4: Boost OFF -> restores confirmed "fast" (NOT config "priority").
+          yield* Ref.set(boostRef, { enabled: false, autoDisableAt: null });
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-confirmed-4"),
+              text: "Turn 4 restores fast.",
+            }),
+            providerTurnOrdinal: 4,
+            modelSelection: implicitSelection,
+          });
+          yield* Deferred.await(doneSignals[3]);
+
+          assert.deepEqual(
+            capturedTurnStarts.map((sent) => sent["serviceTier"]),
+            ["fast", undefined, "ultrafast", "fast"],
+          );
+        }).pipe(Effect.scoped);
+
+        // 12. Switching to a model that does not support the recorded pre-Boost baseline ("ultrafast")
+        //     safely falls back to a compatible tier ("default") on both turn/start and applyServiceTier.
+        yield* Effect.gen(function* () {
+          const builtInGpt54Ultrafast: ServerProviderModel = {
+            slug: "gpt-5.4",
+            name: "GPT-5.4",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "serviceTier",
+                  label: "Speed",
+                  type: "select",
+                  options: [
+                    { id: "default", label: "Standard", isDefault: true },
+                    { id: "priority", label: "Fast" },
+                    { id: "ultrafast", label: "Ultrafast" },
+                  ],
+                  currentValue: "default",
+                },
+              ],
+            },
+          };
+          const boostRef = yield* Ref.make<{
+            readonly enabled: boolean;
+            readonly autoDisableAt: string | null;
+          }>({ enabled: true, autoDisableAt: futureDeadline });
+          const nativeThreadId = "native-thread-boost-compatible-restore";
+          const turn1Id = "native-turn-compat-1";
+          const turn2Id = "native-turn-compat-2";
+          const turn3Id = "native-turn-compat-3";
+          const terminalCount = yield* Ref.make(0);
+          const turn1Done = yield* Deferred.make<void>();
+          const turn2Done = yield* Deferred.make<void>();
+          const turn3Done = yield* Deferred.make<void>();
+          const capturedTurnStarts: Array<Record<string, unknown>> = [];
+          const capturedSettingsUpdates: Array<Record<string, unknown>> = [];
+          const gpt54UltrafastSelection: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-5.4",
+            options: [{ id: "serviceTier", value: "ultrafast" }],
+          };
+          const gpt54FastWithoutTier: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-5.4-fast",
+          };
+          const transcript = makeCodexReplayTranscript({
+            scenario: "boost-compatible-restore-after-model-switch",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: turn1Id,
+                prompt: "Turn 1 baseline ultrafast.",
+              }).slice(0, 5),
+              {
+                type: "expect_outbound",
+                label: "turn/start-1",
+                frame: {
+                  id: 3,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Turn 1 baseline ultrafast." }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    serviceTier: "ultrafast",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 3,
+                  result: { turn: makeCodexReplayTurn({ id: turn1Id, status: "inProgress" }) },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn1Id, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn1Id, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/start-2",
+                frame: {
+                  id: 4,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Turn 2 switched to gpt-5.4-fast." }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4-fast",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    serviceTier: "default",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4-fast" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 4,
+                  result: { turn: makeCodexReplayTurn({ id: turn2Id, status: "inProgress" }) },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn2Id, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn2Id, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/start-3",
+                frame: {
+                  id: 5,
+                  method: "turn/start",
+                  params: {
+                    threadId: nativeThreadId,
+                    input: [{ type: "text", text: "Turn 3 boosted again on gpt-5.4." }],
+                    cwd: "/workspace",
+                    model: "gpt-5.4",
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                    approvalsReviewer: "user",
+                    sandboxPolicy: { type: "dangerFullAccess" },
+                    summary: "auto",
+                    serviceTier: "ultrafast",
+                    collaborationMode: {
+                      mode: "default",
+                      settings: { model: "gpt-5.4" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 5,
+                  result: { turn: makeCodexReplayTurn({ id: turn3Id, status: "inProgress" }) },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn3Id, status: "inProgress" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turn3Id, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "thread/settings/update-compat",
+                frame: {
+                  id: 6,
+                  method: "thread/settings/update",
+                  params: { threadId: nativeThreadId, serviceTier: "default" },
+                },
+              },
+              { type: "emit_inbound", frame: { id: 6, result: {} } },
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            (event) =>
+              event.type === "turn.terminal"
+                ? Effect.gen(function* () {
+                    const n = yield* Ref.updateAndGet(terminalCount, (count) => count + 1);
+                    if (n === 1) yield* Deferred.succeed(turn1Done, undefined);
+                    if (n === 2) yield* Deferred.succeed(turn2Done, undefined);
+                    if (n === 3) yield* Deferred.succeed(turn3Done, undefined);
+                  })
+                : Effect.void,
+            (method, params) =>
+              Predicate.isObject(params)
+                ? Effect.sync(() => {
+                    if (method === "turn/start") capturedTurnStarts.push(params);
+                    if (method === "thread/settings/update") capturedSettingsUpdates.push(params);
+                  })
+                : Effect.void,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            Effect.succeed([builtInGpt54Ultrafast, builtInFastOnly]),
+            {
+              readCodexBoostMode: Ref.get(boostRef),
+            },
+          );
+
+          // Turn 1: Boost ON on gpt-5.4 with explicit baseline "ultrafast".
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-compat-1"),
+              text: "Turn 1 baseline ultrafast.",
+            }),
+            modelSelection: gpt54UltrafastSelection,
+          });
+          yield* Deferred.await(turn1Done);
+
+          // Turn 2: Boost OFF + switch to gpt-5.4-fast (only default/fast) -> restores compatible "default".
+          yield* Ref.set(boostRef, { enabled: false, autoDisableAt: null });
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-compat-2"),
+              text: "Turn 2 switched to gpt-5.4-fast.",
+            }),
+            providerTurnOrdinal: 2,
+            modelSelection: gpt54FastWithoutTier,
+          });
+          yield* Deferred.await(turn2Done);
+
+          // Turn 3: Re-elevate on gpt-5.4 with baseline "ultrafast", then turn Boost OFF and invoke
+          // applyModelSelection with gpt-5.4-fast -> applyServiceTier also restores compatible "default".
+          yield* Ref.set(boostRef, { enabled: true, autoDisableAt: futureDeadline });
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-compat-3"),
+              text: "Turn 3 boosted again on gpt-5.4.",
+            }),
+            providerTurnOrdinal: 3,
+            modelSelection: gpt54UltrafastSelection,
+          });
+          yield* Deferred.await(turn3Done);
+
+          yield* Ref.set(boostRef, { enabled: false, autoDisableAt: null });
+          yield* (
+            harness.runtime.applyModelSelection?.({
+              providerThread: harness.providerThread,
+              modelSelection: gpt54FastWithoutTier,
+            }) ?? Effect.void
+          );
+
+          assert.deepEqual(
+            capturedTurnStarts.map((sent) => sent["serviceTier"]),
+            ["ultrafast", "default", "ultrafast"],
+          );
+          assert.deepEqual(
+            capturedSettingsUpdates.map((sent) => sent["serviceTier"]),
+            ["default"],
+          );
+          assert.equal(gpt54FastWithoutTier.options, undefined);
+        }).pipe(Effect.scoped);
+
+        // 13. When live catalog temporarily goes empty (models: []) while turning Boost OFF,
+        //     both turn/start-elevated and applyModelSelection-elevated threads still restore
+        //     the cached verified baseline ("default") without leaving the thread stuck in "fast",
+        //     and subsequent non-elevated turns under empty catalog omit serviceTier cleanly.
+        yield* Effect.gen(function* () {
+          const boostRef = yield* Ref.make<{
+            readonly enabled: boolean;
+            readonly autoDisableAt: string | null;
+          }>({ enabled: true, autoDisableAt: futureDeadline });
+          const modelsRef = yield* Ref.make<ReadonlyArray<ServerProviderModel>>([builtInFastOnly]);
+          const nativeThreadId = "native-thread-boost-empty-catalog-restore";
+          const turnIds = [
+            "native-turn-empty-restore-1",
+            "native-turn-empty-restore-2",
+            "native-turn-empty-restore-3",
+            "native-turn-empty-restore-4",
+          ] as const;
+          const allowTurn3Complete = yield* Deferred.make<void>();
+          const terminalCount = yield* Ref.make(0);
+          const doneSignals = [
+            yield* Deferred.make<void>(),
+            yield* Deferred.make<void>(),
+            yield* Deferred.make<void>(),
+            yield* Deferred.make<void>(),
+          ] as const;
+          const capturedTurnStarts: Array<Record<string, unknown>> = [];
+          const capturedProviderTurns: Array<OrchestrationV2ProviderTurn> = [];
+          const selectionWithoutTier: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-5.4-fast",
+          };
+          const makeFastTurnExchange = (
+            id: number,
+            nativeTurnId: string,
+            prompt: string,
+            expectedServiceTier?: string,
+          ): ReadonlyArray<CodexReplay.CodexAppServerReplayEntry> => [
+            {
+              type: "expect_outbound",
+              label: `turn/start-${id}`,
+              frame: {
+                id,
+                method: "turn/start",
+                params: {
+                  threadId: nativeThreadId,
+                  input: [{ type: "text", text: prompt }],
+                  cwd: "/workspace",
+                  model: "gpt-5.4-fast",
+                  approvalPolicy: {
+                    granular: {
+                      mcp_elicitations: true,
+                      request_permissions: false,
+                      rules: false,
+                      sandbox_approval: false,
+                      skill_approval: false,
+                    },
+                  },
+                  approvalsReviewer: "user",
+                  sandboxPolicy: { type: "dangerFullAccess" },
+                  summary: "auto",
+                  ...(expectedServiceTier === undefined
+                    ? {}
+                    : { serviceTier: expectedServiceTier }),
+                  collaborationMode: {
+                    mode: "default",
+                    settings: { model: "gpt-5.4-fast" },
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                id,
+                result: { turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }) },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/started",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                },
+              },
+            },
+          ];
+          const transcript = makeCodexReplayTranscript({
+            scenario: "boost-empty-catalog-still-restores-baseline",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: turnIds[0],
+                prompt: "Turn 1 boosted with catalog.",
+              }).slice(0, 5),
+              ...makeFastTurnExchange(3, turnIds[0], "Turn 1 boosted with catalog.", "fast"),
+              ...makeFastTurnExchange(
+                4,
+                turnIds[1],
+                "Turn 2 unboosted with empty catalog.",
+                "default",
+              ),
+              // Turn 3: starts unboosted with empty catalog (omits serviceTier), then catalog
+              // returns and mid-turn applyModelSelection elevates to "fast".
+              ...makeFastTurnExchange(5, turnIds[2], "Turn 3 empty catalog unboosted.").slice(0, 3),
+              {
+                type: "expect_outbound",
+                label: "thread/settings/update-midturn-fast",
+                frame: {
+                  id: 6,
+                  method: "thread/settings/update",
+                  params: { threadId: nativeThreadId, serviceTier: "fast" },
+                },
+              },
+              { type: "emit_inbound", frame: { id: 6, result: {} } },
+              {
+                type: "emit_inbound",
+                label: "turn3-completed",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: turnIds[2], status: "completed" }),
+                  },
+                },
+              },
+              // Turn 4: catalog empty again + Boost OFF -> still restores "default".
+              ...makeFastTurnExchange(
+                7,
+                turnIds[3],
+                "Turn 4 restores default after steer boost + empty catalog.",
+                "default",
+              ),
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            (event) =>
+              Effect.gen(function* () {
+                if (event.type === "provider_turn.updated") {
+                  capturedProviderTurns.push(event.providerTurn);
+                } else if (event.type === "turn.terminal") {
+                  const n = yield* Ref.updateAndGet(terminalCount, (count) => count + 1);
+                  const signal = doneSignals[n - 1];
+                  if (signal !== undefined) yield* Deferred.succeed(signal, undefined);
+                }
+              }),
+            (method, params) =>
+              method === "turn/start" && Predicate.isObject(params)
+                ? Effect.sync(() => {
+                    capturedTurnStarts.push(params);
+                  })
+                : Effect.void,
+            undefined,
+            (entry) =>
+              entry.label === "turn3-completed" ? Deferred.await(allowTurn3Complete) : Effect.void,
+            undefined,
+            undefined,
+            undefined,
+            Ref.get(modelsRef),
+            {
+              readCodexBoostMode: Ref.get(boostRef),
+            },
+          );
+
+          // Turn 1: catalog present + Boost ON -> sends "fast".
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-empty-restore-1"),
+              text: "Turn 1 boosted with catalog.",
+            }),
+            modelSelection: selectionWithoutTier,
+          });
+          yield* Deferred.await(doneSignals[0]);
+
+          // Turn 2: catalog temporarily empty + Boost OFF -> still explicitly restores "default".
+          yield* Ref.set(modelsRef, []);
+          yield* Ref.set(boostRef, { enabled: false, autoDisableAt: null });
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-empty-restore-2"),
+              text: "Turn 2 unboosted with empty catalog.",
+            }),
+            providerTurnOrdinal: 2,
+            modelSelection: selectionWithoutTier,
+          });
+          yield* Deferred.await(doneSignals[1]);
+
+          // Turn 3: baseline already cleared + catalog still empty -> omits serviceTier cleanly;
+          // then catalog recovers and mid-turn applyModelSelection boosts to "fast".
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-empty-restore-3"),
+              text: "Turn 3 empty catalog unboosted.",
+            }),
+            providerTurnOrdinal: 3,
+            modelSelection: selectionWithoutTier,
+          });
+          yield* Ref.set(modelsRef, [builtInFastOnly]);
+          yield* Ref.set(boostRef, { enabled: true, autoDisableAt: futureDeadline });
+          yield* (
+            harness.runtime.applyModelSelection?.({
+              providerThread: harness.providerThread,
+              modelSelection: selectionWithoutTier,
+            }) ?? Effect.void
+          );
+          yield* Deferred.succeed(allowTurn3Complete, undefined);
+          yield* Deferred.await(doneSignals[2]);
+
+          // Turn 4: catalog empty again + Boost OFF -> restores "default" after sticky settings update.
+          yield* Ref.set(modelsRef, []);
+          yield* Ref.set(boostRef, { enabled: false, autoDisableAt: null });
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-empty-restore-4"),
+              text: "Turn 4 restores default after steer boost + empty catalog.",
+            }),
+            providerTurnOrdinal: 4,
+            modelSelection: selectionWithoutTier,
+          });
+          yield* Deferred.await(doneSignals[3]);
+
+          assert.deepEqual(
+            capturedTurnStarts.map((sent) => sent["serviceTier"]),
+            ["fast", "default", undefined, "default"],
+          );
+          const completedTurns = capturedProviderTurns.filter(
+            (turn) => turn.status === "completed",
+          );
+          assert.deepEqual(
+            completedTurns.map((turn) => turn.serviceTier),
+            ["fast", "default", "fast", "default"],
+          );
+          assert.equal(selectionWithoutTier.options, undefined);
+        }).pipe(Effect.scoped);
+
+        // 14. Multi-model Boost session caches verified tiers per elevated model:
+        //     Boost ON with model A (gpt-5.4-fast -> fast) then model B (gpt-5.4 -> ultrafast);
+        //     under partial non-empty catalog [A] (B missing) + Boost OFF, unverified bare alias C
+        //     does NOT receive any unverified serviceTier, while model B explicitly restores "default".
+        yield* Effect.gen(function* () {
+          const builtInGpt54Ultrafast: ServerProviderModel = {
+            slug: "gpt-5.4",
+            name: "GPT-5.4",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "serviceTier",
+                  label: "Speed",
+                  type: "select",
+                  options: [
+                    { id: "default", label: "Standard", isDefault: true },
+                    { id: "priority", label: "Fast" },
+                    { id: "ultrafast", label: "Ultrafast" },
+                  ],
+                  currentValue: "default",
+                },
+              ],
+            },
+          };
+          const boostRef = yield* Ref.make<{
+            readonly enabled: boolean;
+            readonly autoDisableAt: string | null;
+          }>({ enabled: true, autoDisableAt: futureDeadline });
+          const modelsRef = yield* Ref.make<ReadonlyArray<ServerProviderModel>>([
+            builtInFastOnly,
+            builtInGpt54Ultrafast,
+          ]);
+          const nativeThreadId = "native-thread-boost-multimodel-partial-catalog";
+          const turnIds = [
+            "native-turn-multimodel-1",
+            "native-turn-multimodel-2",
+            "native-turn-multimodel-3",
+            "native-turn-multimodel-4",
+          ] as const;
+          const terminalCount = yield* Ref.make(0);
+          const doneSignals = [
+            yield* Deferred.make<void>(),
+            yield* Deferred.make<void>(),
+            yield* Deferred.make<void>(),
+            yield* Deferred.make<void>(),
+          ] as const;
+          const capturedTurnStarts: Array<Record<string, unknown>> = [];
+          const selectionModelA: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-5.4-fast",
+          };
+          const selectionModelB: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-5.4",
+          };
+          const selectionUnverifiedAliasC: ModelSelection = {
+            instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            model: "gpt-6-bare-alias",
+          };
+          const makeExchange = (
+            id: number,
+            nativeTurnId: string,
+            model: string,
+            prompt: string,
+            expectedServiceTier?: string,
+          ): ReadonlyArray<CodexReplay.CodexAppServerReplayEntry> => [
+            {
+              type: "expect_outbound",
+              label: `turn/start-${id}`,
+              frame: {
+                id,
+                method: "turn/start",
+                params: {
+                  threadId: nativeThreadId,
+                  input: [{ type: "text", text: prompt }],
+                  cwd: "/workspace",
+                  model,
+                  approvalPolicy: {
+                    granular: {
+                      mcp_elicitations: true,
+                      request_permissions: false,
+                      rules: false,
+                      sandbox_approval: false,
+                      skill_approval: false,
+                    },
+                  },
+                  approvalsReviewer: "user",
+                  sandboxPolicy: { type: "dangerFullAccess" },
+                  summary: "auto",
+                  ...(expectedServiceTier === undefined
+                    ? {}
+                    : { serviceTier: expectedServiceTier }),
+                  collaborationMode: {
+                    mode: "default",
+                    settings: { model },
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                id,
+                result: { turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }) },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/started",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                },
+              },
+            },
+          ];
+          const transcript = makeCodexReplayTranscript({
+            scenario: "boost-multimodel-partial-catalog-restore",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: turnIds[0],
+                prompt: "Turn 1 model A boosted.",
+              }).slice(0, 5),
+              ...makeExchange(3, turnIds[0], "gpt-5.4-fast", "Turn 1 model A boosted.", "fast"),
+              ...makeExchange(4, turnIds[1], "gpt-5.4", "Turn 2 model B boosted.", "ultrafast"),
+              ...makeExchange(
+                5,
+                turnIds[2],
+                "gpt-6-bare-alias",
+                "Turn 3 unverified alias C omits tier.",
+              ),
+              ...makeExchange(
+                6,
+                turnIds[3],
+                "gpt-5.4",
+                "Turn 4 model B restores default.",
+                "default",
+              ),
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            (event) =>
+              event.type === "turn.terminal"
+                ? Effect.gen(function* () {
+                    const n = yield* Ref.updateAndGet(terminalCount, (count) => count + 1);
+                    const signal = doneSignals[n - 1];
+                    if (signal !== undefined) yield* Deferred.succeed(signal, undefined);
+                  })
+                : Effect.void,
+            (method, params) =>
+              method === "turn/start" && Predicate.isObject(params)
+                ? Effect.sync(() => {
+                    capturedTurnStarts.push(params);
+                  })
+                : Effect.void,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            Ref.get(modelsRef),
+            {
+              settings: { ...DEFAULT_CODEX_SETTINGS, customModels: ["gpt-6-bare-alias"] },
+              readCodexBoostMode: Ref.get(boostRef),
+            },
+          );
+
+          // Turn 1: Boost ON with model A (gpt-5.4-fast) -> "fast".
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-multimodel-1"),
+              text: "Turn 1 model A boosted.",
+            }),
+            modelSelection: selectionModelA,
+          });
+          yield* Deferred.await(doneSignals[0]);
+
+          // Turn 2: Boost still ON, switch to model B (gpt-5.4) -> "ultrafast" (also cached in map).
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-multimodel-2"),
+              text: "Turn 2 model B boosted.",
+            }),
+            providerTurnOrdinal: 2,
+            modelSelection: selectionModelB,
+          });
+          yield* Deferred.await(doneSignals[1]);
+
+          // Turn Boost OFF under partial non-empty catalog containing ONLY model A (model B missing).
+          yield* Ref.set(boostRef, { enabled: false, autoDisableAt: null });
+          yield* Ref.set(modelsRef, [builtInFastOnly]);
+
+          // Turn 3: Unverified bare alias C must NOT receive any unverified serviceTier (and keeps baseline pending).
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-multimodel-3"),
+              text: "Turn 3 unverified alias C omits tier.",
+            }),
+            providerTurnOrdinal: 3,
+            modelSelection: selectionUnverifiedAliasC,
+          });
+          yield* Deferred.await(doneSignals[2]);
+
+          // Turn 4: Model B (still missing from partial catalog) hits its cached verified entry -> restores "default".
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-multimodel-4"),
+              text: "Turn 4 model B restores default.",
+            }),
+            providerTurnOrdinal: 4,
+            modelSelection: selectionModelB,
+          });
+          yield* Deferred.await(doneSignals[3]);
+
+          assert.deepEqual(
+            capturedTurnStarts.map((sent) => sent["serviceTier"]),
+            ["fast", "ultrafast", undefined, "default"],
+          );
+        }).pipe(Effect.scoped);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "switches live between ultrafast, fast, and off on gpt-6.2-sol and restores baseline tier losslessly",
+    () =>
+      Effect.gen(function* () {
+        const futureDeadline = DateTime.formatIso(DateTime.makeUnsafe(60_000));
+        const builtInGpt62Sol: ServerProviderModel = {
+          slug: "gpt-6.2-sol",
+          name: "GPT-6.2 Sol",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "serviceTier",
+                label: "Speed",
+                type: "select",
+                options: [
+                  { id: "default", label: "Standard", isDefault: true },
+                  { id: "priority", label: "Fast" },
+                  { id: "ultrafast", label: "Ultrafast" },
+                ],
+                currentValue: "default",
+              },
+            ],
+          },
+        };
+        const boostRef = yield* Ref.make<{
+          readonly enabled: boolean;
+          readonly tier: "fast" | "ultrafast";
+          readonly autoDisableAt: string | null;
+        }>({ enabled: true, tier: "ultrafast", autoDisableAt: futureDeadline });
+        const nativeThreadId = "native-thread-boost-tier-switching";
+        const turnIds = [
+          "native-turn-tier-1",
+          "native-turn-tier-2",
+          "native-turn-tier-3",
+          "native-turn-tier-4",
+        ] as const;
+        const terminalCount = yield* Ref.make(0);
+        const doneSignals = [
+          yield* Deferred.make<void>(),
+          yield* Deferred.make<void>(),
+          yield* Deferred.make<void>(),
+          yield* Deferred.make<void>(),
+        ] as const;
+        const capturedTurnStarts: Array<Record<string, unknown>> = [];
+        const completedProviderTurns: Array<OrchestrationV2ProviderTurn> = [];
+        const selection: ModelSelection = {
+          instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          model: "gpt-6.2-sol",
+        };
+        const makeExchange = (
+          id: number,
+          nativeTurnId: string,
+          prompt: string,
+          expectedServiceTier: string,
+        ): ReadonlyArray<CodexReplay.CodexAppServerReplayEntry> => [
+          {
+            type: "expect_outbound",
+            label: `turn/start-${id}`,
+            frame: {
+              id,
+              method: "turn/start",
+              params: {
+                threadId: nativeThreadId,
+                input: [{ type: "text", text: prompt }],
+                cwd: "/workspace",
+                model: "gpt-6.2-sol",
+                approvalPolicy: {
+                  granular: {
+                    mcp_elicitations: true,
+                    request_permissions: false,
+                    rules: false,
+                    sandbox_approval: false,
+                    skill_approval: false,
+                  },
+                },
+                approvalsReviewer: "user",
+                sandboxPolicy: { type: "dangerFullAccess" },
+                summary: "auto",
+                serviceTier: expectedServiceTier,
+                collaborationMode: {
+                  mode: "default",
+                  settings: { model: "gpt-6.2-sol" },
+                },
+              },
+            },
+          },
+          {
+            type: "emit_inbound",
+            frame: {
+              id,
+              result: { turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }) },
+            },
+          },
+          {
+            type: "emit_inbound",
+            frame: {
+              method: "turn/started",
+              params: {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+              },
+            },
+          },
+          {
+            type: "emit_inbound",
+            frame: {
+              method: "turn/completed",
+              params: {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+              },
+            },
+          },
+        ];
+        const transcript = makeCodexReplayTranscript({
+          scenario: "boost-tier-switch-ultrafast-fast-off",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId: turnIds[0],
+              prompt: "Turn 1 ultrafast.",
+            }).slice(0, 5),
+            ...makeExchange(3, turnIds[0], "Turn 1 ultrafast.", "ultrafast"),
+            ...makeExchange(4, turnIds[1], "Turn 2 fast.", "priority"),
+            ...makeExchange(5, turnIds[2], "Turn 3 ultrafast again.", "ultrafast"),
+            ...makeExchange(6, turnIds[3], "Turn 4 off restores default.", "default"),
+          ],
+        });
+        const harness = yield* makeCodexReplayHarness(
+          transcript,
+          (event) =>
+            event.type === "turn.terminal"
+              ? Effect.gen(function* () {
+                  const n = yield* Ref.updateAndGet(terminalCount, (count) => count + 1);
+                  const signal = doneSignals[n - 1];
+                  if (signal !== undefined) yield* Deferred.succeed(signal, undefined);
+                })
+              : event.type === "provider_turn.updated" && event.providerTurn.status === "completed"
+                ? Effect.sync(() => {
+                    completedProviderTurns.push(event.providerTurn);
+                  })
+                : Effect.void,
+          (method, params) =>
+            method === "turn/start" && Predicate.isObject(params)
+              ? Effect.sync(() => {
+                  capturedTurnStarts.push(params);
+                })
+              : Effect.void,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          Effect.succeed([builtInGpt62Sol]),
+          {
+            readCodexBoostMode: Ref.get(boostRef),
+          },
+        );
+
+        // Turn 1: ultrafast -> "ultrafast"
+        yield* harness.runtime.startTurn({
+          ...makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-tier-switch-1"),
+            text: "Turn 1 ultrafast.",
+          }),
+          modelSelection: selection,
+        });
+        yield* Deferred.await(doneSignals[0]);
+
+        // Turn 2: direct switch ultrafast -> fast dispatches "priority" (never "ultrafast")
+        yield* Ref.set(boostRef, {
+          enabled: true,
+          tier: "fast",
+          autoDisableAt: futureDeadline,
+        });
+        yield* harness.runtime.startTurn({
+          ...makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-tier-switch-2"),
+            text: "Turn 2 fast.",
+          }),
+          providerTurnOrdinal: 2,
+          modelSelection: selection,
+        });
+        yield* Deferred.await(doneSignals[1]);
+
+        // Turn 3: direct switch fast -> ultrafast dispatches "ultrafast"
+        yield* Ref.set(boostRef, {
+          enabled: true,
+          tier: "ultrafast",
+          autoDisableAt: futureDeadline,
+        });
+        yield* harness.runtime.startTurn({
+          ...makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-tier-switch-3"),
+            text: "Turn 3 ultrafast again.",
+          }),
+          providerTurnOrdinal: 3,
+          modelSelection: selection,
+        });
+        yield* Deferred.await(doneSignals[2]);
+
+        // Turn 4: off (with remembered tier: "fast") restores original baseline "default"
+        yield* Ref.set(boostRef, {
+          enabled: false,
+          tier: "fast",
+          autoDisableAt: null,
+        });
+        yield* harness.runtime.startTurn({
+          ...makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-tier-switch-4"),
+            text: "Turn 4 off restores default.",
+          }),
+          providerTurnOrdinal: 4,
+          modelSelection: selection,
+        });
+        yield* Deferred.await(doneSignals[3]);
+
+        assert.deepEqual(
+          capturedTurnStarts.map((sent) => sent["serviceTier"]),
+          ["ultrafast", "priority", "ultrafast", "default"],
+        );
+        assert.deepEqual(
+          completedProviderTurns.map((turn) => turn.serviceTier),
+          ["ultrafast", "priority", "ultrafast", "default"],
+        );
+        assert.equal(selection.options, undefined);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("compacts Codex with the native RPC and completes the compaction turn", () =>
     Effect.gen(function* () {
       const nativeThreadId = "compact-thread";
@@ -4910,6 +9312,87 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.equal(DateTime.toEpochMillis(resumed.updatedAt), 1782622450000);
       assert.deepEqual(resumeThreadEnvs, [harness.threadId, undefined, explicitThreadId]);
     }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  // regression: a thread loaded without its effort ignored a higher turn/start effort
+  it.effect("resumes and forks a thread at the selected reasoning effort", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "effort-source";
+      const config = { ...CodexAdapterV2.CODEX_THREAD_CONFIG, model_reasoning_effort: "high" };
+      const exchange = (
+        id: number,
+        method: string,
+        params: unknown,
+        result: unknown,
+      ): Array<CodexReplay.CodexAppServerReplayEntry> => [
+        { type: "expect_outbound", label: method, frame: { id, method, params } },
+        { type: "emit_inbound", label: method, frame: { id, result } },
+      ];
+      const transcript = makeCodexReplayTranscript({
+        scenario: "codex-load-effort",
+        entries: [
+          ...codexReplayPreamble({
+            nativeThreadId,
+            nativeTurnId: "effort-turn",
+            prompt: "unused",
+          }).slice(0, 5),
+          ...exchange(
+            3,
+            "thread/resume",
+            { threadId: nativeThreadId, excludeTurns: true, config },
+            { thread: { id: nativeThreadId, updatedAt: 1782622450 } },
+          ),
+          ...exchange(
+            4,
+            "thread/fork",
+            {
+              threadId: nativeThreadId,
+              lastTurnId: "native-turn-first",
+              excludeTurns: true,
+              config,
+            },
+            codexReplayThreadResult({
+              nativeThreadId: "effort-fork",
+              forkedFromId: nativeThreadId,
+            }),
+          ),
+        ],
+      });
+      const harness = yield* makeCodexReplayHarness(transcript);
+      const modelSelection = {
+        ...CODEX_TEST_MODEL_SELECTION,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      } satisfies ModelSelection;
+      yield* harness.runtime.resumeThread({
+        providerThread: harness.providerThread,
+        modelSelection,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+      const firstTurn = codexReplaySourceTurn({
+        id: "provider-turn-first",
+        ordinal: 1,
+        nativeId: "native-turn-first",
+        providerThreadId: harness.providerThread.id,
+        now: yield* DateTime.now,
+      });
+      yield* harness.runtime.forkThread({
+        sourceProviderThread: harness.providerThread,
+        sourceProviderTurns: [firstTurn],
+        providerTurnId: firstTurn.id,
+        targetThreadId: ThreadId.make("thread-effort-fork"),
+        modelSelection,
+      });
+    }).pipe(
+      Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
@@ -8247,6 +12730,311 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  const rootInterruptIndex = interruptSubagentCommandTranscript.entries.findIndex(
+    (entry) => entry.type === "expect_outbound" && entry.label === "turn/interrupt/root",
+  );
+  const rollbackWithRunningSubagentTranscript = () =>
+    makeCodexReplayTranscript({
+      scenario: "codex-rollback-running-subagent",
+      entries: [
+        ...interruptSubagentCommandTranscript.entries.slice(0, rootInterruptIndex),
+        {
+          type: "emit_inbound",
+          label: "turn/completed/root",
+          frame: {
+            method: "turn/completed",
+            params: {
+              threadId: INTERRUPT_NATIVE_THREAD,
+              turn: makeCodexReplayTurn({ id: INTERRUPT_NATIVE_TURN, status: "completed" }),
+            },
+          },
+        },
+        {
+          type: "expect_outbound",
+          label: "thread/read",
+          frame: {
+            id: 4,
+            method: "thread/read",
+            params: { threadId: INTERRUPT_NATIVE_THREAD, includeTurns: false },
+          },
+        },
+        {
+          type: "emit_inbound",
+          label: "thread/read",
+          frame: {
+            id: 4,
+            result: {
+              thread: {
+                id: INTERRUPT_NATIVE_THREAD,
+                historyMode: "paginated",
+                status: { type: "idle" },
+              },
+            },
+          },
+        },
+        {
+          type: "expect_outbound",
+          label: "turn/interrupt/child",
+          frame: {
+            id: 5,
+            method: "turn/interrupt",
+            params: {
+              threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+              turnId: INTERRUPT_CHILD_NATIVE_TURN,
+            },
+          },
+        },
+        { type: "emit_inbound", label: "turn/interrupt/child", frame: { id: 5, result: {} } },
+        {
+          type: "expect_outbound",
+          label: "thread/backgroundTerminals/terminate/child",
+          frame: {
+            id: 6,
+            method: "thread/backgroundTerminals/terminate",
+            params: { threadId: INTERRUPT_CHILD_NATIVE_THREAD, processId: "57682" },
+          },
+        },
+        {
+          type: "emit_inbound",
+          label: "thread/backgroundTerminals/terminate/child",
+          frame: { id: 6, result: { terminated: true } },
+        },
+        {
+          type: "expect_outbound",
+          label: "thread/turns/list",
+          frame: {
+            id: 7,
+            method: "thread/turns/list",
+            params: {
+              threadId: INTERRUPT_NATIVE_THREAD,
+              cursor: null,
+              limit: 1,
+              sortDirection: "desc",
+              itemsView: "summary",
+            },
+          },
+        },
+        {
+          type: "emit_inbound",
+          label: "thread/turns/list",
+          frame: {
+            id: 7,
+            result: {
+              data: [{ id: INTERRUPT_NATIVE_TURN, items: [], status: "completed", error: null }],
+              nextCursor: null,
+            },
+          },
+        },
+        {
+          type: "expect_outbound",
+          label: "thread/revert",
+          frame: {
+            id: 8,
+            method: "thread/revert",
+            params: { threadId: INTERRUPT_NATIVE_THREAD, beforeTurnId: INTERRUPT_NATIVE_TURN },
+          },
+        },
+        {
+          type: "emit_inbound",
+          label: "thread/revert",
+          frame: {
+            id: 8,
+            result: codexReplayThreadResult({
+              nativeThreadId: INTERRUPT_NATIVE_THREAD,
+              forkedFromId: null,
+            }),
+          },
+        },
+        { type: "runtime_exit", status: "success" },
+      ],
+    });
+
+  it.effect(
+    "rolling back a thread interrupts a native subagent still running after its parent turn",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeCodexReplayHarness(rollbackWithRunningSubagentTranscript());
+        const now = yield* DateTime.now;
+
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-codex-rollback-running-subagent"),
+            text: INTERRUPT_PROMPT,
+          }),
+        );
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.threadId === harness.threadId &&
+              event.providerTurn.status === "completed",
+          ),
+        );
+        const rootTurn = codexReplaySourceTurn({
+          id: "provider-turn-rollback-running-subagent",
+          ordinal: 1,
+          nativeId: INTERRUPT_NATIVE_TURN,
+          providerThreadId: harness.providerThread.id,
+          now,
+        });
+
+        yield* harness.runtime.rollbackThread({
+          providerThread: harness.providerThread,
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("checkpoint-rollback-running-subagent"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [rootTurn],
+        });
+
+        const childTurnUpdates = harness.events.filter(
+          (
+            event,
+          ): event is Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { type: "provider_turn.updated" }
+          > =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.nativeTurnRef?.nativeId === INTERRUPT_CHILD_NATIVE_TURN,
+        );
+        assert.equal(childTurnUpdates.at(-1)?.providerTurn.status, "interrupted");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "rolling back a legacy-history thread fails without interrupting a running native subagent",
+    () =>
+      Effect.gen(function* () {
+        const legacyRollbackTranscript = makeCodexReplayTranscript({
+          scenario: "codex-rollback-legacy-running-subagent",
+          entries: [
+            ...interruptSubagentCommandTranscript.entries.slice(0, rootInterruptIndex),
+            {
+              type: "emit_inbound",
+              label: "turn/completed/root",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: INTERRUPT_NATIVE_THREAD,
+                  turn: makeCodexReplayTurn({ id: INTERRUPT_NATIVE_TURN, status: "completed" }),
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              label: "thread/read",
+              frame: {
+                id: 4,
+                method: "thread/read",
+                params: { threadId: INTERRUPT_NATIVE_THREAD, includeTurns: false },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "thread/read",
+              frame: {
+                id: 4,
+                result: {
+                  thread: {
+                    id: INTERRUPT_NATIVE_THREAD,
+                    historyMode: "legacy",
+                    status: { type: "idle" },
+                  },
+                },
+              },
+            },
+            { type: "runtime_exit", status: "success" },
+          ],
+        });
+        const outboundMethods: Array<string> = [];
+        const harness = yield* makeCodexReplayHarness(
+          legacyRollbackTranscript,
+          () => Effect.void,
+          (method) => Effect.sync(() => void outboundMethods.push(method)),
+        );
+        const now = yield* DateTime.now;
+
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-codex-rollback-legacy-running-subagent"),
+            text: INTERRUPT_PROMPT,
+          }),
+        );
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.threadId === harness.threadId &&
+              event.providerTurn.status === "completed",
+          ),
+        );
+        const rootTurn = codexReplaySourceTurn({
+          id: "provider-turn-rollback-legacy-running-subagent",
+          ordinal: 1,
+          nativeId: INTERRUPT_NATIVE_TURN,
+          providerThreadId: harness.providerThread.id,
+          now,
+        });
+
+        const rollbackError = yield* harness.runtime
+          .rollbackThread({
+            providerThread: harness.providerThread,
+            target: {
+              type: "thread_start",
+              checkpointId: CheckpointId.make("checkpoint-rollback-legacy-running-subagent"),
+              appRunOrdinal: 0,
+            },
+            providerThreadTurns: [rootTurn],
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(rollbackError._tag, "ProviderAdapterRollbackThreadError");
+        assert.include(errorCauseChainText(rollbackError), "legacy history");
+        assert.include(outboundMethods, "thread/read");
+        assert.notInclude(outboundMethods, "turn/interrupt");
+        assert.notInclude(outboundMethods, "thread/backgroundTerminals/terminate");
+        const childTurnUpdates = harness.events.filter(
+          (
+            event,
+          ): event is Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { type: "provider_turn.updated" }
+          > =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.nativeTurnRef?.nativeId === INTERRUPT_CHILD_NATIVE_TURN,
+        );
+        assert.notEqual(childTurnUpdates.at(-1)?.providerTurn.status, "interrupted");
+        assert.equal(childTurnUpdates.at(-1)?.providerTurn.status, "running");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   const interruptSubagentTurnAfterStopTranscript = makeCodexReplayTranscript({
     scenario: "codex-interrupt-subagent-turn-after-stop",
     entries: [
@@ -8946,6 +13734,76 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.include(terminal.failure.message, scenario.expectedMessage);
         assert.equal(terminal.failure.resetAt, null);
       }
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("retries rejected live credit spend with an unchanged weekly limit", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "native-credit-spend";
+      const nativeTurnId = "turn-credit-spend";
+      const transcript = makeCodexReplayTranscript({
+        scenario: "codex-credit-spend",
+        entries: [
+          ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Continue." }),
+          ...["44281", "44280.5", "44280.5"].map((balance, index) => ({
+            type: "emit_inbound" as const,
+            label: `account/rateLimits/updated/${index}`,
+            frame: {
+              method: "account/rateLimits/updated",
+              params: {
+                rateLimits: {
+                  limitId: "codex",
+                  secondary: { usedPercent: 100, windowDurationMins: 10080 },
+                  credits: { hasCredits: true, unlimited: false, balance },
+                },
+              },
+            },
+          })),
+        ],
+      });
+      const initial = yield* Deferred.make<ProviderUsageLimitsReport>();
+      const rejected = yield* Deferred.make<ProviderUsageLimitsReport>();
+      const spent = yield* Deferred.make<ProviderUsageLimitsReport>();
+      const harness = yield* makeCodexReplayHarness(
+        transcript,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        (update) =>
+          Effect.gen(function* () {
+            if (update.credits?.balance === "44281") {
+              yield* Deferred.succeed(initial, update);
+              return true;
+            }
+            if (yield* Deferred.succeed(rejected, update)) return false;
+            yield* Deferred.succeed(spent, update);
+            return true;
+          }),
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          text: "Continue.",
+          attemptId: RunAttemptId.make("attempt-credit-spend"),
+        }),
+      );
+      assert.strictEqual((yield* Deferred.await(initial)).windows[0]?.usedPercent, 100);
+      assert.strictEqual((yield* Deferred.await(rejected)).credits?.balance, "44280.5");
+      const update = yield* Deferred.await(spent);
+      assert.deepStrictEqual(update.windows, []);
+      assert.strictEqual(update.credits?.balance, "44280.5");
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -13253,7 +18111,7 @@ describe("CodexAdapterV2 app-server process", () => {
     "stops an app-server that ignores SIGTERM within its kill deadline",
     () =>
       Effect.gen(function* () {
-        const command = yield* CodexAdapterV2.makeCodexAppServerSpawnCommand({
+        const { command } = yield* CodexAdapterV2.makeCodexAppServerSpawnCommand({
           command: "/bin/sh",
           args: ["-c", "trap '' TERM; echo ready; while :; do sleep 1; done"],
         });

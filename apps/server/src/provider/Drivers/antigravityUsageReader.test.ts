@@ -1,5 +1,6 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's File.Info has no ctime or sub-millisecond mtime, which the cache tests compare.
+// @effect-diagnostics nodeBuiltinImport:off -- Effect's File.Info has no ctime or sub-millisecond mtime, and active WAL append test writes synchronously via node:sqlite.
 import * as NodeFSP from "node:fs/promises";
+import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -687,6 +688,200 @@ describe("readAntigravityUsage", () => {
           "antigravity:11:g-1",
         ],
       );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "opens closed WAL databases immutably without creating sidecar files and keeps cache hits warm",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* tempDir;
+        const file = path.join(dir, "closed-wal.db");
+        yield* seedDatabase(file, (db) =>
+          Effect.gen(function* () {
+            yield* db.exec("PRAGMA journal_mode = WAL");
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              antigravityGeneration("r-closed-1"),
+            ]);
+          }),
+        );
+        // After seedDatabase closes the writer, SQLite checkpoints and removes -wal/-shm.
+        assert.isFalse(yield* fs.exists(`${file}-wal`));
+        assert.isFalse(yield* fs.exists(`${file}-shm`));
+
+        const cache = makeAntigravityUsageCache();
+        const first = yield* readAntigravityUsage(dir, 0, cache);
+        assert.deepStrictEqual(first.errors, []);
+        assert.strictEqual(records(first).length, 1);
+        // Immutable read must not leave -wal or -shm sidecar files behind on disk.
+        assert.isFalse(yield* fs.exists(`${file}-wal`));
+        assert.isFalse(yield* fs.exists(`${file}-shm`));
+
+        const second = yield* readAntigravityUsage(dir, 0, cache);
+        assert.deepStrictEqual(second.errors, []);
+        assert.deepStrictEqual(records(second), records(first));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "resolves model 1532 across effort variants and prices compound effort-routing variants",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const dir = yield* tempDir;
+        yield* seedDatabase(path.join(dir, "agy-1-5-14.db"), (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            // Mirrors real agy 1.5.14 gen_metadata where 1532 carries both base and effort display names.
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              new Uint8Array(
+                protoBytes(1, [
+                  ...protoNumber(3, 1532),
+                  ...protoText(19, "gemini-4-neon"),
+                  ...protoText(21, "Gemini 4 Neon (High)"),
+                ]),
+              ),
+            ]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              1,
+              new Uint8Array(
+                protoBytes(1, [...protoNumber(3, 1532), ...protoText(21, "Gemini 4 Neon (High)")]),
+              ),
+            ]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              2,
+              new Uint8Array(protoBytes(1, protoText(19, "gemini-4-hydrogen-tiered-high"))),
+            ]);
+            yield* db.run("INSERT INTO steps VALUES (?, ?)", [
+              10,
+              new Uint8Array(protoBytes(9, [...protoNumber(1, 1532), ...protoNumber(2, 100)])),
+            ]);
+            yield* db.run("INSERT INTO steps VALUES (?, ?)", [
+              2,
+              new Uint8Array(protoBytes(9, protoNumber(2, 50))),
+            ]);
+          }),
+        );
+        const result = yield* readAntigravityUsage(dir, 0);
+        assert.deepStrictEqual(result.errors, []);
+        assert.deepStrictEqual(
+          records(result).map(({ model, rateModel }) => [model, rateModel]),
+          [
+            ["gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen"],
+            ["gemini-4-neon", undefined],
+          ],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "never poisons the cache with a newer WAL fingerprint when an active WAL appends mid-read",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const dir = yield* tempDir;
+        const dbPath = path.join(dir, "active-wal.db");
+        const writer = new NodeSqlite.DatabaseSync(dbPath);
+        const cache = makeAntigravityUsageCache();
+        const walPath = `${dbPath}-wal`;
+        let walStatCalls = 0;
+
+        try {
+          writer.exec(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;" +
+              "CREATE TABLE steps (idx INTEGER PRIMARY KEY, type INTEGER, status INTEGER, metadata BLOB);" +
+              "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+          );
+          writer
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?, ?)")
+            .run(0, new Uint8Array(protoBytes(9, protoNumber(2, 100))));
+
+          const statWithMidReadAppend = async (target: string) => {
+            if (target === walPath) {
+              walStatCalls += 1;
+              if (walStatCalls === 2) {
+                // Simulate a concurrent WAL append landing while readDatabase scanned the old snapshot.
+                writer
+                  .prepare("INSERT INTO steps (idx, metadata) VALUES (?, ?)")
+                  .run(1, new Uint8Array(protoBytes(9, protoNumber(2, 250))));
+              }
+            }
+            return NodeFSP.stat(target);
+          };
+
+          const first = yield* readAntigravityUsage(dir, 0, cache, statWithMidReadAppend);
+          assert.deepStrictEqual(first.errors, []);
+          assert.strictEqual(
+            records(first).reduce((sum, r) => sum + r.totals.uncachedInputTokens, 0),
+            100,
+          );
+          assert.strictEqual(walStatCalls, 2);
+
+          const second = yield* readAntigravityUsage(dir, 0, cache, statWithMidReadAppend);
+          assert.deepStrictEqual(second.errors, []);
+          assert.strictEqual(
+            records(second).reduce((sum, r) => sum + r.totals.uncachedInputTokens, 0),
+            350,
+          );
+        } finally {
+          writer.close();
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("ignores a 0-byte WAL left by a read-only open so the usage cache stays valid", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* tempDir;
+      const file = path.join(dir, "empty-wal.db");
+      yield* seedDatabase(file, (db) =>
+        Effect.gen(function* () {
+          yield* db.exec("PRAGMA journal_mode = WAL");
+          yield* createTables(db);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+            0,
+            antigravityGeneration("r-empty-wal-1"),
+          ]);
+        }),
+      );
+      assert.isFalse(yield* fs.exists(`${file}-wal`));
+
+      // A leftover -shm forces a non-immutable read-only open, which makes SQLite create a 0-byte -wal.
+      yield* fs.writeFileString(`${file}-shm`, "");
+
+      let mainStatCalls = 0;
+      const countingStat = async (target: string) => {
+        if (target === file) mainStatCalls += 1;
+        return NodeFSP.stat(target);
+      };
+
+      const cache = makeAntigravityUsageCache();
+      const first = yield* readAntigravityUsage(dir, 0, cache, countingStat);
+      assert.deepStrictEqual(first.errors, []);
+      assert.strictEqual(records(first).length, 1);
+      assert.strictEqual((yield* fs.stat(`${file}-wal`)).size, 0n);
+      assert.strictEqual(mainStatCalls, 2);
+
+      // Second read must hit the cache (only the pre-read stat, no database reopen or post-read stat).
+      mainStatCalls = 0;
+      const second = yield* readAntigravityUsage(dir, 0, cache, countingStat);
+      assert.deepStrictEqual(second.errors, []);
+      assert.deepStrictEqual(records(second), records(first));
+      assert.strictEqual(mainStatCalls, 1);
+
+      // Removing the 0-byte -wal (or recreating a fresh 0-byte -wal) must also keep the cache warm.
+      yield* fs.remove(`${file}-wal`, { force: true });
+      mainStatCalls = 0;
+      const third = yield* readAntigravityUsage(dir, 0, cache, countingStat);
+      assert.deepStrictEqual(third.errors, []);
+      assert.deepStrictEqual(records(third), records(first));
+      assert.strictEqual(mainStatCalls, 1);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

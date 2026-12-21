@@ -3,7 +3,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Net from "@t3tools/shared/Net";
 import {
+  CodexSettings,
+  DeviceHostId,
+  type DeviceServiceState,
   EnvironmentId,
   MessageId,
   type ModelSelection,
@@ -23,8 +28,14 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  missingWorkspaceMessage,
+  ServerSettingsError,
+  type ThreadToolOverrides,
+  type McpServerProjectOverrides,
+  type ServerSettings as ServerSettingsType,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -33,24 +44,35 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
-import { HttpServer } from "effect/http";
+import { HttpClient, HttpServer } from "effect/http";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { DeviceService, makeWithHosts } from "../device/DeviceService.ts";
+import type * as DeviceHost from "../device/DeviceHost.ts";
+import * as SshDeviceHost from "../device/SshDeviceHost.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as McpGateway from "../mcp/McpGateway.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   CodexProviderCapabilitiesV2,
+  makeCodexAdapterV2,
   normalizeCodexThreadLoadModelSelection,
 } from "./Adapters/CodexAdapterV2.ts";
+import type * as CodexClient from "effect-codex-app-server/client";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
@@ -279,6 +301,7 @@ function makeThreadCreatedEvent(input: {
   readonly now: DateTime.Utc;
   readonly projectId?: ProjectId;
   readonly delegatedBy?: ThreadId;
+  readonly toolOverrides?: ThreadToolOverrides;
 }) {
   return Effect.gen(function* () {
     const projectId =
@@ -319,6 +342,7 @@ function makeThreadCreatedEvent(input: {
       settledAt: null,
       lastVisitedAt: null,
       deletedAt: null,
+      ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
     };
     return {
       id: yield* input.idAllocator.allocate.event({ threadId: input.threadId }),
@@ -488,6 +512,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly hangSessionScopeClose?: boolean;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly onStartTurn?: (
+      input: ProviderAdapter.ProviderAdapterV2TurnInput,
+    ) => Effect.Effect<void>;
     readonly interruptTurn?: Effect.Effect<void>;
     readonly beforeUnload?: Effect.Effect<void>;
     readonly unloads?: Queue.Queue<string>;
@@ -610,7 +637,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
               ...current,
               resumeCount: current.resumeCount + 1,
             })).pipe(Effect.as(threadInput.providerThread)),
-          startTurn: () => options.startTurn ?? Effect.void,
+          startTurn: (turnInput) =>
+            (options.onStartTurn?.(turnInput) ?? Effect.void).pipe(
+              Effect.andThen(options.startTurn ?? Effect.void),
+            ),
           resumeTurn: () => options.startTurn ?? Effect.void,
           compactThread: () => options.startTurn ?? Effect.void,
           steerTurn: () => Effect.void,
@@ -651,6 +681,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
 
 function layerTest(input: {
   readonly state: Ref.Ref<TestProviderRuntimeState>;
+  readonly adapter?: ProviderAdapter.ProviderAdapterV2["Service"];
   readonly idleTimeoutMs?: number;
   readonly maxIdlePinMs?: number;
   readonly failEventStream?: boolean;
@@ -678,6 +709,7 @@ function layerTest(input: {
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly hangSessionScopeClose?: boolean;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly onStartTurn?: (input: ProviderAdapter.ProviderAdapterV2TurnInput) => Effect.Effect<void>;
   readonly interruptTurn?: Effect.Effect<void>;
   readonly beforeUnload?: Effect.Effect<void>;
   readonly unloads?: Queue.Queue<string>;
@@ -705,44 +737,50 @@ function layerTest(input: {
             : input.releaseRecorded !== undefined
               ? layerReleaseRecordedEventSink(input.releaseRecorded)
               : layerTestEventSink;
-  const layerRegistry = Layer.unwrap(
-    makeProviderAdapter(input.state, {
-      failEventStream: input.failEventStream ?? false,
-      ...(input.normalizeThreadLoadModelSelection === undefined
-        ? {}
-        : { normalizeThreadLoadModelSelection: input.normalizeThreadLoadModelSelection }),
-      ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
-      ...(input.extensionStatuses === undefined
-        ? {}
-        : { extensionStatuses: input.extensionStatuses }),
-      ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
-      ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
-      ...(input.hasPendingBackgroundWork === undefined
-        ? {}
-        : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
-      ...(input.hasPendingBackgroundWorkForThread === undefined
-        ? {}
-        : { hasPendingBackgroundWorkForThread: input.hasPendingBackgroundWorkForThread }),
-      ...(input.backgroundTasksEndWithProcess === undefined
-        ? {}
-        : { backgroundTasksEndWithProcess: input.backgroundTasksEndWithProcess }),
-      ...(input.hangSessionScopeClose === undefined
-        ? {}
-        : { hangSessionScopeClose: input.hangSessionScopeClose }),
-      ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
-      ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
-      ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
-      ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
-      ...(input.archive === undefined ? {} : { archive: input.archive }),
-      ...(input.spawnBeforeOpen === undefined ? {} : { spawnBeforeOpen: input.spawnBeforeOpen }),
-      ...(input.scopeCloseReached === undefined
-        ? {}
-        : { scopeCloseReached: input.scopeCloseReached }),
-      ...(input.eventStreamsEnded === undefined
-        ? {}
-        : { eventStreamsEnded: input.eventStreamsEnded }),
-    }).pipe(Effect.map(ProviderAdapterRegistry.layerSingle)),
-  );
+  const layerRegistry =
+    input.adapter !== undefined
+      ? ProviderAdapterRegistry.layerSingle(input.adapter)
+      : Layer.unwrap(
+          makeProviderAdapter(input.state, {
+            failEventStream: input.failEventStream ?? false,
+            ...(input.normalizeThreadLoadModelSelection === undefined
+              ? {}
+              : { normalizeThreadLoadModelSelection: input.normalizeThreadLoadModelSelection }),
+            ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
+            ...(input.extensionStatuses === undefined
+              ? {}
+              : { extensionStatuses: input.extensionStatuses }),
+            ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
+            ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
+            ...(input.hasPendingBackgroundWork === undefined
+              ? {}
+              : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
+            ...(input.hasPendingBackgroundWorkForThread === undefined
+              ? {}
+              : { hasPendingBackgroundWorkForThread: input.hasPendingBackgroundWorkForThread }),
+            ...(input.backgroundTasksEndWithProcess === undefined
+              ? {}
+              : { backgroundTasksEndWithProcess: input.backgroundTasksEndWithProcess }),
+            ...(input.hangSessionScopeClose === undefined
+              ? {}
+              : { hangSessionScopeClose: input.hangSessionScopeClose }),
+            ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+            ...(input.onStartTurn === undefined ? {} : { onStartTurn: input.onStartTurn }),
+            ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
+            ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
+            ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
+            ...(input.archive === undefined ? {} : { archive: input.archive }),
+            ...(input.spawnBeforeOpen === undefined
+              ? {}
+              : { spawnBeforeOpen: input.spawnBeforeOpen }),
+            ...(input.scopeCloseReached === undefined
+              ? {}
+              : { scopeCloseReached: input.scopeCloseReached }),
+            ...(input.eventStreamsEnded === undefined
+              ? {}
+              : { eventStreamsEnded: input.eventStreamsEnded }),
+          }).pipe(Effect.map(ProviderAdapterRegistry.layerSingle)),
+        );
   const layerConfiguredMcpRegistry =
     input.pauseResolve === undefined
       ? layerTestMcpRegistry
@@ -853,15 +891,36 @@ function makeBrowserAccessProject(projectId: ProjectId): Project {
   };
 }
 
+// Every settings read fails, as when the secret store can't be read.
+const unreadableSettings = (layer: ReturnType<typeof ServerSettings.layerTest>) =>
+  Layer.effect(
+    ServerSettings.ServerSettingsService,
+    Effect.gen(function* () {
+      const service = yield* ServerSettings.ServerSettingsService;
+      return ServerSettings.ServerSettingsService.of({
+        ...service,
+        getSettings: Effect.fail(
+          new ServerSettingsError({ settingsPath: "settings.json", operation: "read-secret" }),
+        ),
+      });
+    }),
+  ).pipe(Layer.provide(layer));
+
 function runBrowserAccessScenario(input: {
   readonly enableAgentBrowserAccess: boolean;
   readonly projectOverride: boolean;
   readonly deviceOverride?: boolean;
   readonly enableAgentDeviceAccess?: boolean;
   readonly enableDeviceSupport?: boolean;
+  readonly deviceHosts?: DeviceServiceState["hosts"];
+  readonly deviceService?: DeviceService["Service"];
   readonly createThread?: boolean;
   readonly projectExists?: boolean;
   readonly delegatedBy?: ThreadId;
+  readonly toolOverrides?: ThreadToolOverrides;
+  readonly settingsUnreadable?: boolean;
+  readonly mcpServers?: ServerSettingsType["mcpServers"];
+  readonly projectMcpServers?: McpServerProjectOverrides;
 }) {
   return Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
@@ -878,6 +937,24 @@ function runBrowserAccessScenario(input: {
             : Option.some(makeBrowserAccessProject(requestedProjectId)),
         ),
     });
+    const layerDevices =
+      input.deviceService !== undefined
+        ? Layer.succeed(DeviceService, input.deviceService)
+        : input.deviceHosts === undefined
+          ? Layer.empty
+          : Layer.mock(DeviceService)({
+              state: Effect.succeed({
+                hosts: input.deviceHosts,
+                hostStatus: "idle",
+                hostStatuses: {},
+                devices: [],
+                sessions: [],
+                onboardingCompleted: true,
+                agentAccessEnabled: true,
+                hubBasePath: "",
+                revision: 0,
+              }),
+            });
 
     yield* Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
@@ -897,6 +974,7 @@ function runBrowserAccessScenario(input: {
               now,
               projectId,
               ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
+              ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
             }),
           ],
         });
@@ -911,24 +989,32 @@ function runBrowserAccessScenario(input: {
           idleTimeoutMs: 1_000,
           mcpConfigs,
           projectServiceLayer: layerProjectService,
-          serverSettingsLayer: ServerSettings.layerTest({
-            enableAgentBrowserAccess: input.enableAgentBrowserAccess,
-            ...(input.enableAgentDeviceAccess === undefined
-              ? {}
-              : { enableAgentDeviceAccess: input.enableAgentDeviceAccess }),
-            ...(input.enableDeviceSupport === undefined
-              ? {}
-              : { enableDeviceSupport: input.enableDeviceSupport }),
-            projectSettingsOverrides: {
-              [projectId]: {
-                enableAgentBrowserAccess: input.projectOverride,
-                ...(input.deviceOverride === undefined
-                  ? {}
-                  : { enableAgentDeviceAccess: input.deviceOverride }),
+          serverSettingsLayer: (input.settingsUnreadable === true
+            ? unreadableSettings
+            : (layer: ReturnType<typeof ServerSettings.layerTest>) => layer)(
+            ServerSettings.layerTest({
+              enableAgentBrowserAccess: input.enableAgentBrowserAccess,
+              ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
+              ...(input.enableAgentDeviceAccess === undefined
+                ? {}
+                : { enableAgentDeviceAccess: input.enableAgentDeviceAccess }),
+              ...(input.enableDeviceSupport === undefined
+                ? {}
+                : { enableDeviceSupport: input.enableDeviceSupport }),
+              projectSettingsOverrides: {
+                [projectId]: {
+                  enableAgentBrowserAccess: input.projectOverride,
+                  ...(input.deviceOverride === undefined
+                    ? {}
+                    : { enableAgentDeviceAccess: input.deviceOverride }),
+                  ...(input.projectMcpServers === undefined
+                    ? {}
+                    : { mcpServers: input.projectMcpServers }),
+                },
               },
-            },
-          }),
-        }),
+            }),
+          ),
+        }).pipe(Layer.provide(layerDevices)),
       ),
     );
 
@@ -2889,6 +2975,86 @@ it.effect("ProviderSessionManagerV2 fails browser access closed for a missing pr
   }),
 );
 
+it.effect("ProviderSessionManagerV2 keeps a thread's skills off when settings can't be read", () =>
+  Effect.gen(function* () {
+    const captured = yield* runBrowserAccessScenario({
+      enableAgentBrowserAccess: true,
+      projectOverride: true,
+      toolOverrides: { skills: { "grill-me": false, review: true } },
+      settingsUnreadable: true,
+    });
+    assert.equal(captured?.browserToolsAvailable, false);
+    assert.deepEqual(captured?.tools?.servers, []);
+    assert.deepEqual(captured?.tools?.disabledSkills, ["grill-me"]);
+  }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 keeps a project's tool settings when the project can't be found",
+  () =>
+    Effect.gen(function* () {
+      const captured = yield* runBrowserAccessScenario({
+        enableAgentBrowserAccess: true,
+        projectOverride: true,
+        projectExists: false,
+        mcpServers: {
+          docs: {
+            enabled: true,
+            transport: { type: "stdio", command: "docs-mcp", args: [], env: [] },
+          },
+        },
+        projectMcpServers: { docs: { enabled: false } },
+      });
+      assert.deepEqual(captured?.tools?.servers, []);
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 fills MCP servers' environment variables and leaves out one that isn't set",
+  () =>
+    Effect.gen(function* () {
+      const captured = yield* runBrowserAccessScenario({
+        enableAgentBrowserAccess: true,
+        projectOverride: true,
+        mcpServers: {
+          linear: {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: "https://mcp.linear.app/${LINEAR_PATH:-mcp}",
+              headers: [
+                { name: "Authorization", value: "Bearer ${LINEAR_TOKEN}", sensitive: false },
+              ],
+            },
+          },
+          tracker: {
+            enabled: true,
+            transport: {
+              type: "stdio",
+              command: "tracker-mcp",
+              args: [],
+              env: [{ name: "TOKEN", value: "${env:TRACKER_TOKEN}", sensitive: false }],
+            },
+          },
+        },
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, { LINEAR_TOKEN: "lin-123" }),
+        // No login shell to read on Windows, so only the environment counts.
+        Effect.provideService(HostProcess.Platform, "win32"),
+      );
+      assert.deepEqual(captured?.tools?.servers, [
+        {
+          name: "linear",
+          transport: {
+            type: "http",
+            url: "https://mcp.linear.app/mcp",
+            headers: [{ name: "Authorization", value: "Bearer lin-123", sensitive: false }],
+          },
+        },
+      ]);
+    }),
+);
+
 it.effect("ProviderSessionManagerV2 revokes MCP credentials when release persistence fails", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
@@ -3165,6 +3331,7 @@ it.effect("ProviderSessionManagerV2 duplicate detach preserves replacement MCP c
     const mcpConfigs = yield* Ref.make<
       ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
     >([]);
+    const revokedRoutes: Array<string> = [];
     const effect = Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -3191,7 +3358,10 @@ it.effect("ProviderSessionManagerV2 duplicate detach preserves replacement MCP c
         modelSelection,
         runtimePolicy,
       });
+      const original = (yield* Ref.get(mcpConfigs)).at(-1);
       yield* manager.detach({ providerSessionId: oldSessionId, threadId });
+      // The detached attachment's gateway routes end with it.
+      assert.deepStrictEqual([...new Set(revokedRoutes)], [original?.providerSessionId]);
       yield* manager.open({
         threadId,
         providerSessionId: replacementSessionId,
@@ -3215,6 +3385,8 @@ it.effect("ProviderSessionManagerV2 duplicate detach preserves replacement MCP c
         replacement?.providerSessionId,
       );
       assert.equal((yield* registry.resolve(replacementToken!))?.thread.threadId, threadId);
+      // A late duplicate of the old detach leaves the replacement's gateway routes alone.
+      assert.deepStrictEqual([...new Set(revokedRoutes)], [original?.providerSessionId]);
     });
 
     yield* effect.pipe(
@@ -3224,7 +3396,16 @@ it.effect("ProviderSessionManagerV2 duplicate detach preserves replacement MCP c
           idleTimeoutMs: 1_000,
           capabilities: ExclusiveCapabilities,
           mcpConfigs,
-        }),
+        }).pipe(
+          Layer.provide(
+            Layer.mock(McpGateway.McpGateway)({
+              route: (input) => Effect.succeed(input.tools),
+              forgetThread: () => Effect.void,
+              revokeCredential: (credentialId) =>
+                Effect.sync(() => void revokedRoutes.push(credentialId)),
+            }),
+          ),
+        ),
       ),
     );
   }),
@@ -3297,6 +3478,73 @@ it.effect(
             idleTimeoutMs: 1_000,
             mcpConfigs,
           }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 ends a reused credential's gateway route when re-attaching fails",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const mcpConfigs = yield* Ref.make<
+        ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
+      >([]);
+      const armed = yield* Ref.make(false);
+      const paused = yield* Deferred.make<void>();
+      const revokedRoutes: Array<string> = [];
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const registry = yield* McpSessionRegistry.McpSessionRegistry;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-reattach-fails");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const original = (yield* Ref.get(mcpConfigs)).at(-1);
+        const originalToken = original?.authorizationHeader.replace(/^Bearer\s+/, "");
+        assert.isDefined(originalToken);
+        yield* manager.detach({ providerSessionId, threadId });
+        revokedRoutes.length = 0;
+
+        // The re-attach reuses the credential and restores its route, then fails to publish.
+        yield* Ref.set(armed, true);
+        const reattach = yield* manager
+          .open({ threadId, providerSessionId, modelSelection, runtimePolicy })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(paused);
+        yield* Fiber.interrupt(reattach);
+
+        // The route ends; the credential the still-running process holds does not.
+        assert.deepStrictEqual(revokedRoutes, [original?.providerSessionId]);
+        assert.equal((yield* registry.resolve(originalToken!))?.thread.threadId, threadId);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            mcpConfigs,
+            pauseAttachWrite: { armed, paused },
+          }).pipe(
+            Layer.provide(
+              Layer.mock(McpGateway.McpGateway)({
+                route: (input) => Effect.succeed(input.tools),
+                forgetThread: () => Effect.void,
+                revokeCredential: (credentialId) =>
+                  Effect.sync(() => void revokedRoutes.push(credentialId)),
+              }),
+            ),
+          ),
         ),
       );
     }),
@@ -5127,7 +5375,7 @@ it.effect.each([
             threadDisposition: "reusable",
           });
           yield* Fiber.join(terminal);
-          if (normalizeThreadLoadModelSelection === undefined && index > 0) resumeCount++;
+          if (index > 0) resumeCount++;
           assert.equal((yield* Ref.get(state)).resumeCount, resumeCount, `${effort} effort reload`);
         }
         yield* secondRuntime.resumeThread({
@@ -5181,27 +5429,46 @@ it.effect.each([
 
         const reloadCases = [
           {
+            name: "serviceTier turn-scoped option",
+            providerThread: secondProviderThread,
+            selection: {
+              ...modelSelection,
+              options: [
+                { id: "reasoningEffort", value: "medium" },
+                { id: "serviceTier", value: "priority" },
+              ],
+            },
+            policy: runtimePolicy,
+            expectedDelta: normalizeThreadLoadModelSelection === undefined ? 1 : 0,
+          },
+          {
             name: "other model options",
             providerThread: secondProviderThread,
             selection: {
               ...modelSelection,
-              options: [{ id: "serviceTier", value: "priority" }],
+              options: [
+                { id: "reasoningEffort", value: "medium" },
+                { id: "customLoadOption", value: "enabled" },
+              ],
             },
             policy: runtimePolicy,
+            expectedDelta: 1,
           },
           {
             name: "runtime policy",
             providerThread: secondProviderThread,
             selection: modelSelection,
             policy: { ...runtimePolicy, interactionMode: "plan" },
+            expectedDelta: 1,
           },
         ] satisfies ReadonlyArray<{
           name: string;
           providerThread: OrchestrationV2ProviderThread;
           selection: ModelSelection;
           policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+          expectedDelta: number;
         }>;
-        for (const { name, providerThread, selection, policy } of reloadCases) {
+        for (const { name, providerThread, selection, policy, expectedDelta } of reloadCases) {
           const before = (yield* Ref.get(state)).resumeCount;
           yield* secondRuntime.resumeThread({
             providerThread,
@@ -5209,7 +5476,11 @@ it.effect.each([
             modelSelection: selection,
             runtimePolicy: policy,
           });
-          assert.equal((yield* Ref.get(state)).resumeCount, before + 1, `${name} did not reload`);
+          assert.equal(
+            (yield* Ref.get(state)).resumeCount,
+            before + expectedDelta,
+            `${name} reload mismatch`,
+          );
         }
 
         yield* manager.detach({ providerSessionId, threadId: firstThreadId });
@@ -6007,8 +6278,7 @@ it.effect.each(["missing", "file"] as const)(
           })
           .pipe(Effect.flip);
         assert.instanceOf(error, ProviderWorkspaceMissingError);
-        assert.include(error.message, cwd);
-        assert.include(error.message, "Restore the folder at this path before retrying.");
+        assert.equal(error.message, missingWorkspaceMessage(cwd));
         assert.equal((yield* Ref.get(state)).openCount, 0);
         assert.isTrue(Option.isNone(yield* manager.get(providerSessionId)));
         assert.deepEqual(
@@ -6128,6 +6398,253 @@ it.effect("ProviderSessionManagerV2 withholds device tools while device support 
   }),
 );
 
+const encodeSshProbeResponse = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+it.effect.each([
+  {
+    name: "hub startup fails after a negative probe",
+    probeResponds: true,
+    commands: ["probe", "start"],
+  },
+  {
+    name: "the connection fails before the probe can report platforms",
+    probeResponds: false,
+    commands: ["probe"],
+  },
+])(
+  "ProviderSessionManagerV2 accepts SSH discovery only when appropriate if $name",
+  ({ probeResponds, commands }) =>
+    Effect.gen(function* () {
+      const access = {
+        enableAgentBrowserAccess: false,
+        projectOverride: false,
+        enableAgentDeviceAccess: true,
+        enableDeviceSupport: true,
+      };
+      const local = {
+        id: DeviceHostId.make("local"),
+        kind: "local" as const,
+        label: "Local",
+        platforms: [],
+        hubInstalled: false,
+        agentDeviceInstalled: false,
+      };
+      const off = yield* runBrowserAccessScenario({ ...access, deviceHosts: [local] });
+      assert.isFalse(off?.capabilities?.has("device"));
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      let canProbe = probeResponds;
+      let platformAvailable = false;
+      const requestedModes: string[] = [];
+      const ssh = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          if (command._tag !== "StandardCommand")
+            return yield* Effect.die("Expected an SSH command");
+          const stdin = command.options.stdin;
+          if (
+            !stdin ||
+            typeof stdin !== "object" ||
+            !("stream" in stdin) ||
+            !Stream.isStream(stdin.stream)
+          ) {
+            return yield* Effect.die("Expected the SSH bootstrap script on stdin");
+          }
+          const script = yield* stdin.stream.pipe(
+            Stream.decodeText(),
+            Stream.runFold(
+              () => "",
+              (text, chunk) => text + chunk,
+            ),
+          );
+          const mode = /const mode = "([^"]+)"/u.exec(script)?.[1];
+          if (mode !== "probe" && mode !== "start" && mode !== "stop") {
+            return yield* Effect.die("Unexpected SSH bootstrap mode");
+          }
+          requestedModes.push(mode);
+          const output =
+            mode === "probe" && canProbe
+              ? encodeSshProbeResponse({
+                  nodePath: "/node",
+                  platforms: [{ platform: "ios", available: platformAvailable }],
+                })
+              : "";
+          const stderr =
+            mode === "start"
+              ? "Device hub failed to start"
+              : mode === "probe" && !canProbe
+                ? "ssh: connect to host test.example port 22: Connection refused"
+                : "";
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(123),
+            stdout: Stream.make(new TextEncoder().encode(output)),
+            stderr: Stream.make(new TextEncoder().encode(stderr)),
+            all: Stream.empty,
+            exitCode: Effect.succeed(
+              ChildProcessSpawner.ExitCode(
+                mode === "start" ? 1 : mode === "probe" && !canProbe ? 255 : 0,
+              ),
+            ),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void),
+          });
+        }),
+      );
+      const host = yield* SshDeviceHost.make({
+        kind: "ssh",
+        id: "fixture-ssh",
+        label: "SSH device",
+        target: "test.example",
+      }).pipe(
+        Effect.provide(Layer.mergeAll(ServerConfig.layerTest(directory, directory), Net.layer)),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, ssh),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die("SSH platform discovery does not contact a device hub")),
+        ),
+      );
+      const deviceService = yield* makeWithHosts(new Map([[host.id, host]])).pipe(
+        Effect.provide(
+          ServerSettings.layerTest({
+            enableDeviceSupport: true,
+            enableAgentDeviceAccess: true,
+          }),
+        ),
+      );
+      const offersDevice = runBrowserAccessScenario({ ...access, deviceService }).pipe(
+        Effect.map((config) => config?.capabilities?.has("device")),
+      );
+      assert.deepEqual((yield* deviceService.state).hosts[0]?.platforms, []);
+      assert.isTrue(yield* offersDevice);
+      const updates = yield* deviceService.subscribe;
+      const listed = yield* deviceService.list;
+      const reported = probeResponds ? [{ platform: "ios" as const, available: false }] : [];
+      const failed = (yield* PubSub.takeAll(updates)).filter(
+        (snapshot) => snapshot.hostStatuses[host.id]?.status === "failed",
+      );
+      assert.isNotEmpty(failed);
+      for (const snapshot of failed) {
+        assert.deepEqual(snapshot.hosts.find(({ id }) => id === host.id)?.platforms, reported);
+      }
+      assert.deepEqual(requestedModes, commands);
+      assert.deepEqual((yield* host.summary).platforms, reported);
+      assert.equal(listed.hostStatuses[host.id]?.status, "failed");
+      assert.lengthOf(listed.sessions, 0);
+      assert.equal(yield* offersDevice, !probeResponds);
+      assert.deepEqual(listed.hosts[0]?.platforms, reported);
+
+      canProbe = true;
+      platformAvailable = true;
+      assert.deepEqual((yield* deviceService.inspect).hosts[0]?.platforms, [
+        { platform: "ios", available: true },
+      ]);
+      assert.isTrue(yield* offersDevice);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect.each(["retry", "topology refresh"] as const)(
+  "ProviderSessionManagerV2 keeps a concurrent SSH failure after another host's %s",
+  (operation) =>
+    Effect.gen(function* () {
+      const sshHostId = DeviceHostId.make("ssh-a");
+      const otherHostId = DeviceHostId.make("ssh-b");
+      const readingOtherSummary = yield* Deferred.make<void>();
+      const releaseOtherSummary = yield* Deferred.make<void>();
+      let sshAvailable = true;
+      let pauseOtherSummary = false;
+      const unsupported = () => Effect.die("This device fixture only supports listing");
+      const ready: DeviceHost.DeviceHostAgentReady = {
+        nodePath: process.execPath,
+        hub: { origin: "http://device.test" },
+        agentDevice: null,
+        helpers: { serveSimAxSettings: null, serveSimCli: null },
+        run: unsupported,
+        devices: {
+          list: Effect.sync(() => {
+            pauseOtherSummary = true;
+            return { devices: [], detail: undefined };
+          }),
+          boot: unsupported,
+          attach: unsupported,
+          shutdown: unsupported,
+          screenshot: unsupported,
+        },
+      };
+      const makeHost = (id: DeviceHostId): DeviceHost.DeviceHost["Service"] => ({
+        id,
+        label: id,
+        summary: Effect.gen(function* () {
+          if (id === otherHostId && pauseOtherSummary) {
+            pauseOtherSummary = false;
+            yield* Deferred.succeed(readingOtherSummary, undefined);
+            yield* Deferred.await(releaseOtherSummary);
+          }
+          return {
+            id,
+            label: id,
+            kind: "ssh" as const,
+            hubInstalled: true,
+            agentDeviceInstalled: true,
+            platforms: [{ platform: "ios" as const, available: id === sshHostId && sshAvailable }],
+          };
+        }),
+        platformAvailability: (platform) => Effect.succeed({ platform, available: false }),
+        ensureReady: () => Effect.succeed(ready),
+        ensureAgentReady: () => Effect.succeed(ready),
+        current: Effect.succeed(ready),
+        stopAgent: Effect.void,
+        stop: Effect.void,
+      });
+      const sshHost = makeHost(sshHostId);
+      const deviceService = yield* makeWithHosts(
+        new Map([
+          [sshHostId, sshHost],
+          [otherHostId, makeHost(otherHostId)],
+        ]),
+      ).pipe(
+        Effect.provide(
+          ServerSettings.layerTest({
+            enableDeviceSupport: true,
+            enableAgentDeviceAccess: true,
+          }),
+        ),
+      );
+      const offersDevice = runBrowserAccessScenario({
+        enableAgentBrowserAccess: false,
+        projectOverride: false,
+        enableDeviceSupport: true,
+        enableAgentDeviceAccess: true,
+        deviceService,
+      }).pipe(Effect.map((config) => config?.capabilities?.has("device")));
+      assert.isTrue(yield* offersDevice);
+      pauseOtherSummary = operation === "topology refresh";
+      const refreshing = yield* (
+        operation === "retry"
+          ? deviceService.retryHost(otherHostId).pipe(Effect.asVoid)
+          : deviceService.refreshHosts
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(readingOtherSummary);
+      sshAvailable = false;
+      const published = yield* deviceService.setHostStatus(
+        sshHostId,
+        { status: "failed", detail: "No simulator platform" },
+        sshHost,
+      );
+      const unavailable = [{ platform: "ios" as const, available: false }];
+      assert.deepEqual(published.hosts.find(({ id }) => id === sshHostId)?.platforms, unavailable);
+      yield* Deferred.succeed(releaseOtherSummary, undefined);
+      yield* Fiber.join(refreshing);
+
+      const final = yield* deviceService.state;
+      assert.equal(final.hostStatuses[sshHostId]?.status, "failed");
+      assert.deepEqual(final.hosts.find(({ id }) => id === sshHostId)?.platforms, unavailable);
+      assert.isFalse(yield* offersDevice);
+    }).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
 // Device instructions reach delegated children only because their own sessions hold `device`.
 it.effect("ProviderSessionManagerV2 gives a delegated child its project's device access", () =>
   Effect.gen(function* () {
@@ -6140,4 +6657,282 @@ it.effect("ProviderSessionManagerV2 gives a delegated child its project's device
     });
     assert.isTrue(child?.capabilities?.has("device"));
   }),
+);
+
+const decodeCodexSettings = Schema.decodeSync(CodexSettings);
+
+// regression: changing reasoningEffort on an already-loaded Codex thread must trigger thread/resume
+// with the new config.model_reasoning_effort, while serviceTier-only changes skip redundant resumes.
+it.effect(
+  "ProviderSessionManagerV2 reloads an already-loaded Codex thread when reasoningEffort changes and applies new model_reasoning_effort",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const threadStartConfigs: Array<Record<string, unknown>> = [];
+      const threadResumeConfigs: Array<Record<string, unknown>> = [];
+      const fakeClient = {
+        raw: {
+          request: (method: string, params?: unknown) =>
+            Effect.sync(() => {
+              if (method === "thread/resume") {
+                const record = (params ?? {}) as { readonly config?: Record<string, unknown> };
+                threadResumeConfigs.push(record.config ?? {});
+                return { thread: { id: "native-codex-effort-thread", updatedAt: 1782622450 } };
+              }
+              return {};
+            }),
+          notify: () => Effect.void,
+          respond: () => Effect.void,
+          respondError: () => Effect.void,
+          notifications: Stream.empty,
+          requests: Stream.empty,
+        },
+        awaitTermination: Effect.never,
+        request: (method: string, params?: unknown) =>
+          Effect.sync(() => {
+            if (method === "initialize") {
+              return { userAgent: "codex-test/1.0.0" };
+            }
+            if (method === "config/read") {
+              return { config: {}, origins: {} };
+            }
+            if (method === "thread/start") {
+              const record = (params ?? {}) as { readonly config?: Record<string, unknown> };
+              threadStartConfigs.push(record.config ?? {});
+              return { thread: { id: "native-codex-effort-thread", updatedAt: 1782622450 } };
+            }
+            if (method === "thread/resume") {
+              const record = (params ?? {}) as { readonly config?: Record<string, unknown> };
+              threadResumeConfigs.push(record.config ?? {});
+              return { thread: { id: "native-codex-effort-thread", updatedAt: 1782622450 } };
+            }
+            return {};
+          }),
+        notify: () => Effect.void,
+        handleServerRequest: () => Effect.void,
+        handleServerNotification: () => Effect.void,
+      } as unknown as CodexClient.CodexAppServerClient["Service"];
+
+      const adapter = yield* makeCodexAdapterV2({
+        instanceId: modelSelection.instanceId,
+        settings: decodeCodexSettings({}),
+        environment: {},
+        clientFactory: { open: () => Effect.succeed(fakeClient) },
+        digest: yield* Digest.Digest,
+        fileSystem: yield* FileSystem.FileSystem,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+        serverConfig: yield* ServerConfig.ServerConfig,
+      });
+
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "codex-effort-reload-project",
+        });
+        const threadId = yield* idAllocator.allocate.thread({
+          fixtureName: "codex-effort-reload-thread",
+          projectId,
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+
+        const initialSelection: ModelSelection = {
+          ...modelSelection,
+          options: [{ id: "reasoningEffort", value: "medium" }],
+        };
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection: initialSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection: initialSelection,
+          runtimePolicy,
+        });
+        assert.equal(threadStartConfigs.length, 1);
+        assert.equal(threadStartConfigs[0]?.["model_reasoning_effort"], "medium");
+
+        // Changing only turn-scoped serviceTier skips redundant thread/resume.
+        yield* runtime.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection: {
+            ...modelSelection,
+            options: [
+              { id: "reasoningEffort", value: "medium" },
+              { id: "serviceTier", value: "priority" },
+            ],
+          },
+          runtimePolicy,
+        });
+        assert.equal(threadResumeConfigs.length, 0);
+
+        // Changing reasoningEffort on the already-loaded thread triggers thread/resume with new effort.
+        yield* runtime.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection: {
+            ...modelSelection,
+            options: [
+              { id: "reasoningEffort", value: "high" },
+              { id: "serviceTier", value: "priority" },
+            ],
+          },
+          runtimePolicy,
+        });
+        assert.equal(threadResumeConfigs.length, 1);
+        assert.equal(threadResumeConfigs[0]?.["model_reasoning_effort"], "high");
+
+        // Another serviceTier-only change at the same effort stays cached without resuming.
+        yield* runtime.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection: {
+            ...modelSelection,
+            options: [
+              { id: "reasoningEffort", value: "high" },
+              { id: "serviceTier", value: "ultrafast" },
+            ],
+          },
+          runtimePolicy,
+        });
+        assert.equal(threadResumeConfigs.length, 1);
+
+        // Switching effort again triggers thread/resume with the updated config.model_reasoning_effort.
+        yield* runtime.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection: {
+            ...modelSelection,
+            options: [{ id: "reasoningEffort", value: "xhigh" }],
+          },
+          runtimePolicy,
+        });
+        assert.equal(threadResumeConfigs.length, 2);
+        assert.equal(threadResumeConfigs[1]?.["model_reasoning_effort"], "xhigh");
+      });
+
+      yield* effect.pipe(Effect.provide(layerTest({ state, adapter, idleTimeoutMs: 1000 })));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-psm-codex-effort-" }).pipe(
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 forwards live computeMode updates per turn without mutating user message text",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const observedTurns: Array<{
+        readonly computeMode: unknown;
+        readonly messageText: string;
+      }> = [];
+      const settingsLayer = ServerSettings.layerTest();
+
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const serverSettings = yield* ServerSettings.ServerSettingsService;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-compute-mode");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-compute-mode",
+        });
+
+        const dispatch = (ordinal: number, text: string) =>
+          Effect.gen(function* () {
+            const runId = idAllocator.derive.run({ threadId, ordinal });
+            return yield* runtime.startTurn({
+              appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+              threadId,
+              runId,
+              runOrdinal: ordinal,
+              providerTurnOrdinal: ordinal,
+              attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+              rootNodeId: idAllocator.derive.rootNode({ runId }),
+              providerThread,
+              message: {
+                createdBy: "user",
+                creationSource: "web",
+                messageId: MessageId.make(`message-compute-${ordinal}`),
+                text,
+                attachments: [],
+              },
+              modelSelection,
+              runtimePolicy,
+            });
+          });
+
+        yield* dispatch(1, "第一轮普通消息");
+        yield* serverSettings.updateSettings({ computeMode: "google_only" });
+        yield* dispatch(2, "第二轮切纯谷歌");
+        yield* serverSettings.updateSettings({ computeMode: "codex_only" });
+        yield* dispatch(3, "第三轮切纯Codex");
+
+        assert.deepEqual(observedTurns, [
+          { computeMode: "mixed", messageText: "第一轮普通消息" },
+          { computeMode: "google_only", messageText: "第二轮切纯谷歌" },
+          { computeMode: "codex_only", messageText: "第三轮切纯Codex" },
+        ]);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          Layer.merge(
+            layerTest({
+              state,
+              idleTimeoutMs: 1000,
+              serverSettingsLayer: settingsLayer,
+              onStartTurn: (turnInput) =>
+                Effect.sync(() => {
+                  observedTurns.push({
+                    computeMode: turnInput.computeMode,
+                    messageText: turnInput.message.text,
+                  });
+                }),
+            }),
+            settingsLayer,
+          ),
+        ),
+      );
+    }),
 );

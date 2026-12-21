@@ -58,6 +58,11 @@ also send files to T3 Code through another app's system share sheet.
 On Android, you can also drag images from another app into the message input
 in split screen.
 
+In the desktop app, when the thread's environment runs on this computer, drag a
+folder onto the composer or choose **Folder…** from the attach button to add its
+path. Nothing is uploaded, so there is no size limit; the agent reads the folder
+in place.
+
 See [images and videos](#images-and-videos-in-messages) for previewing and saving media.
 
 ## Send while the agent is working
@@ -77,21 +82,16 @@ If your **Send shortcut** requires `Cmd+Enter` or `Ctrl+Enter`, that shortcut us
 your default follow-up behavior; add **Shift** to use the opposite action. This
 applies only to multiline messages when you choose the multiline send option.
 
-Use `Cmd+Shift+Enter` on macOS or `Ctrl+Shift+Enter` on Windows and Linux to send
-the oldest queued message as a steer. This leaves the current draft intact and
-requires an active turn that supports steering. If that shortcut sends the opposite
-action for your draft, move focus outside the composer to steer the queued message. Change
-`thread.steerQueuedMessage` in **Settings → Keybindings** to use another shortcut. To make
-`Cmd+Enter` or `Ctrl+Enter` steer the oldest queued message when the composer is empty, add
-this rule to your [keybindings file](keybindings.md#edit-the-configuration-file):
-
-```json
-{
-  "key": "mod+enter",
-  "command": "thread.steerQueuedMessage",
-  "when": "composerFocus && turnRunning && composerEmpty"
-}
-```
+Use `Ctrl+Enter` to send the oldest queued message immediately outside the terminal
+and other text inputs (including while typing in the composer on macOS, or when the
+composer is empty on Windows and Linux). `Cmd+Shift+Enter` on macOS or
+`Ctrl+Shift+Enter` on Windows and Linux works outside the terminal, and also while
+typing in the composer unless your **Send shortcut** requires a modifier and the
+composer has a draft (in that case it sends the current draft instead; use **Send
+now** on the queued message, move focus out of the composer first, or use
+`Ctrl+Enter` on macOS). When it sends a queued message, your current draft stays
+intact. Change `thread.steerQueuedMessage` in **Settings → Keybindings** to use
+another shortcut.
 
 Press `Option+Up` on macOS or `Alt+Up` on Windows and Linux with the cursor at the
 start of the composer to edit the most recently queued message. Change
@@ -142,9 +142,9 @@ Leaving reasoning level or service tier unset uses the provider's own configurat
 
 ## Quote an assistant response
 
-On web and desktop, select text within one assistant response and choose
-**Cite in composer**. You can add a comment about the quote and write instructions
-around it.
+On web and desktop, select text within one assistant response or an expanded
+proposed plan and choose **Cite in composer**. You can add a comment about the
+quote and write instructions around it.
 
 Select the quote in a draft or sent message to return to its source. If the source
 is unavailable or has changed, the saved quote remains readable.
@@ -156,7 +156,7 @@ delete it like other inline context. Copying, reloading, and restoring a
 with its quote, and sending tells the agent which words were quoted and which comment you wrote.
 The quoted text and comment count toward the message limit.
 
-On mobile, long-press an assistant response, adjust the text selection, and choose
+On mobile, long-press an assistant response or proposed plan, adjust the text selection, and choose
 **Cite** to insert a quote at the composer cursor. If the passage appears more than
 once in that section, choose its source occurrence. Select more surrounding text
 if a short passage appears too often. Tap a quote in a draft to add
@@ -296,6 +296,48 @@ you had typed in the composer before starting the edit is restored afterwards. I
 message starts or is removed while you are editing, the edit ends: changed content moves into the
 composer when it is empty, and is discarded otherwise.
 
+## Read replies aloud
+
+Choose a speech provider in **Settings → Voice → Read aloud**, then use **Read aloud**
+beside a completed assistant reply. Select it again to stop playback. Leaving the
+thread stops it; on mobile, screens opened over the thread, such as a file preview, keep it
+reading. Code blocks are skipped by default.
+
+The paragraph and the word being read are highlighted, and the thread scrolls along until
+you scroll away. ElevenLabs reports when each word is spoken. For Grok TTS, OpenRouter and local
+models, the highlighted word is an estimate unless you download **Word timing** (about 200 MB) in
+**Settings → Voice → Read aloud**. With it, your environment lines the reply's words up with the
+audio, and reading picked up at a word starts right on it rather than at its sentence. Words not
+written in the Latin alphabet are still estimated.
+
+While a reply is read, a small player above the composer pauses, stops, and changes the speed,
+and brings you back to the word being read after you scroll away. Click or tap any word in the
+reply to continue reading from it. You can also select text in a reply and choose **Read from
+here**.
+
+System voices run on your device. Grok TTS, OpenRouter, and ElevenLabs send the reply text
+through your selected environment and use API billing. They share the API keys saved for dictation. Choose a model and
+voice, then use the preview to try it. For OpenRouter, you can choose **Sign in with OpenRouter**
+instead of pasting a key: OpenRouter creates a key for your environment after you approve it. If
+your environment isn't reachable over HTTPS or on this computer, OpenRouter shows a code to paste
+back into T3 Code instead.
+
+**Local model** reads replies on your selected environment, so the text never leaves it.
+Download a model once from the same settings page, where you can search models and filter them by
+language. The list starts filtered to your language, so clear the filter to see every model.
+Kokoro (about 220 MB) is the default, with natural English voices plus Spanish, French, Hindi,
+Italian, and Portuguese. Qwen3-TTS 1.7B (about 2.8 GB) sounds the most natural and reads numbers
+and units best in ten languages, but needs a GPU and about 7 GB of memory; Qwen3-TTS 0.6B (about
+2 GB) is close behind and lighter. Tiny models such as Kale TTS, Piper, Kitten TTS Mini, and
+Pocket TTS stay fast without a GPU, while the largest need a GPU and several gigabytes of memory.
+Models with recorded voices imitate speakers from LibriTTS-R audiobook recordings. A few models
+are licensed for non-commercial use only, and their descriptions say so. Like dictation models,
+they reuse a copy already in the Hugging Face cache, and on web or desktop you can paste the path
+of a copy elsewhere and choose **Use existing**. Local models use the GPU through Metal on Apple silicon Macs and Vulkan on Windows
+and Linux, and run on macOS, Windows, and Linux with glibc 2.28 or newer.
+
+On mobile, **Background playback** allows speech to continue while the app is in the background.
+
 ## Commands and skills
 
 Type `/` for commands or `$` to add a skill from the selected environment and
@@ -380,6 +422,10 @@ environment must be connected and up to date. The transcript includes the visibl
 saved text context at the time of the drop; later messages and the contents of attached files
 are not copied. The agent can read the saved transcript after the source disconnects. Normal
 file attachment limits apply.
+
+Type `@` and part of a project name to insert its folder path. Projects on the thread's machine
+appear with their full paths, even outside the current workspace. This references the project
+folder without changing the thread's workspace; the agent's file access permissions still apply.
 
 Type `@` and part of a model or provider name, such as `@opus`, to name that model for the
 agent, for example when delegating. It does not change the thread's model. Join words with

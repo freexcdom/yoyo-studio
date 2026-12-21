@@ -8,6 +8,7 @@ import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
+import type * as Semaphore from "effect/Semaphore";
 import type * as Stream from "effect/Stream";
 
 import type { ProviderCompatibilityLookup } from "./compatibility.ts";
@@ -47,6 +48,8 @@ export class ProviderHost extends Context.Service<
     readonly shouldRunBackgroundWork: (scope: BackgroundScope) => Effect.Effect<boolean>;
     /** Completes once server startup finishes; first provider checks wait for it. */
     readonly awaitServerReady?: Effect.Effect<void>;
+    /** Shared by the host's provider instances. Only startup checks take a permit. */
+    readonly startupProbeSlots?: Semaphore.Semaphore;
     /** Absolute attachment path, or null if the ID does not resolve inside attachmentsDir. */
     readonly resolveAttachmentPath: (attachment: ChatAttachment) => string | null;
     readonly resolveExtractedTextPath?: (path: string) => Effect.Effect<string | undefined>;

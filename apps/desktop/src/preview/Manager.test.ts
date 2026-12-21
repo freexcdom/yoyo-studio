@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- directory junctions work on Windows without developer mode.
+import * as NodeFS from "node:fs";
 import { it as effectIt } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -9,8 +11,11 @@ import type {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { parseKeybindingShortcut } from "@t3tools/shared/keybindings";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { app, shell } from "electron";
 import * as Cause from "effect/Cause";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -210,16 +215,18 @@ const layerBrowserSession = Layer.succeed(
   }),
 );
 
-const layerEnvironment = Layer.succeed(
-  DesktopEnvironment.DesktopEnvironment,
-  DesktopEnvironment.DesktopEnvironment.of({
-    browserArtifactsDir: "/tmp/t3/dev/browser-artifacts",
-    dirname: "/tmp/t3/desktop",
-    path: {
-      join: (...parts: ReadonlyArray<string>) => parts.join("/"),
-    },
-  } as DesktopEnvironment.DesktopEnvironment["Service"]),
-);
+const environmentLayer = (browserArtifactsDir = "/tmp/t3/dev/browser-artifacts") =>
+  Layer.succeed(
+    DesktopEnvironment.DesktopEnvironment,
+    DesktopEnvironment.DesktopEnvironment.of({
+      browserArtifactsDir,
+      dirname: "/tmp/t3/desktop",
+      path: {
+        join: (...parts: ReadonlyArray<string>) => parts.join("/"),
+      },
+    } as DesktopEnvironment.DesktopEnvironment["Service"]),
+  );
+const layerEnvironment = environmentLayer();
 
 const layerFileSystem = FileSystem.layerNoop({
   makeDirectory: (path) =>
@@ -230,9 +237,25 @@ const layerFileSystem = FileSystem.layerNoop({
     Effect.sync(() => {
       writeFile(path, data);
     }),
+  open: (path) =>
+    Effect.succeed({
+      writeAll: (data: Uint8Array) =>
+        Effect.sync(() => {
+          writeFile(path, data);
+        }),
+      stat: Effect.succeed({ type: "File", dev: 1n, ino: Option.some(1n) }),
+    } as unknown as FileSystem.File),
 });
 
-const managerLayer = (platform: NodeJS.Platform = "darwin") =>
+// A real artifact directory, when given, swaps the stubbed file system for a real one.
+const managerLayer = (
+  platform: NodeJS.Platform = "darwin",
+  artifacts?: {
+    readonly directory: string;
+    readonly fileSystem: FileSystem.FileSystem;
+    readonly path: Path.Path;
+  },
+) =>
   PreviewManager.layer.pipe(
     Layer.provideMerge(
       Layer.succeed(DesktopRendererHistory.DesktopRendererHistory, {
@@ -250,9 +273,17 @@ const managerLayer = (platform: NodeJS.Platform = "darwin") =>
         attachGuest: () => () => {},
       }),
     ),
-    Layer.provideMerge(layerEnvironment),
-    Layer.provideMerge(layerFileSystem),
-    Layer.provideMerge(Path.layer),
+    Layer.provideMerge(
+      artifacts === undefined ? layerEnvironment : environmentLayer(artifacts.directory),
+    ),
+    Layer.provideMerge(
+      artifacts === undefined
+        ? layerFileSystem
+        : Layer.succeed(FileSystem.FileSystem, artifacts.fileSystem),
+    ),
+    Layer.provideMerge(
+      artifacts === undefined ? Path.layer : Layer.succeed(Path.Path, artifacts.path),
+    ),
     Layer.provideMerge(NodeCrypto.layer),
     Layer.provideMerge(Layer.succeed(HostProcess.Platform, platform)),
   );
@@ -3688,6 +3719,246 @@ describe("PreviewManager", () => {
           height: expectedCrop.height,
         });
       }),
+    );
+  });
+
+  describe("readArtifact", () => {
+    const withArtifactManager = <A, E>(
+      use: (
+        manager: PreviewManager.PreviewManager["Service"],
+        dir: string,
+        fs: FileSystem.FileSystem,
+        pathService: Path.Path,
+      ) => Effect.Effect<A, E, Scope.Scope | ChildProcessSpawner.ChildProcessSpawner>,
+      wrapFileSystem: (fs: FileSystem.FileSystem) => FileSystem.FileSystem = (fs) => fs,
+    ) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-preview-artifacts-test-" });
+        return yield* Effect.gen(function* () {
+          const manager = yield* PreviewManager.PreviewManager;
+          return yield* use(manager, dir, fs, pathService);
+        }).pipe(
+          Effect.provide(
+            managerLayer(HostProcess.Platform.defaultValue(), {
+              directory: pathService.join(dir, "artifacts"),
+              fileSystem: wrapFileSystem(fs),
+              path: pathService,
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+    const failureOf = <A, E>(effect: Effect.Effect<A, E>) =>
+      Effect.exit(effect).pipe(
+        Effect.map((exit) => {
+          expect(Exit.isFailure(exit)).toBe(true);
+          return Exit.isFailure(exit)
+            ? Option.getOrUndefined(Cause.findErrorOption(exit.cause))
+            : undefined;
+        }),
+      );
+
+    effectIt.effect("reads saved screenshots and recordings back by id, repeatedly", () =>
+      withArtifactManager((manager) =>
+        Effect.gen(function* () {
+          const recording = yield* manager.saveRecording(
+            "tab_recording",
+            "video/webm",
+            new Uint8Array([1, 2, 3]),
+          );
+          const still = yield* setupStill(manager);
+          const screenshot = yield* still.capture;
+
+          expect(yield* manager.readArtifact(recording.id, 1024)).toEqual(
+            new Uint8Array([1, 2, 3]),
+          );
+          expect(yield* manager.readArtifact(recording.id, 1024)).toEqual(
+            new Uint8Array([1, 2, 3]),
+          );
+          expect(Buffer.from(yield* manager.readArtifact(screenshot.id, 1024)).toString()).toBe(
+            "fresh-png",
+          );
+          expect(yield* failureOf(manager.readArtifact(recording.path, 1024))).toMatchObject({
+            _tag: "PreviewArtifactUnavailableError",
+          });
+        }),
+      ),
+    );
+
+    effectIt.effect("refuses a saved capture replaced by a symlink, deleted, or swapped file", () =>
+      withArtifactManager((manager, dir, fs, pathService) =>
+        Effect.gen(function* () {
+          const outside = pathService.join(dir, "outside");
+          yield* fs.makeDirectory(outside);
+          if (symlinksSupported) {
+            // The link points at the saved file itself, so only refusing the link can reject it.
+            const linked = yield* manager.saveRecording("tab_a", "video/webm", new Uint8Array([1]));
+            const savedCopy = pathService.join(dir, "saved-capture");
+            yield* fs.rename(linked.path, savedCopy);
+            yield* fs.symlink(savedCopy, linked.path);
+            expect(yield* failureOf(manager.readArtifact(linked.id, 1024))).toMatchObject({
+              _tag: "PreviewArtifactUnavailableError",
+            });
+          }
+
+          const deleted = yield* manager.saveRecording(
+            "tab_del",
+            "video/webm",
+            new Uint8Array([3]),
+          );
+          yield* fs.remove(deleted.path);
+          expect(yield* failureOf(manager.readArtifact(deleted.id, 1024))).toMatchObject({
+            _tag: "PreviewArtifactUnavailableError",
+          });
+
+          const moved = yield* manager.saveRecording("tab_b", "video/webm", new Uint8Array([2]));
+          const name = pathService.basename(moved.path);
+          yield* fs.writeFileString(pathService.join(outside, name), "secret");
+          const artifactsDir = pathService.join(dir, "artifacts");
+          yield* fs.rename(artifactsDir, pathService.join(dir, "artifacts-old"));
+          NodeFS.symlinkSync(outside, artifactsDir, "junction");
+          expect(yield* failureOf(manager.readArtifact(moved.id, 1024))).toMatchObject({
+            _tag: "PreviewArtifactUnavailableError",
+          });
+        }),
+      ),
+    );
+
+    effectIt.effect("refuses a saved capture that was truncated after saving", () =>
+      withArtifactManager((manager, _dir, fs) =>
+        Effect.gen(function* () {
+          const recording = yield* manager.saveRecording(
+            "tab_recording",
+            "video/webm",
+            new Uint8Array(10),
+          );
+          yield* fs.truncate(recording.path, 4);
+          expect(yield* failureOf(manager.readArtifact(recording.id, 1024))).toMatchObject({
+            _tag: "PreviewArtifactUnavailableError",
+          });
+        }),
+      ),
+    );
+
+    effectIt.effect("registers the file it wrote, not one put at its path afterwards", () =>
+      withArtifactManager(
+        (manager) =>
+          Effect.gen(function* () {
+            const recording = yield* manager.saveRecording(
+              "tab_recording",
+              "video/webm",
+              new Uint8Array([1]),
+            );
+            expect(yield* failureOf(manager.readArtifact(recording.id, 1024))).toMatchObject({
+              _tag: "PreviewArtifactUnavailableError",
+            });
+          }),
+        // Swaps the path for another file after the bytes are written, before registration.
+        (fs) => ({
+          ...fs,
+          open: (path, options) =>
+            fs.open(path, options).pipe(
+              Effect.map((file) => ({
+                ...file,
+                stat: file.stat,
+                writeAll: (data: Uint8Array) =>
+                  file
+                    .writeAll(data)
+                    .pipe(
+                      Effect.andThen(fs.rename(path, `${path}.written`)),
+                      Effect.andThen(fs.writeFileString(path, "swapped")),
+                    ),
+              })),
+            ),
+        }),
+      ),
+    );
+
+    effectIt.effect.each(["screenshot", "recording"] as const)(
+      "fails a %s save whose file does not close, without registering it",
+      (kind) =>
+        withArtifactManager(
+          (manager, dir, fs, pathService) =>
+            Effect.gen(function* () {
+              const save =
+                kind === "recording"
+                  ? manager.saveRecording("tab_recording", "video/webm", new Uint8Array([1]))
+                  : Effect.flatMap(setupStill(manager), (still) => still.capture);
+              expect(yield* failureOf(save)).toMatchObject({
+                _tag: "PreviewOperationError",
+                operation:
+                  kind === "recording" ? "saveRecording.writeFile" : "captureScreenshot.writeFile",
+              });
+              const [name] = yield* fs.readDirectory(pathService.join(dir, "artifacts"));
+              const artifactId = name!.slice(0, name!.lastIndexOf("."));
+              expect(yield* failureOf(manager.readArtifact(artifactId, 1024))).toMatchObject({
+                _tag: "PreviewArtifactUnavailableError",
+              });
+            }),
+          // Runs before the real close and fails the scope the way a failed close does.
+          (fs) => ({
+            ...fs,
+            open: (path, options) =>
+              fs
+                .open(path, options)
+                .pipe(
+                  Effect.tap(() =>
+                    Effect.addFinalizer(() => Effect.die(new Error("close failed"))),
+                  ),
+                ),
+          }),
+        ),
+    );
+
+    effectIt.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      "refuses a FIFO put in place of a saved capture without blocking",
+      () =>
+        withArtifactManager((manager, _dir, fs) =>
+          Effect.gen(function* () {
+            const recording = yield* manager.saveRecording(
+              "tab_recording",
+              "video/webm",
+              new Uint8Array([1]),
+            );
+            yield* fs.remove(recording.path);
+            const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const mkfifo = yield* spawner.spawn(ChildProcess.make("mkfifo", [recording.path]));
+            expect(yield* mkfifo.exitCode).toBe(0);
+            expect(yield* failureOf(manager.readArtifact(recording.id, 1024))).toMatchObject({
+              _tag: "PreviewArtifactUnavailableError",
+            });
+          }),
+        ),
+    );
+
+    effectIt.effect(
+      "rejects captures over the requested limit or the app ceiling before reading",
+      () =>
+        withArtifactManager((manager, _dir, fs) =>
+          Effect.gen(function* () {
+            const recording = yield* manager.saveRecording(
+              "tab_recording",
+              "video/webm",
+              new Uint8Array(10),
+            );
+            expect(yield* failureOf(manager.readArtifact(recording.id, 5))).toMatchObject({
+              _tag: "PreviewArtifactTooLargeError",
+              sizeBytes: 10,
+              maxBytes: 5,
+            });
+            expect(yield* manager.readArtifact(recording.id, 10)).toHaveLength(10);
+
+            yield* fs.truncate(recording.path, 50 * 1024 * 1024 + 1);
+            expect(
+              yield* failureOf(manager.readArtifact(recording.id, Number.MAX_SAFE_INTEGER)),
+            ).toMatchObject({
+              _tag: "PreviewArtifactTooLargeError",
+              maxBytes: 50 * 1024 * 1024,
+            });
+          }),
+        ),
     );
   });
 

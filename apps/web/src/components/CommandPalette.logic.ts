@@ -79,8 +79,14 @@ export function browseInputEndPaddingClass(input: {
 
 export type SearchOverlayMode = "command" | "files" | "content";
 
+export interface WorkspaceFolderPickerTarget {
+  readonly thread: ScopedThreadRef;
+  readonly mode: "directory" | "project-directory";
+}
+
 export type CommandPaletteOpenIntent =
   | { readonly kind: "add-project" | "new-thread-in" | "change-theme" }
+  | { readonly kind: "change-workspace-folder"; readonly target: WorkspaceFolderPickerTarget }
   | {
       readonly kind: "search";
       readonly query: string;
@@ -108,6 +114,7 @@ export type CommandPaletteUiAction =
     }
   | { readonly _tag: "OpenAddProject" }
   | { readonly _tag: "OpenNewThreadIn" }
+  | { readonly _tag: "OpenWorkspaceFolder"; readonly target: WorkspaceFolderPickerTarget }
   | { readonly _tag: "OpenChangeTheme" }
   | {
       readonly _tag: "OpenChildSearch";
@@ -162,6 +169,8 @@ export function reduceCommandPaletteUiState(
       });
     case "OpenAddProject":
       return openWithIntent({ kind: "add-project" });
+    case "OpenWorkspaceFolder":
+      return openWithIntent({ kind: "change-workspace-folder", target: action.target });
     case "OpenNewThreadIn":
       return openWithIntent({ kind: "new-thread-in" });
     case "OpenChangeTheme":
@@ -219,6 +228,8 @@ export interface CommandPaletteActionItem extends CommandPaletteItem {
   readonly run: () => Promise<void>;
   /** A pin toggle on the row, also reached with the pin shortcut while the row is highlighted. */
   readonly pin?: CommandPaletteItemPin;
+  /** A one-click archive action shown on the highlighted row. */
+  readonly archive?: CommandPaletteItemArchive;
   /** Set on toggle rows; exposed to assistive technology as `aria-checked`. */
   readonly checked?: boolean;
 }
@@ -227,6 +238,11 @@ export interface CommandPaletteItemPin {
   readonly name: string;
   readonly pinned: boolean;
   readonly toggle: () => void;
+}
+
+export interface CommandPaletteItemArchive {
+  readonly name: string;
+  readonly run: () => void;
 }
 
 export interface CommandPaletteSubmenuItem extends CommandPaletteItem {
@@ -389,9 +405,11 @@ export function buildProjectActionItems(input: {
   renderDescription?: (project: CommandPaletteProject) => ReactNode;
   shortcutCommand?: KeybindingCommand;
   pin?: (project: CommandPaletteProject) => CommandPaletteItemPin | null;
+  archive?: (project: CommandPaletteProject) => CommandPaletteItemArchive | null;
 }): CommandPaletteActionItem[] {
   return input.projects.map((project) => {
     const pin = input.pin?.(project) ?? null;
+    const archive = input.archive?.(project) ?? null;
     return {
       kind: "action",
       value: `${input.valuePrefix}:${project.environmentId}:${project.id}`,
@@ -406,6 +424,7 @@ export function buildProjectActionItems(input: {
       icon: input.icon(project),
       ...(input.shortcutCommand !== undefined ? { shortcutCommand: input.shortcutCommand } : {}),
       ...(pin ? { pin } : {}),
+      ...(archive ? { archive } : {}),
       run: async () => {
         await input.runProject(project);
       },

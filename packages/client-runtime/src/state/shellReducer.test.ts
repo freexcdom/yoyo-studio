@@ -277,6 +277,16 @@ describe("applyShellStreamEvent", () => {
     expect(active.archivedThreads).toEqual([]);
   });
 
+  it("applies a live fresh-context count independently from the lifetime count", () => {
+    const next = applyShellStreamEvent(v2ShellSnapshot, {
+      kind: "thread.updated",
+      sequence: v2ShellSnapshot.snapshotSequence + 1,
+      location: "active",
+      thread: { ...v2ThreadShell, itemCount: 26_810, activeContextItemCount: 2 },
+    });
+    expect(next.threads[0]).toMatchObject({ itemCount: 26_810, activeContextItemCount: 2 });
+  });
+
   it("leaves unknown future events unchanged", () => {
     const next = applyShellStreamEvent(v2ShellSnapshot, {
       kind: "future.event",

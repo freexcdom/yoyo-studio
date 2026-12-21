@@ -3,7 +3,14 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import { Sidebar, SidebarProvider, SidebarTrigger, useSidebar } from "../ui/sidebar";
-import { type SidebarRouteReveal, useActiveRowReveal } from "./routeReveal";
+import {
+  resolveSidebarRouteReveal,
+  suppressNextSidebarRouteReveal,
+  type SidebarRouteReveal,
+  useActiveRowReveal,
+} from "./routeReveal";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { makeThreadFixture } from "../../test-fixtures";
 
 const ROW_HEIGHT_PX = 24;
 
@@ -208,5 +215,71 @@ describe("useActiveRowReveal", () => {
     await userEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
 
     await expect.element(page.getByText("thread-40", { exact: true })).toBeInViewport();
+  });
+
+  it("keeps sidebar scope and scroll untouched when reveal is suppressed for the next route", async () => {
+    const reveal = newReveal();
+    const keys = rowKeys(50);
+    await using screen = await render(
+      <RevealList reveal={reveal} rowKeys={keys} activeKey="thread-0" />,
+      { router: false },
+    );
+    const target = screen.getByText("thread-40", { exact: true });
+    await expect.element(target).not.toBeInViewport();
+
+    suppressNextSidebarRouteReveal("thread-40");
+    await screen.rerender(<RevealList reveal={reveal} rowKeys={keys} activeKey="thread-40" />);
+
+    expect(reveal.pendingKey).toBeNull();
+    await expect.element(target).not.toBeInViewport();
+
+    // A subsequent unsuppressed route change still reveals normally.
+    const nextTarget = screen.getByText("thread-45", { exact: true });
+    await screen.rerender(<RevealList reveal={reveal} rowKeys={keys} activeKey="thread-45" />);
+    await expect.element(nextTarget).toBeInViewport();
+  });
+
+  it("does not widen a scoped sidebar project when navigating from Active tasks", () => {
+    const env = EnvironmentId.make("env-1");
+    const projectA = ProjectId.make("proj-a");
+    const projectB = ProjectId.make("proj-b");
+    const threadB = makeThreadFixture({
+      environmentId: env,
+      projectId: projectB,
+      id: ThreadId.make("thread-b"),
+    });
+    const reveal: SidebarRouteReveal = { observedKey: `${env}:thread-a`, pendingKey: null };
+    const scopedProjectKeys = new Set([`${env}:${projectA}`]);
+
+    suppressNextSidebarRouteReveal(`${env}:thread-b`);
+    const suppressed = resolveSidebarRouteReveal({
+      reveal,
+      routeKey: `${env}:thread-b`,
+      rawRouteKey: `${env}:thread-b`,
+      routeKeyInPlace: false,
+      isSearching: false,
+      scopedProjectKeys,
+      delegatedUnderParent: new Set(),
+      findThread: (key) => (key === `${env}:thread-b` ? threadB : undefined),
+    });
+    expect(suppressed).toEqual({ pendingKey: null, widensScope: false });
+
+    // Navigating via another entry point without suppression still widens as before.
+    const threadB2 = makeThreadFixture({
+      environmentId: env,
+      projectId: projectB,
+      id: ThreadId.make("thread-b2"),
+    });
+    const normal = resolveSidebarRouteReveal({
+      reveal,
+      routeKey: `${env}:thread-b2`,
+      rawRouteKey: `${env}:thread-b2`,
+      routeKeyInPlace: false,
+      isSearching: false,
+      scopedProjectKeys,
+      delegatedUnderParent: new Set(),
+      findThread: (key) => (key === `${env}:thread-b2` ? threadB2 : undefined),
+    });
+    expect(normal).toEqual({ pendingKey: `${env}:thread-b2`, widensScope: true });
   });
 });

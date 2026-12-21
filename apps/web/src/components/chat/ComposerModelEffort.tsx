@@ -4,15 +4,17 @@ import {
   isReasoningControl,
   selectableProviderOptionChoices,
 } from "@t3tools/client-runtime/model-traits";
-import type { ProviderOptionDescriptor, RuntimeMode } from "@t3tools/contracts";
+import type { CodexBoostTier, ProviderOptionDescriptor, RuntimeMode } from "@t3tools/contracts";
 import type { EffortDisplay } from "@t3tools/contracts/settings";
 import { getProviderOptionCurrentLabel } from "@t3tools/shared/model";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { CheckIcon, ChevronRightIcon, ChevronUpIcon, WorkflowIcon } from "lucide-react";
+import { CheckIcon, ChevronRightIcon, ChevronUpIcon, WorkflowIcon, ZapIcon } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, use, useRef, useState } from "react";
 
 import { m, type MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
+import { buildPelicanEffortSliderModel } from "~/lib/pelicanEffort";
+import { PelicanEffortSlider } from "./PelicanEffortSlider";
 import {
   Menu,
   MenuPopup,
@@ -257,6 +259,7 @@ function moveBetweenRows(event: KeyboardEvent<HTMLElement>) {
     return;
   // An option's side menu is a React child here, but it moves through its own items.
   if (!event.currentTarget.contains(event.target as Node)) return;
+  if (event.target instanceof Element && event.target.closest('[role="slider"]')) return;
   const rows = Array.from(
     event.currentTarget.querySelectorAll<HTMLButtonElement>("[data-effort-row]:not(:disabled)"),
   );
@@ -356,25 +359,41 @@ function EffortRows(props: { control: ColumnControl; traits: TraitsSelection; lo
   const choices = selectableProviderOptionChoices(control.descriptor);
   // An "Ultrathink:" prefix selects a level the column does not offer.
   const shown = choices.some((option) => option.id === value);
+  const pelicanModel = buildPelicanEffortSliderModel({
+    descriptor: control.descriptor,
+    currentValue: value,
+    disabled: locked,
+    lockedByPrompt: locked,
+    lockedFallbackLabel: locked ? value : null,
+    resolve: messages,
+  });
   return (
-    <div role="radiogroup" aria-label={descriptor.label} className="flex flex-col gap-0.5">
-      {locked ? (
-        <div className="px-2 pb-1.5 text-muted-foreground/80 text-xs">
-          {messages(ULTRATHINK_IN_BODY_NOTE)}
-        </div>
-      ) : null}
-      {choices.map((option, index) => (
-        <ColumnRow
-          key={option.id}
-          label={option.label}
-          selected={option.id === value}
-          tabStop={shown ? option.id === value : index === 0}
-          description={option.description}
-          isDefault={option.isDefault}
-          disabled={locked}
-          onPick={() => traits.changeSelect(control.descriptor, option.id)}
+    <div className="flex flex-col">
+      <div role="radiogroup" aria-label={descriptor.label} className="flex flex-col gap-0.5">
+        {locked ? (
+          <div className="px-2 pb-1.5 text-muted-foreground/80 text-xs">
+            {messages(ULTRATHINK_IN_BODY_NOTE)}
+          </div>
+        ) : null}
+        {choices.map((option, index) => (
+          <ColumnRow
+            key={option.id}
+            label={option.label}
+            selected={option.id === value}
+            tabStop={shown ? option.id === value : index === 0}
+            description={option.description}
+            isDefault={option.isDefault}
+            disabled={locked}
+            onPick={() => traits.changeSelect(control.descriptor, option.id)}
+          />
+        ))}
+      </div>
+      {pelicanModel ? (
+        <PelicanEffortSlider
+          model={pelicanModel}
+          onSelectStop={(stopId) => traits.changeSelect(control.descriptor, stopId)}
         />
-      ))}
+      ) : null}
     </div>
   );
 }
@@ -611,7 +630,10 @@ function SpeedSegment(props: {
   );
 }
 
-function SpeedControl(props: { traits: TraitsSelectionInput }) {
+function SpeedControl(props: {
+  traits: TraitsSelectionInput;
+  codexBoostTier?: CodexBoostTier | null | undefined;
+}) {
   const gt = useGT();
   const traits = useTraitsSelection(props.traits);
   const { speedSelect, fastToggle } = splitSpeed(
@@ -619,37 +641,56 @@ function SpeedControl(props: { traits: TraitsSelectionInput }) {
     traits.booleanDescriptors,
   );
   if (traits.modelIsUnavailable || (!speedSelect && !fastToggle)) return null;
+  const activeBoostTier = props.traits.provider === "codex" ? (props.codexBoostTier ?? null) : null;
   return (
-    <div
-      role="radiogroup"
-      aria-label={speedSelect?.label ?? fastToggle?.label}
-      className="flex rounded-lg bg-input/40 p-0.5"
-    >
-      {speedSelect
-        ? selectableProviderOptionChoices(speedSelect).map((option) => (
-            <SpeedSegment
-              key={option.id}
-              checked={option.id === traits.selectValue(speedSelect)}
-              label={option.label}
-              description={option.description}
-              onPick={() => traits.changeSelect(speedSelect, option.id)}
-            />
-          ))
-        : fastToggle
-          ? ([false, true] as const).map((value) => (
+    <div className="flex flex-col gap-1">
+      <div
+        role="radiogroup"
+        aria-label={speedSelect?.label ?? fastToggle?.label}
+        className="flex rounded-lg bg-input/40 p-0.5"
+      >
+        {speedSelect
+          ? selectableProviderOptionChoices(speedSelect).map((option) => (
               <SpeedSegment
-                key={String(value)}
-                checked={(fastToggle.currentValue === true) === value}
-                speed={value ? "Fast" : "Standard"}
-                label={
-                  value
-                    ? gt("Fast", { $context: "response speed" })
-                    : gt("Standard", { $context: "response speed" })
-                }
-                onPick={() => traits.changeBoolean(fastToggle.id, value)}
+                key={option.id}
+                checked={option.id === traits.selectValue(speedSelect)}
+                label={option.label}
+                description={option.description}
+                onPick={() => traits.changeSelect(speedSelect, option.id)}
               />
             ))
-          : null}
+          : fastToggle
+            ? ([false, true] as const).map((value) => (
+                <SpeedSegment
+                  key={String(value)}
+                  checked={(fastToggle.currentValue === true) === value}
+                  speed={value ? "Fast" : "Standard"}
+                  label={
+                    value
+                      ? gt("Fast", { $context: "response speed" })
+                      : gt("Standard", { $context: "response speed" })
+                  }
+                  onPick={() => traits.changeBoolean(fastToggle.id, value)}
+                />
+              ))
+            : null}
+      </div>
+      {activeBoostTier !== null ? (
+        <span
+          data-testid="codex-boost-speed-override-note"
+          data-codex-boost-tier={activeBoostTier}
+          className="inline-flex items-center gap-1 text-2xs text-warning-foreground"
+        >
+          <ZapIcon aria-hidden="true" className="size-3 shrink-0 fill-current" />
+          <span>
+            {activeBoostTier === "fast" ? (
+              <T>Global Codex Fast override active (per-thread speed preserved)</T>
+            ) : (
+              <T>Global Codex Ultrafast override active (per-thread speed preserved)</T>
+            )}
+          </span>
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -721,13 +762,16 @@ function PermissionsMenu(props: {
 /** The model picker's footer: speed stays one click away, permissions sit one menu deeper. */
 export function ComposerPickerFooter(props: {
   traits: TraitsSelectionInput | null;
+  codexBoostTier?: CodexBoostTier | null | undefined;
   runtimeMode: RuntimeMode;
   runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
   onRuntimeModeChange: (mode: RuntimeMode) => void;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-2 border-t border-border/70 bg-muted/40 px-3 py-2">
-      {props.traits ? <SpeedControl traits={props.traits} /> : null}
+      {props.traits ? (
+        <SpeedControl traits={props.traits} codexBoostTier={props.codexBoostTier} />
+      ) : null}
       {props.traits ? <UltracodeControl traits={props.traits} /> : null}
       <PermissionsMenu
         runtimeMode={props.runtimeMode}

@@ -7,6 +7,7 @@ import {
   isReasoningSelect,
 } from "@t3tools/client-runtime/model-traits";
 import {
+  type CodexBoostTier,
   type ModelSelection,
   type ProviderDriverKind,
   type ProviderInstanceId,
@@ -24,7 +25,7 @@ import {
 } from "@t3tools/shared/model";
 import { msg, T, useMessages } from "gt-react";
 import { memo } from "react";
-import { GaugeIcon } from "lucide-react";
+import { GaugeIcon, ZapIcon } from "lucide-react";
 import {
   Menu,
   MenuGroup,
@@ -303,6 +304,7 @@ export interface TraitsMenuContentProps {
   reportedModelSelection?: ModelSelection | null | undefined;
   allowPromptInjectedEffort?: boolean;
   includePlanAgent?: boolean | undefined;
+  codexBoostTier?: CodexBoostTier | null | undefined;
   triggerClassName?: string;
 }
 
@@ -320,6 +322,7 @@ export function useTraitsSelection({
   reportedModelSelection,
   allowPromptInjectedEffort = true,
   includePlanAgent,
+  codexBoostTier: _codexBoostTier,
   triggerClassName: _triggerClassName,
   ...persistence
 }: TraitsSelectionInput) {
@@ -439,6 +442,24 @@ const TraitsMenuContent = memo(function TraitsMenuContentImpl(props: TraitsSelec
             {ultrathinkInBodyText && descriptor.id === primarySelectDescriptor?.id ? (
               <div className="px-2 pb-1.5 text-muted-foreground/80 text-xs">
                 {resolve(ULTRATHINK_IN_BODY_NOTE)}
+              </div>
+            ) : null}
+            {props.codexBoostTier != null &&
+            props.provider === "codex" &&
+            descriptor.id === "serviceTier" ? (
+              <div
+                data-testid="traits-codex-boost-override-note"
+                data-codex-boost-tier={props.codexBoostTier}
+                className="flex items-center gap-1 px-2 pb-1.5 text-2xs text-warning-foreground"
+              >
+                <ZapIcon aria-hidden="true" className="size-3 shrink-0 fill-current" />
+                <span>
+                  {props.codexBoostTier === "fast" ? (
+                    <T>Global Codex Fast override active (per-thread speed preserved)</T>
+                  ) : (
+                    <T>Global Codex Ultrafast override active (per-thread speed preserved)</T>
+                  )}
+                </span>
               </div>
             ) : null}
             <MenuRadioGroup

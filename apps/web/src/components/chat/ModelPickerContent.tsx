@@ -61,8 +61,17 @@ import {
   useEnvironmentModelPreferences,
   useToggleEnvironmentModelFavorite,
 } from "~/hooks/useSettings";
+import { useNowMinute } from "~/hooks/useNowMinute";
 import { announce } from "~/lib/announce";
+import { resolveAntigravityModelQuotaBadge } from "~/lib/antigravityUsage.logic";
+import {
+  resolveModelQuotaBadge,
+  resolveProviderQuotaSummary,
+  type ModelQuotaBadge,
+} from "~/lib/modelQuotaBadge";
 import { cn } from "~/lib/utils";
+import { useAntigravityUsageStatus } from "~/state/antigravityUsage";
+import { useServerConfigs } from "~/state/entities";
 import { getVirtualizedScrollFadeClassName } from "../ui/scroll-area";
 import { TooltipProvider } from "../ui/tooltip";
 import { InlineButton } from "../ui/button";
@@ -491,6 +500,13 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const keybindings = providedKeybindings ?? serverKeybindings;
   const [searchHeight, setSearchHeight] = useState(0);
   const toggleFavorite = useToggleEnvironmentModelFavorite(props.environmentId);
+  const serverConfigs = useServerConfigs();
+  const usageLimitSources = props.environmentId
+    ? serverConfigs.get(props.environmentId)?.usageLimitSources
+    : undefined;
+  const nowMinute = useNowMinute();
+  const quotaNow = Date.parse(`${nowMinute}:00Z`);
+  const quotaProviders = instanceEntries.map((entry) => entry.snapshot);
 
   const focusSearchInput = () => {
     searchInputRef.current?.focus({ preventScroll: true });
@@ -890,12 +906,50 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       .filter((entry) => shouldShowInstanceBadge(entry, instanceEntries))
       .map((entry) => entry.instanceId),
   );
+  const hasAntigravityInstance = sidebarInstanceEntries.some(
+    (entry) => entry.driverKind === "antigravity",
+  );
+  const { status: antigravityUsageStatus } = useAntigravityUsageStatus({
+    environmentId: props.environmentId ?? null,
+    enabled: hasAntigravityInstance,
+  });
+  const providerQuotaByInstanceId = (() => {
+    const map = new Map<ProviderInstanceId, ModelQuotaBadge>();
+    if (!props.environmentId) return map;
+    for (const entry of sidebarInstanceEntries) {
+      const summary =
+        resolveProviderQuotaSummary({
+          environmentId: props.environmentId,
+          instanceId: entry.instanceId,
+          providers: quotaProviders,
+          sources: usageLimitSources,
+          now: quotaNow,
+        }) ??
+        (entry.driverKind === "antigravity"
+          ? resolveAntigravityModelQuotaBadge({
+              environmentId: props.environmentId,
+              instanceId: entry.instanceId,
+              modelSlug: null,
+              status: antigravityUsageStatus,
+              now: quotaNow,
+            })
+          : null);
+      if (summary) {
+        map.set(entry.instanceId, summary);
+      }
+    }
+    return map;
+  })();
   const modelListExtraData = {
     badgedInstanceIds,
     favoritesSet,
     modelJumpLabelByKey,
     activeModelKey,
     selectedModelKeySet,
+    usageLimitSources,
+    quotaProviders,
+    quotaNow,
+    antigravityUsageStatus,
   };
 
   const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -982,6 +1036,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
             onFocusSearch={focusSearchInput}
             instanceEntries={sidebarInstanceEntries}
             showFavorites
+            quotaSummaryByInstanceId={providerQuotaByInstanceId}
+            quotaNow={quotaNow}
             {...(selectableUnavailableInstanceIds ? { selectableUnavailableInstanceIds } : {})}
             {...(lockedDisabledInstanceIds
               ? {
@@ -1209,6 +1265,25 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 }
                 const disabledReason =
                   getModelDisabledReason?.(model.instanceId, model.slug) ?? null;
+                const quotaBadge = props.environmentId
+                  ? (resolveModelQuotaBadge({
+                      environmentId: props.environmentId,
+                      instanceId: model.instanceId,
+                      modelSlug: model.slug,
+                      providers: quotaProviders,
+                      sources: usageLimitSources,
+                      now: quotaNow,
+                    }) ??
+                    (model.driverKind === "antigravity"
+                      ? resolveAntigravityModelQuotaBadge({
+                          environmentId: props.environmentId,
+                          instanceId: model.instanceId,
+                          modelSlug: model.slug,
+                          status: antigravityUsageStatus,
+                          now: quotaNow,
+                        })
+                      : null))
+                  : null;
                 return (
                   <ModelListRow
                     key={modelKey}
@@ -1232,6 +1307,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                     showInstanceBadge={badgedInstanceIds.has(model.instanceId)}
                     showNewBadge={model.badge === "new"}
                     unavailable={model.isUnavailable === true}
+                    quotaBadge={quotaBadge}
+                    quotaNow={quotaNow}
                     jumpLabel={modelJumpLabelByKey.get(modelKey) ?? null}
                     disabledReason={disabledReason}
                     onToggleFavorite={toggleFavorite}

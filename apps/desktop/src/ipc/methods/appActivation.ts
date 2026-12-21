@@ -8,6 +8,7 @@ import * as DesktopIpc from "../DesktopIpc.ts";
 
 export const setReady = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.DESKTOP_APP_ACTIVATION_READY_CHANNEL,
+  senderScope: "main-window",
   payload: Schema.Boolean,
   result: Schema.Void,
   handler: Effect.fn("desktop.ipc.appActivation.setReady")(function* (ready) {
@@ -18,6 +19,7 @@ export const setReady = DesktopIpc.makeIpcMethod({
 
 export const complete = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.DESKTOP_APP_ACTIVATION_COMPLETE_CHANNEL,
+  senderScope: "main-window",
   payload: DesktopAppActivationResponse,
   result: Schema.Void,
   handler: Effect.fn("desktop.ipc.appActivation.complete")(function* (response) {

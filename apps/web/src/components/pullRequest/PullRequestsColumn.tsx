@@ -83,6 +83,7 @@ export function PullRequestsColumn({
   onHost,
   searchInput,
   sortMenu,
+  watchlistMenu,
   filtersMenu,
   savedViewsMenu,
   rightPanelControl,
@@ -104,6 +105,7 @@ export function PullRequestsColumn({
   onHost: (host: string | undefined) => void;
   searchInput: ReactNode;
   sortMenu: ReactNode;
+  watchlistMenu?: ReactNode;
   filtersMenu: ReactNode;
   savedViewsMenu: ReactNode;
   rightPanelControl: ReactNode;
@@ -249,6 +251,7 @@ export function PullRequestsColumn({
                 {searchInput}
               </div>
               {sortMenu}
+              {watchlistMenu}
               {filtersMenu}
               {savedViewsMenu}
               <PullRequestCompactFilterMenu

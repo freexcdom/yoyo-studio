@@ -12,6 +12,7 @@ import { getHostEnvironmentId } from "./localEnvironment.ts";
 
 export const startFileDrag = makeIpcMethod({
   channel: IpcChannels.START_FILE_DRAG_CHANNEL,
+  senderScope: "main-window",
   payload: Schema.Struct({ environmentId: Schema.String, path: Schema.String }),
   result: Schema.Boolean,
   handler: Effect.fn("desktop.ipc.fileDrag.start")(function* (input, event) {

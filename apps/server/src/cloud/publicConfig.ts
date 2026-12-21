@@ -83,14 +83,10 @@ const buildTimeRelayClientTracing = {
   ),
 } as const;
 
-export function resolveRelayClientTracingConfig(
+export function resolveRelayClientTracingCredentials(
   env: Readonly<Record<string, string | undefined>> = process.env,
   fallback = buildTimeRelayClientTracing,
 ) {
-  if (!isRelayTracingEnabled(env)) {
-    return null;
-  }
-
   const tracesUrl = env.T3CODE_RELAY_CLIENT_OTLP_TRACES_URL?.trim() || fallback.tracesUrl;
   const tracesDataset =
     env.T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET?.trim() || fallback.tracesDataset;
@@ -99,6 +95,16 @@ export function resolveRelayClientTracingConfig(
   return normalizedTracesUrl && tracesDataset && tracesToken
     ? { tracesUrl: normalizedTracesUrl, tracesDataset, tracesToken }
     : null;
+}
+
+export function resolveRelayClientTracingConfig(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  fallback = buildTimeRelayClientTracing,
+) {
+  if (!isRelayTracingEnabled(env)) {
+    return null;
+  }
+  return resolveRelayClientTracingCredentials(env, fallback);
 }
 
 export function makeRelayUrlConfig(fallback = buildTimeRelayUrl) {

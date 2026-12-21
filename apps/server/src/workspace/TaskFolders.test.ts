@@ -1,8 +1,12 @@
+// @effect-diagnostics nodeBuiltinImport:off - Windows creates directory junctions without symlink privilege.
+import * as NodeFS from "node:fs";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { type ProjectTrackedFolder, ThreadId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -489,6 +493,243 @@ it.live("adopts the checkouts a project's own layout command makes, and runs its
       assert.isFalse(yield* fileSystem.exists(taskFolder.root));
     }),
   ),
+);
+
+it.live("keeps a worktree while another project's folder lies inside it", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, run, repository } = yield* fixture;
+      const shop = path.join(tmp, "shop");
+      const api = yield* repository("shop/api");
+      state.workspaceRoot = shop;
+      state.trackedFolders = tracked(api);
+      const taskFolders = yield* TaskFolders.TaskFolders;
+      const remove = (target: string) =>
+        taskFolders.removeWorktree({
+          cwd: api,
+          path: target,
+          force: true,
+        });
+
+      // A project added through a symbolic link (or junction on Windows) into a plain worktree.
+      const plain = path.join(tmp, "plain");
+      yield* run(api, "worktree", "add", "-q", "-b", "plain", plain);
+      const link = path.join(tmp, "link");
+      if (yield* HostProcess.isWindows) {
+        yield* Effect.sync(() => NodeFS.symlinkSync(plain, link, "junction"));
+      } else {
+        yield* fileSystem.symlink(plain, link);
+      }
+      state.otherProjectRoots = [link];
+      assert.include((yield* remove(plain).pipe(Effect.flip)).message, "still used");
+      assert.isTrue(yield* fileSystem.exists(plain));
+
+      // Removing a task folder's project folder takes its repositories' worktrees with it.
+      const { taskFolder } = yield* create("feature", [{ path: api }]);
+      state.otherProjectRoots = [taskFolder.repositories[0]!.worktreePath];
+      assert.include(
+        (yield* remove(taskFolder.projectPath).pipe(Effect.flip)).message,
+        "still used",
+      );
+      assert.isTrue(yield* fileSystem.exists(taskFolder.root));
+
+      state.otherProjectRoots = [];
+      yield* remove(plain);
+      yield* remove(taskFolder.projectPath);
+      assert.isFalse(yield* fileSystem.exists(plain));
+      assert.isFalse(yield* fileSystem.exists(taskFolder.root));
+    }),
+  ),
+);
+
+it.live(
+  "refuses force-removing a worktree or task folder while an active or archived thread uses its scope",
+  () =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, run, repository } = yield* fixture;
+        const shop = path.join(tmp, "shop");
+        const app = yield* repository("shop/app");
+        state.workspaceRoot = shop;
+        state.trackedFolders = tracked(app);
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const remove = (target: string) =>
+          taskFolders.removeWorktree({
+            cwd: app,
+            path: target,
+            force: true,
+          });
+
+        // A surviving thread inside a plain worktree's subfolder blocks forced removal.
+        const plain = path.join(tmp, "plain");
+        yield* run(app, "worktree", "add", "-q", "-b", "plain", plain);
+        const nested = path.join(plain, "sub");
+        yield* fileSystem.makeDirectory(nested, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(nested, "keep.txt"), "keep\n");
+        state.otherThreadWorktrees = [{ worktreePath: nested }];
+        assert.include((yield* remove(plain).pipe(Effect.flip)).message, "still used");
+        assert.equal(yield* fileSystem.readFileString(path.join(nested, "keep.txt")), "keep\n");
+
+        // Deleting a task folder's project folder (`ctx/`) would delete sibling `app/`; a thread on
+        // `app/` blocks removal and preserves `app/notes.txt`.
+        const { taskFolder } = yield* create("feature", [{ path: app }]);
+        const appWorktree = taskFolder.repositories[0]!.worktreePath;
+        const appNotes = path.join(appWorktree, "notes.txt");
+        yield* fileSystem.writeFileString(appNotes, "important\n");
+        state.otherThreadWorktrees = [{ worktreePath: appWorktree }];
+        assert.include(
+          (yield* remove(taskFolder.projectPath).pipe(Effect.flip)).message,
+          "still used",
+        );
+        assert.equal(yield* fileSystem.readFileString(appNotes), "important\n");
+
+        state.otherThreadWorktrees = [];
+        yield* remove(plain);
+        yield* remove(taskFolder.projectPath);
+        assert.isFalse(yield* fileSystem.exists(plain));
+        assert.isFalse(yield* fileSystem.exists(taskFolder.root));
+      }),
+    ),
+);
+
+it.live.each(["thread", "project"] as const)(
+  "re-checks remaining repos mid-removal and preserves sibling ctx when a %s claims it after app is removed",
+  (claimant) =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, repository } = yield* fixture;
+        const ctx = yield* repository("shop/ctx");
+        const app = yield* repository("shop/app");
+        state.workspaceRoot = ctx;
+        state.trackedFolders = tracked(app);
+        const taskFolders = yield* TaskFolders.TaskFolders;
+
+        const { taskFolder } = yield* create("feature", [{ path: app }]);
+        const ctxWorktree = taskFolder.projectPath;
+        const appWorktree = taskFolder.repositories[0]!.worktreePath;
+        const ctxLate = path.join(ctxWorktree, "late.txt");
+
+        // Also test nearest-existing-ancestor resolution through a directory junction/symlink
+        // pointing at ctx with a not-yet-created subdir `dist/inner`.
+        const link = path.join(tmp, `ctx-link-${claimant}`);
+        if (yield* HostProcess.isWindows) {
+          yield* Effect.sync(() => NodeFS.symlinkSync(ctxWorktree, link, "junction"));
+        } else {
+          yield* fileSystem.symlink(ctxWorktree, link);
+        }
+        const claimedPath = path.join(link, "dist", "inner");
+
+        state.onAfterRemoveWorktree = (removed) =>
+          Effect.gen(function* () {
+            if (path.resolve(removed.path) !== path.resolve(appWorktree)) return;
+            yield* fileSystem.writeFileString(ctxLate, "late write\n").pipe(Effect.orDie);
+            if (claimant === "thread") {
+              state.otherThreadWorktrees = [
+                { threadId: ThreadId.make("thread:late-claim"), worktreePath: claimedPath },
+              ];
+            } else {
+              state.otherProjectRoots = [claimedPath];
+            }
+          });
+
+        const error = yield* taskFolders
+          .removeWorktree({ cwd: ctx, path: ctxWorktree, force: true })
+          .pipe(Effect.flip);
+
+        assert.equal(error._tag, "TaskFolderError");
+        assert.include(error.detail, "still used");
+        assert.isFalse(yield* fileSystem.exists(appWorktree));
+        assert.equal(yield* fileSystem.readFileString(ctxLate), "late write\n");
+        const surviving = yield* taskFolders.find(ctxWorktree);
+        assert.isNotNull(surviving);
+        assert.equal(surviving?.projectPath, ctxWorktree);
+      }),
+    ),
+);
+
+it.live(
+  "re-checks after layout.remove and before taskFolder.root fallback cleanup during force-removal",
+  () =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, repository } = yield* fixture;
+        const shop = path.join(tmp, "shop");
+        const ctx = yield* repository("shop/ctx");
+        const app = yield* repository("shop/app");
+        const teardownMarker = path.join(shop, "teardown-ran");
+        state.workspaceRoot = shop;
+        state.trackedFolders = tracked(ctx, app);
+        const taskFolders = yield* TaskFolders.TaskFolders;
+
+        // Part 1: occupation arriving during `layout.remove` stops removal before any repo goes.
+        const { taskFolder: layoutTask } = yield* create("feature-layout", [
+          { path: ctx },
+          { path: app },
+        ]);
+        // Write `t3.json` after `create` so Windows tests don't need file-symlink privilege.
+        yield* fileSystem.writeFileString(
+          path.join(shop, "t3.json"),
+          JSON.stringify({
+            worktreeLayout: {
+              create: "echo ok",
+              remove: "echo ok > teardown-ran",
+            },
+          }),
+        );
+        const layoutCtx = layoutTask.repositories.find(
+          (entry) => entry.name === "ctx",
+        )!.worktreePath;
+        const layoutApp = layoutTask.repositories.find(
+          (entry) => entry.name === "app",
+        )!.worktreePath;
+        yield* fileSystem.writeFileString(path.join(layoutCtx, "keep.txt"), "keep-layout\n");
+        state.onReadThreadWorktrees = () => {
+          if (NodeFS.existsSync(teardownMarker)) {
+            state.otherThreadWorktrees = [
+              { threadId: ThreadId.make("thread:after-layout"), worktreePath: layoutCtx },
+            ];
+          }
+        };
+
+        const layoutError = yield* taskFolders
+          .removeWorktree({ cwd: ctx, path: layoutTask.root, force: true })
+          .pipe(Effect.flip);
+        assert.equal(layoutError._tag, "TaskFolderError");
+        assert.include(layoutError.detail, "still used");
+        assert.isTrue(yield* fileSystem.exists(teardownMarker));
+        assert.isTrue(yield* fileSystem.exists(layoutApp));
+        assert.equal(
+          yield* fileSystem.readFileString(path.join(layoutCtx, "keep.txt")),
+          "keep-layout\n",
+        );
+
+        // Part 2: occupation arriving on `taskFolder.root` right after the last repo is removed
+        // prevents recursive deletion of `taskFolder.root`.
+        state.onReadThreadWorktrees = undefined;
+        state.otherThreadWorktrees = [];
+        yield* fileSystem.remove(path.join(shop, "t3.json"));
+        yield* fileSystem.remove(teardownMarker);
+        const { taskFolder: rootTask } = yield* create("feature-root", [{ path: ctx }]);
+        const rootCtx = rootTask.repositories[0]!.worktreePath;
+        const rootLate = path.join(rootTask.root, "late-root.txt");
+        state.onAfterRemoveWorktree = (removed) =>
+          Effect.gen(function* () {
+            if (path.resolve(removed.path) !== path.resolve(rootCtx)) return;
+            yield* fileSystem.writeFileString(rootLate, "keep-root\n").pipe(Effect.orDie);
+            state.otherThreadWorktrees = [
+              { threadId: ThreadId.make("thread:late-root"), worktreePath: rootTask.root },
+            ];
+          });
+
+        const rootError = yield* taskFolders
+          .removeWorktree({ cwd: ctx, path: rootTask.root, force: true })
+          .pipe(Effect.flip);
+        assert.equal(rootError._tag, "TaskFolderError");
+        assert.include(rootError.detail, "still used");
+        assert.equal(yield* fileSystem.readFileString(rootLate), "keep-root\n");
+        assert.isNotNull(yield* taskFolders.find(rootTask.root));
+      }),
+    ),
 );
 
 it.live(

@@ -205,11 +205,51 @@ describe("announcing resolved thread requests", () => {
       { id: first, status: "cancelled" },
       { id: second, status: "resolved" },
     ]);
+    announce([{ id: first, status: "cancelled" }, pending(second)]);
+    announce([
+      { id: first, status: "cancelled" },
+      { id: second, status: "resolved" },
+    ]);
+    announce([
+      { id: first, status: "cancelled" },
+      { id: second, status: "cancelled" },
+    ]);
+    // Repeated cancelled projection stays quiet once released.
+    announce([
+      { id: first, status: "cancelled" },
+      { id: second, status: "cancelled" },
+    ]);
 
     expect(recorder.events).toEqual([
       { environmentId, threadId, pendingRequestIds: [first], unansweredRequestIds: [] },
       { environmentId, threadId, pendingRequestIds: [second], unansweredRequestIds: [first] },
-      { environmentId, threadId, pendingRequestIds: [], unansweredRequestIds: [first] },
+      {
+        environmentId,
+        threadId,
+        pendingRequestIds: [],
+        unansweredRequestIds: [first],
+        resolvedRequestIds: [second],
+      },
+      {
+        environmentId,
+        threadId,
+        pendingRequestIds: [second],
+        unansweredRequestIds: [first],
+        reopenedRequestIds: [second],
+      },
+      {
+        environmentId,
+        threadId,
+        pendingRequestIds: [],
+        unansweredRequestIds: [first],
+        resolvedRequestIds: [second],
+      },
+      {
+        environmentId,
+        threadId,
+        pendingRequestIds: [],
+        unansweredRequestIds: [first, second],
+      },
     ]);
   });
 });

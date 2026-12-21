@@ -61,7 +61,7 @@ vi.mock("../../state/session", () => ({
   environmentSession: { sessionStateAtom: mocks.session },
 }));
 vi.mock("../../state/presentation", () => ({
-  useEnvironmentPresentation: mocks.presentation,
+  useEnvironmentConnection: mocks.presentation,
 }));
 vi.mock("../../state/orchestration", () => ({ orchestrationEnvironment: {} }));
 vi.mock("../../state/threads", () => ({ olderSettledThreads: {}, threadFamilies: {} }));
@@ -139,7 +139,7 @@ function setup() {
   mocks.projects.mockReturnValue(projects);
   mocks.presentation.mockReturnValue({
     isReady: true,
-    presentation: { connection: { phase: "connected", error: null } },
+    connection: { phase: "connected", error: null },
   });
   const events: string[] = [];
   let checkout = "main";
@@ -222,7 +222,6 @@ function setup() {
     // Mirrors the draft screen applying its route project on mount, before the provider's effects run.
     useEffect(() => {
       if (props.pickOnMount) value.setProject(props.pickOnMount);
-      // oxlint-disable-next-line react/exhaustive-effect-dependencies -- picks once on mount; setProject changes every render
     }, []);
     return null;
   }
@@ -240,7 +239,7 @@ function setup() {
     offline() {
       mocks.presentation.mockReturnValue({
         isReady: true,
-        presentation: { connection: { phase: "offline", error: null } },
+        connection: { phase: "offline", error: null },
       });
       holdStatus = true;
     },

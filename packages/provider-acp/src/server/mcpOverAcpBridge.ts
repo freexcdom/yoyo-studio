@@ -5,8 +5,13 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import type * as AcpSchema from "effect-acp/compat";
+import type { AcpError } from "effect-acp/errors";
 
 import { responsePayloads } from "@t3tools/shared/mcpResponsePayloads";
+import {
+  MCP_TOOL_EXPOSURE_HEADER,
+  type McpToolExposureMode,
+} from "@t3tools/provider-core/server/mcpSession";
 
 const MAX_CONNECTIONS = 16;
 const MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
@@ -21,6 +26,7 @@ interface JsonRpcEnvelope {
 }
 
 interface Connection {
+  readonly id: string;
   readonly mutex: Semaphore.Semaphore;
   sessionId: string | null;
   protocolVersion: string | null;
@@ -67,9 +73,14 @@ function errorMessage(error: unknown): string {
 export interface AcpMcpOverAcpBridgeOptions {
   readonly endpoint: string;
   readonly authorization: string;
+  readonly toolExposure?: McpToolExposureMode;
   readonly allocateConnectionId: Effect.Effect<string>;
   readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
 }
+
+type ForwardNotification = (
+  notification: AcpSchema.MessageMcpNotification,
+) => Effect.Effect<void, AcpError>;
 
 export interface AcpMcpOverAcpBridge {
   readonly connect: (
@@ -77,9 +88,11 @@ export interface AcpMcpOverAcpBridge {
   ) => Effect.Effect<AcpSchema.ConnectMcpResponse, AcpMcpOverAcpError>;
   readonly message: (
     request: AcpSchema.MessageMcpRequest,
+    forwardNotification?: ForwardNotification,
   ) => Effect.Effect<AcpSchema.MessageMcpResponse, AcpMcpOverAcpError>;
   readonly notification: (
     request: AcpSchema.MessageMcpNotification,
+    forwardNotification?: ForwardNotification,
   ) => Effect.Effect<void, AcpMcpOverAcpError>;
   readonly disconnect: (
     request: AcpSchema.DisconnectMcpRequest,
@@ -93,6 +106,12 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
   options: AcpMcpOverAcpBridgeOptions,
 ): Effect.fn.Return<AcpMcpOverAcpBridge> {
   const fetchImplementation = options.fetchImplementation ?? fetch;
+  const callerHeaders = {
+    authorization: options.authorization,
+    ...(options.toolExposure === undefined
+      ? {}
+      : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
+  };
   const connections = yield* Effect.sync(() => new Map<string, Connection>());
   let callsStopped = yield* Deferred.make<void>();
 
@@ -117,6 +136,7 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
   const sendNow = (
     connection: Connection,
     message: unknown,
+    forwardNotification?: ForwardNotification,
   ): Effect.Effect<ReadonlyArray<unknown>, AcpMcpOverAcpError> =>
     untilNegotiated(
       connection,
@@ -133,7 +153,7 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
               headers: {
                 "content-type": "application/json",
                 accept: "application/json, text/event-stream",
-                authorization: options.authorization,
+                ...callerHeaders,
                 ...(connection.sessionId === null
                   ? {}
                   : { "mcp-session-id": connection.sessionId }),
@@ -154,7 +174,19 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
             message: `T3 Code MCP endpoint responded with HTTP ${response.status}.`,
           });
         }
-        const payloads = [...(yield* Stream.runCollect(responsePayloads(response, bridgeError)))];
+        const payloads = [
+          ...(yield* responsePayloads(response, bridgeError).pipe(
+            Stream.tap((payload) => {
+              const envelope = asEnvelope(payload);
+              return forwardNotification !== undefined &&
+                envelope?.method === "notifications/tools/list_changed" &&
+                envelope.id === undefined
+                ? forwardNotification({ connectionId: connection.id, method: envelope.method })
+                : Effect.void;
+            }),
+            Stream.runCollect,
+          )),
+        ];
         for (const payload of payloads) {
           connection.protocolVersion = protocolVersionOf(payload) ?? connection.protocolVersion;
         }
@@ -165,10 +197,11 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
   const send = (
     connection: Connection,
     message: unknown,
+    forwardNotification?: ForwardNotification,
   ): Effect.Effect<ReadonlyArray<unknown>, AcpMcpOverAcpError> =>
     Effect.suspend(() =>
       Effect.raceFirst(
-        sendNow(connection, message),
+        sendNow(connection, message, forwardNotification),
         Deferred.await(callsStopped).pipe(
           Effect.andThen(
             Effect.fail(new AcpMcpOverAcpError({ message: "The MCP call was stopped." })),
@@ -191,7 +224,7 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
               method: "DELETE",
               signal,
               headers: {
-                authorization: options.authorization,
+                ...callerHeaders,
                 "mcp-session-id": sessionId,
                 ...(connection.protocolVersion === null
                   ? {}
@@ -237,6 +270,7 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
       }
       const connectionId = yield* options.allocateConnectionId;
       connections.set(connectionId, {
+        id: connectionId,
         mutex: yield* Semaphore.make(1),
         sessionId: null,
         protocolVersion: null,
@@ -244,15 +278,19 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
       });
       return { connectionId };
     }),
-    message: Effect.fn("mcpOverAcpBridge.message")(function* (request) {
+    message: Effect.fn("mcpOverAcpBridge.message")(function* (request, forwardNotification) {
       const connection = yield* connectionFor(request.connectionId);
       const id = ++connection.nextRequestId;
-      const payloads = yield* send(connection, {
-        jsonrpc: "2.0",
-        id,
-        method: request.method,
-        ...(request.params == null ? {} : { params: request.params }),
-      });
+      const payloads = yield* send(
+        connection,
+        {
+          jsonrpc: "2.0",
+          id,
+          method: request.method,
+          ...(request.params == null ? {} : { params: request.params }),
+        },
+        forwardNotification,
+      );
       const response = payloads.find((payload) => asEnvelope(payload)?.id === id);
       const envelope = asEnvelope(response);
       if (envelope === null) {
@@ -265,14 +303,20 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
       }
       return (envelope.result ?? null) as AcpSchema.MessageMcpResponse;
     }),
-    notification: Effect.fn("mcpOverAcpBridge.notification")(function* (request) {
-      const connection = yield* connectionFor(request.connectionId);
-      yield* send(connection, {
-        jsonrpc: "2.0",
-        method: request.method,
-        ...(request.params == null ? {} : { params: request.params }),
-      });
-    }),
+    notification: Effect.fn("mcpOverAcpBridge.notification")(
+      function* (request, forwardNotification) {
+        const connection = yield* connectionFor(request.connectionId);
+        yield* send(
+          connection,
+          {
+            jsonrpc: "2.0",
+            method: request.method,
+            ...(request.params == null ? {} : { params: request.params }),
+          },
+          forwardNotification,
+        );
+      },
+    ),
     disconnect,
     stopCalls: Effect.suspend(() => {
       const stopped = callsStopped;

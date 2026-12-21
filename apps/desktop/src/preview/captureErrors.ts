@@ -22,7 +22,10 @@ export function normalizeCaptureFailure(
       reason = "recording-conflict";
       break;
     case "PreviewOperationError":
-      if (error.operation === "captureScreenshot.capturePage") {
+      if (
+        error.operation === "captureScreenshot.capturePage" ||
+        error.operation === "captureFrame.capturePage"
+      ) {
         stage = "capture-page";
         if (
           error.cause instanceof Error &&

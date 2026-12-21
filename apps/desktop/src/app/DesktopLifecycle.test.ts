@@ -72,10 +72,12 @@ function layerElectronWindow(destroyAll: Effect.Effect<void> = Effect.void) {
   return Layer.succeed(ElectronWindow.ElectronWindow, {
     create: () => Effect.die("unexpected window creation"),
     main: Effect.die("unexpected main window read"),
+    trustedAppWindows: Effect.succeed([]),
     currentMainOrFirst: Effect.die("unexpected current window read"),
     focusedMainOrFirst: Effect.die("unexpected focused window read"),
     setMain: () => Effect.void,
     clearMain: () => Effect.void,
+    clearTrustedAppWindow: () => Effect.void,
     prepareReveal: () => Effect.succeed(false),
     reveal: () => Effect.void,
     sendAll: () => Effect.void,
@@ -106,6 +108,12 @@ function layerDesktopWindow(
     zoomMain: () => Effect.void,
     runMainContentsCommand: () => Effect.void,
     syncAppearance: Effect.void,
+    openRoomsWindow: () => Effect.succeed({ open: false, alwaysOnTop: false }),
+    closeRoomsWindow: Effect.void,
+    dockRoomsToMainWindow: () => Effect.void,
+    openRouteInMainWindow: () => Effect.void,
+    setRoomsWindowAlwaysOnTop: (alwaysOnTop) => Effect.succeed({ open: false, alwaysOnTop }),
+    getRoomsWindowState: Effect.succeed({ open: false, alwaysOnTop: false }),
   });
 }
 

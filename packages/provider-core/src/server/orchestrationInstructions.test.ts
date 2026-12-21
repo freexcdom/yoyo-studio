@@ -97,4 +97,37 @@ describe("T3 device instructions", () => {
     );
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "## T3 Code devices");
   });
+
+  it("keeps compact discovery in child prompts and restores capability guidance when enabled", () => {
+    const state = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasBrowserTools: false,
+      hasDeviceTools: false,
+      compactToolCatalog: true,
+      linkedEnvironments: false,
+      subagent: true,
+    } as const;
+    const child = t3AcpPromptWithInstructions({ prompt: "Do the task.", state });
+    assert.include(child, "`tool_search`");
+    assert.include(child, "acp-mcp-call");
+    assert.include(child, "Do the assigned work yourself.");
+    assert.notInclude(child, "### Visuals and preview");
+    assert.notInclude(child, "`t3_environment_link`");
+    assert.notInclude(child, "## T3 Code devices");
+    const parent = t3AcpPromptWithInstructions({
+      prompt: "Continue.",
+      previousState: state,
+      state: {
+        ...state,
+        subagent: false,
+        linkedEnvironments: true,
+        hasBrowserTools: true,
+        hasDeviceTools: true,
+      },
+    });
+    assert.include(parent, "`t3_environment_link`");
+    assert.include(parent, "## T3 Code browser");
+    assert.include(parent, "## T3 Code devices");
+  });
 });

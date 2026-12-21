@@ -1249,6 +1249,72 @@ describe("XAiAcpExtension", () => {
     });
   });
 
+  it("preserves exact selected labels and attaches optionNote as annotation without matching option labels", () => {
+    const singleResponse = makeXAiAskUserQuestionResponse(
+      {
+        sessionId: "session-1",
+        toolCallId: "tool-call-1",
+        mode: "default",
+        questions: [
+          {
+            id: "target",
+            question: "Which area should Grok touch?",
+            options: [
+              { label: "Tests", description: "Update tests", preview: "test preview" },
+              { label: "Docs", description: "Update docs", preview: "docs preview" },
+            ],
+          },
+        ],
+      },
+      { target: { selectedOptionValues: ["Tests"], optionNote: "Run unit tests only" } },
+    );
+
+    expect(singleResponse).toEqual({
+      outcome: "accepted",
+      answers: {
+        "Which area should Grok touch?": ["Tests"],
+      },
+      annotations: {
+        "Which area should Grok touch?": {
+          preview: "test preview",
+          notes: "Run unit tests only",
+        },
+      },
+    });
+
+    const multiResponse = makeXAiAskUserQuestionResponse(
+      {
+        sessionId: "session-1",
+        toolCallId: "tool-call-2",
+        mode: "default",
+        questions: [
+          {
+            id: "targets",
+            question: "Which files should Grok touch?",
+            multiSelect: true,
+            options: [
+              { label: "Tests", description: "Update tests" },
+              { label: "Docs", description: "Update docs" },
+            ],
+          },
+        ],
+      },
+      { targets: { selectedOptionValues: ["Tests"], optionNote: "Docs" } },
+    );
+
+    expect(multiResponse).toEqual({
+      outcome: "accepted",
+      answers: {
+        "Which files should Grok touch?": ["Tests"],
+      },
+      annotations: {
+        "Which files should Grok touch?": {
+          notes: "Docs",
+        },
+      },
+    });
+  });
+
   it.effect("settles a hung prompt from a root-session prompt_complete notification", () =>
     Effect.gen(function* () {
       const handlers = new Map<string, (notification: unknown) => Effect.Effect<void>>();

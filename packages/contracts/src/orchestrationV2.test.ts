@@ -13,6 +13,8 @@ import {
 } from "./index.ts";
 import {
   latestProviderTurnForAttempt,
+  missingWorkspaceMessage,
+  missingWorkspacePath,
   OrchestrationV2CheckpointFileSummary,
   repositoryRewindCheckpoint,
   OrchestrationV2ProviderCapabilities,
@@ -503,6 +505,10 @@ describe("thread open stats", () => {
     };
     const decode = Schema.decodeUnknownSync(OrchestrationV2ThreadShellJson);
     const opens = { openedAt: 1, score: 1, picks: [{ query: "upl", at: 1 }] };
+    expect(decode(shell)).not.toHaveProperty("activeContextItemCount");
+    expect(decode({ ...shell, activeContextItemCount: 0 }).activeContextItemCount).toBe(0);
+    expect(() => decode({ ...shell, activeContextItemCount: -1 })).toThrow();
+    expect(() => decode({ ...shell, activeContextItemCount: 1.5 })).toThrow();
     expect(decode({ ...shell, opens }).opens).toEqual(opens);
     expect(decode({ ...shell, opens: { openedAt: "2026-10-01", score: 1 } }).opens).toBeNull();
   });
@@ -743,5 +749,22 @@ describe("withMessageSenderNote", () => {
     [{ createdBy: "agent", creationSource: "server" }, "Hi", "Hi"],
   ] as const)("labels %j's message %j for the provider", (message, text, expected) => {
     expect(withMessageSenderNote(message, text)).toBe(expected);
+  });
+
+  it("extracts paths from current and legacy missing workspace messages", () => {
+    expect(missingWorkspacePath(missingWorkspaceMessage("/tmp/deleted-workspace"))).toBe(
+      "/tmp/deleted-workspace",
+    );
+    expect(missingWorkspacePath(missingWorkspaceMessage("C:\\work\\missing-dir"))).toBe(
+      "C:\\work\\missing-dir",
+    );
+    expect(
+      missingWorkspacePath(
+        "This thread's workspace folder no longer exists or is not a directory: /tmp/legacy. Restore the folder at this path before retrying.",
+      ),
+    ).toBe("/tmp/legacy");
+    expect(missingWorkspacePath("Other failure")).toBeUndefined();
+    expect(missingWorkspacePath(null)).toBeUndefined();
+    expect(missingWorkspacePath(undefined)).toBeUndefined();
   });
 });

@@ -148,6 +148,16 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   localServerStop: Schema.optionalKey(Schema.Boolean),
   /** Honors `enablePreviewTunnel`; hide the switch where absent, since the tunnel stays on there. */
   previewTunnelSetting: Schema.optionalKey(Schema.Boolean),
+  /** Honors `relayForceHttp2`; hide the switch where absent on older servers. */
+  relayForceHttp2Setting: Schema.optionalKey(Schema.Boolean),
+  /** Serves `agentSkills.*` RPCs and skill disable settings; hide panel actions where absent. */
+  agentSkillsPanel: Schema.optionalKey(Schema.Boolean),
+  /** Serves `roleProfile.*` RPCs (SOUL.md / MEMORY.md) and `roleMemoryAutoDistill`; degrade cleanly where absent. */
+  roleProfiles: Schema.optionalKey(Schema.Boolean),
+  /** Serves `roleProfile.autoDraftSoul`; hide auto-draft action on older servers where absent. */
+  roleProfileAutoDraft: Schema.optionalKey(Schema.Boolean),
+  /** Serves `workflowGraph.*` RPCs and `thread.lightenNow`. */
+  workflowGraphs: Schema.optionalKey(Schema.Boolean),
   threadPullRequests: Schema.optionalKey(Schema.Boolean),
   threadPullRequestWatch: Schema.optionalKey(Schema.Boolean),
   pullRequestStackActions: Schema.optionalKey(Schema.Boolean),
@@ -164,6 +174,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   projectCloneTracking: Schema.optionalKey(Schema.Boolean),
   /** Server keeps `pinned` and `archived` from project.update. Older servers drop them. */
   projectOrganization: Schema.optionalKey(Schema.Boolean),
+  threadWorkspaceMoves: Schema.optionalKey(Schema.Boolean),
   /** Server answers projects.listIgnoredFiles. */
   ignoredFileListing: Schema.optionalKey(Schema.Boolean),
   /** projects.listIgnoredFiles honors `query`. Older servers ignore it. */

@@ -3,6 +3,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
+  SPEECH_SYNTHESIS_AUDIO_PATH,
 } from "@t3tools/contracts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import { injectMcpAppCookieBootstrap, injectMcpAppThemeBootstrap } from "@t3tools/shared/mcpApp";
@@ -317,7 +318,8 @@ export const layerBrowserApiCors = Layer.unwrap(
         const withWildcardCors = wildcardCors(httpEffect);
         const withDevCors = devCors ? devCors(httpEffect) : undefined;
         return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
-          if (request.url.split("?", 1)[0] === MCP_HTTP_PATH) return httpEffect;
+          const path = request.url.split("?", 1)[0];
+          if (path === MCP_HTTP_PATH || path?.startsWith(`${MCP_HTTP_PATH}/up/`)) return httpEffect;
           if (!withDevCors) return withWildcardCors;
           if (request.headers.origin !== undefined) return withDevCors;
           if (request.method === "OPTIONS") {
@@ -447,14 +449,70 @@ export const layerOtlpTracesProxyRoute = HttpRouter.add(
   ),
 );
 
-const UNTRACED_REQUEST_PATHS: ReadonlySet<string> = new Set([OTLP_TRACES_PROXY_PATH]);
+const OPENROUTER_CALLBACK_PATH = "/api/voice/cloud/openrouter/callback";
+const MCP_GATEWAY_PATH_PREFIX = "/mcp/up/";
+const VOICE_SENSITIVE_QUERY_KEYS: ReadonlySet<string> = new Set(["token", "code", "state"]);
+
+// Exclude routes whose query parameters carry bearer tokens or OAuth callback credentials
+// (`token`, `code`, `state`) so sampled HTTP traces never record or export them.
+const UNTRACED_REQUEST_PATHS: ReadonlySet<string> = new Set([
+  OTLP_TRACES_PROXY_PATH.toLowerCase(),
+  SPEECH_SYNTHESIS_AUDIO_PATH.toLowerCase(),
+  OPENROUTER_CALLBACK_PATH.toLowerCase(),
+]);
+
+// Align pathname normalization with Effect's FindMyWay router (decode static percent-encoding,
+// case-insensitive, collapse repeated slashes, strip trailing slash).
+const normalizeRequestPathname = (rawPath: string): string => {
+  let decoded = rawPath;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    decoded = rawPath;
+  }
+  return (decoded.replace(/\/+/g, "/").replace(/\/+$/, "") || "/").toLowerCase();
+};
+
+const parseRequestUrlParts = (
+  rawUrl: string,
+): { readonly pathname: string; readonly search: string } => {
+  if (rawUrl.startsWith("/")) {
+    const queryIndex = rawUrl.indexOf("?");
+    const rawPath = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
+    return {
+      pathname: normalizeRequestPathname(rawPath),
+      search: queryIndex === -1 ? "" : rawUrl.slice(queryIndex),
+    };
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return {
+      pathname: normalizeRequestPathname(parsed.pathname),
+      search: parsed.search,
+    };
+  } catch {
+    const queryIndex = rawUrl.indexOf("?");
+    const rawPath = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
+    return {
+      pathname: normalizeRequestPathname(rawPath),
+      search: queryIndex === -1 ? "" : rawUrl.slice(queryIndex),
+    };
+  }
+};
 
 // HttpRouter.serve builds routes privately; provide the server-wide TracerDisabledWhen to the served layer.
 const layerUntracedRequests = Layer.succeed(HttpMiddleware.TracerDisabledWhen)((request) => {
-  const queryIndex = request.url.indexOf("?");
-  return UNTRACED_REQUEST_PATHS.has(
-    queryIndex === -1 ? request.url : request.url.slice(0, queryIndex),
-  );
+  const { pathname, search } = parseRequestUrlParts(request.url);
+  if (UNTRACED_REQUEST_PATHS.has(pathname) || pathname.startsWith(MCP_GATEWAY_PATH_PREFIX)) {
+    return true;
+  }
+  if (search.length > 1) {
+    const params = new URLSearchParams(search);
+    for (const key of params.keys()) {
+      if (VOICE_SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) return true;
+    }
+  }
+  return false;
 });
 
 // Signed URLs carry their bearer token in the path; spans and request logs record it as REDACTED.

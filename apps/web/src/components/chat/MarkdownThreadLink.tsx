@@ -1,5 +1,5 @@
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import { MessagesSquareIcon } from "lucide-react";
 import {
@@ -22,6 +22,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { ContextChip, ContextChipLabel } from "../ContextChip";
 import { UnresolvedChip } from "../contextChipParts";
 import { ThreadContextChip } from "../ThreadContextChip";
+import { isLatchedStandaloneRoomsWindow, isStandaloneRoomsLocation } from "../rooms/roomsEntrance";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 /** `label` is the link's written text; an autolink has none. */
@@ -35,6 +36,11 @@ export function MarkdownThreadLink(props: {
   const gt = useGT();
   const messages = useMessages();
   const navigate = useNavigate();
+  const isStandaloneRoomsWindow = useLocation({
+    select: (location) =>
+      isLatchedStandaloneRoomsWindow() ||
+      isStandaloneRoomsLocation(location.pathname, location.search),
+  });
   const trigger = useSideThreadTrigger();
   const panelRef = props.threadRef ?? null;
   const candidates = threadLinkCandidates(props.link, props.environmentId);
@@ -94,25 +100,41 @@ export function MarkdownThreadLink(props: {
             <ContextChip
               kind="thread"
               render={
-                <button
-                  type="button"
-                  {...trigger(
-                    (intent) =>
-                      openLinkedThreadRead({
-                        panelRef,
-                        target: {
-                          viaEnvironmentId: props.environmentId,
-                          ...writtenRef,
-                          label: linkedLabel,
-                          title: knownTitle,
-                        },
-                        intent,
-                        navigate,
-                      }),
-                    // Outside a thread there is no panel to read it in.
-                    { panel: panelRef !== null },
-                  )}
-                />
+                isStandaloneRoomsWindow ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!saved) return;
+                      void window.desktopBridge
+                        ?.openRouteInMainWindow?.({
+                          kind: "thread",
+                          environmentId: writtenRef.environmentId,
+                          threadId: writtenRef.threadId,
+                        })
+                        .catch(() => undefined);
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    {...trigger(
+                      (intent) =>
+                        openLinkedThreadRead({
+                          panelRef,
+                          target: {
+                            viaEnvironmentId: props.environmentId,
+                            ...writtenRef,
+                            label: linkedLabel,
+                            title: knownTitle,
+                          },
+                          intent,
+                          navigate,
+                        }),
+                      // Outside a thread there is no panel to read it in.
+                      { panel: panelRef !== null },
+                    )}
+                  />
+                )
               }
               aria-label={gt("Thread, {title}", { title })}
             >

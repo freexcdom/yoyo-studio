@@ -1,6 +1,8 @@
 import {
   ASSISTANT_CITATION_MAX_COMMENT_LENGTH,
   type AssistantCitation,
+  type DesktopBridge,
+  type DesktopMainWindowRouteTarget,
   EnvironmentId,
   MessageId,
   ThreadId,
@@ -24,6 +26,7 @@ vi.mock(import("@tanstack/react-router"), async (importOriginal) => ({
   Link: (({ children }: { children: ReactNode }) => <a>{children}</a>) as never,
 }));
 
+import { resetRoomsEntranceForTests } from "../rooms/roomsEntrance";
 import { AssistantCitationChip } from "./AssistantCitationChip";
 
 const citation = {
@@ -229,5 +232,40 @@ describe("citation comment popup position", () => {
     const rect = popup()!.getBoundingClientRect();
     expect(rect.left).toBeGreaterThanOrEqual(0);
     expect(rect.right).toBeLessThanOrEqual(window.innerWidth);
+  });
+});
+
+describe("standalone rooms citation handoff", () => {
+  it("renders composer citation chip as a button and hands off to mainWindow in standalone mode", async () => {
+    using stack = new DisposableStack();
+    resetRoomsEntranceForTests();
+    const prevBridge = window.desktopBridge;
+    const openRouteInMainWindow = vi.fn(
+      async (_target: DesktopMainWindowRouteTarget): Promise<void> => {},
+    );
+    window.desktopBridge = { openRouteInMainWindow } as unknown as DesktopBridge;
+    stack.defer(() => {
+      resetRoomsEntranceForTests();
+      if (prevBridge === undefined) {
+        delete window.desktopBridge;
+      } else {
+        window.desktopBridge = prevBridge;
+      }
+    });
+
+    await using screen = await render(<AssistantCitationChip citation={citation} />, {
+      router: "/rooms?standalone=1",
+    });
+
+    const button = screen.getByRole("button", { name: /View cited assistant text/ });
+    await expect.element(button).toBeVisible();
+    await expect.element(screen.getByRole("link")).not.toBeInTheDocument();
+    await userEvent.click(button);
+    expect(openRouteInMainWindow).toHaveBeenCalledExactlyOnceWith({
+      kind: "thread",
+      environmentId: citation.environmentId,
+      threadId: citation.threadId,
+    });
+    expect(screen.router?.state.location.pathname).toBe("/rooms");
   });
 });

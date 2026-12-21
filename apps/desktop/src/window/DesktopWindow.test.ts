@@ -47,7 +47,13 @@ import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
-import { SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
+import {
+  MAIN_WINDOW_NAVIGATE_ROOMS_CHANNEL,
+  MAIN_WINDOW_NAVIGATE_ROUTE_CHANNEL,
+  ROOMS_WINDOW_NAVIGATE_CHANNEL,
+  ROOMS_WINDOW_STATE_CHANNEL,
+  SNAP_SHOT_EVENT_CHANNEL,
+} from "../ipc/channels.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
 import {
@@ -69,12 +75,13 @@ const environmentInput = {
   runningUnderArm64Translation: false,
 } satisfies DesktopEnvironment.MakeDesktopEnvironmentInput;
 
-function makeFakeBrowserWindow() {
+function makeFakeBrowserWindow(webContentsId = 1) {
   const windowListeners = new Map<string, (...args: readonly unknown[]) => void>();
   const webContentsListeners = new Map<string, (...args: readonly unknown[]) => void>();
   let zoomLevel = 0;
+  let alwaysOnTop = false;
   const webContents = {
-    id: 1,
+    id: webContentsId,
     session: {
       webRequest: {
         onBeforeSendHeaders: vi.fn(),
@@ -116,6 +123,8 @@ function makeFakeBrowserWindow() {
     focus: vi.fn(),
     getBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
     getNormalBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
+    hide: vi.fn(),
+    isAlwaysOnTop: vi.fn(() => alwaysOnTop),
     isDestroyed: vi.fn(() => false),
     isFullScreen: vi.fn(() => false),
     isMaximized: vi.fn(() => false),
@@ -130,6 +139,10 @@ function makeFakeBrowserWindow() {
       windowListeners.set(eventName, listener);
     }),
     restore: vi.fn(),
+    setAlwaysOnTop: vi.fn((flag: boolean) => {
+      alwaysOnTop = flag;
+    }),
+    setBounds: vi.fn(),
     setBackgroundColor: vi.fn(),
     setAutoHideCursor: vi.fn(),
     setFullScreen: vi.fn(),
@@ -143,14 +156,22 @@ function makeFakeBrowserWindow() {
 
   return {
     window: window as unknown as Electron.BrowserWindow,
+    close: window.close,
     getBounds: window.getBounds,
     getNormalBounds: window.getNormalBounds,
+    hide: window.hide,
+    isAlwaysOnTop: window.isAlwaysOnTop,
     isDestroyed: window.isDestroyed,
     isFullScreen: window.isFullScreen,
     isMaximized: window.isMaximized,
     isMinimized: window.isMinimized,
     loadURL: window.loadURL,
     maximize: window.maximize,
+    setAlwaysOnTop: window.setAlwaysOnTop,
+    setBounds: window.setBounds,
+    setBackgroundColor: window.setBackgroundColor,
+    onBeforeSendHeaders: webContents.session.webRequest.onBeforeSendHeaders,
+    setTitleBarOverlay: window.setTitleBarOverlay,
     openDevTools: webContents.openDevTools,
     reload: webContents.reload,
     reloadIgnoringCache: webContents.reloadIgnoringCache,
@@ -236,15 +257,25 @@ const desktopWindowBoundsEquivalence = Schema.toEquivalence(
 
 function layerTest(input: {
   readonly window: Electron.BrowserWindow;
+  readonly roomsWindow?: Electron.BrowserWindow;
+  readonly roomsWindows?: readonly Electron.BrowserWindow[];
   readonly createCount: Ref.Ref<number>;
   readonly mainWindow: Ref.Ref<Option.Option<Electron.BrowserWindow>>;
   readonly createdWindowOptions?: Electron.BrowserWindowConstructorOptions[];
+  readonly createdWindowBehaviors?: Array<
+    { readonly auxiliary?: boolean; readonly trustedAppWindow?: boolean } | undefined
+  >;
+  readonly clearedTrustedAppWindows?: Electron.BrowserWindow[];
   readonly desktopSettings?: DesktopAppSettings.DesktopSettings;
   readonly mainWindowBoundsUpdates?: DesktopAppSettings.DesktopWindowBounds[];
   readonly mainWindowMaximizedUpdates?: boolean[];
+  readonly roomsWindowBoundsUpdates?: DesktopAppSettings.DesktopWindowBounds[];
+  readonly roomsWindowMaximizedUpdates?: boolean[];
+  readonly roomsWindowAlwaysOnTopUpdates?: boolean[];
   readonly beforeMainWindowBoundsUpdate?: (
     bounds: DesktopAppSettings.DesktopWindowBounds,
   ) => Effect.Effect<void>;
+  readonly beforeRoomsWindowAlwaysOnTopUpdate?: (alwaysOnTop: boolean) => Effect.Effect<void>;
   readonly setPreviewMainWindow?: (window: Electron.BrowserWindow) => Effect.Effect<void>;
   readonly destroyAll?: Effect.Effect<void>;
   readonly onWindowCreate?: Effect.Effect<void>;
@@ -253,6 +284,7 @@ function layerTest(input: {
   readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
   readonly previewZoomReapplies?: number[];
   readonly onReveal?: (window: Electron.BrowserWindow) => void;
+  readonly onRevealEffect?: (window: Electron.BrowserWindow) => Effect.Effect<void>;
   readonly focusedWindow?: Electron.BrowserWindow;
   readonly fallbackWindow?: Electron.BrowserWindow;
   readonly platform?: NodeJS.Platform;
@@ -262,8 +294,11 @@ function layerTest(input: {
   }>;
   readonly primaryPasteEnabled?: boolean;
   readonly previewPasskeyBridgeEnabled?: boolean;
+  readonly shouldUseDarkColors?: boolean;
+  readonly onAppQuit?: () => void;
 }) {
   let desktopSettings = input.desktopSettings ?? DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS;
+  const trustedAuxWindows = new Set<Electron.BrowserWindow>();
   const layerDesktopAppSettings = Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
     get: Effect.sync(() => desktopSettings),
     load: Effect.sync(() => desktopSettings),
@@ -287,6 +322,42 @@ function layerTest(input: {
         }
         return { settings: desktopSettings, changed };
       }),
+    setRoomsWindowBounds: (bounds, isMaximized) =>
+      Effect.sync(() => {
+        const normalized = DesktopAppSettings.normalizeRoomsWindowBounds(bounds);
+        if (normalized === null) {
+          return { settings: desktopSettings, changed: false };
+        }
+        const changed =
+          desktopSettings.roomsWindowBounds === null ||
+          !desktopWindowBoundsEquivalence(desktopSettings.roomsWindowBounds, normalized) ||
+          desktopSettings.roomsWindowMaximized !== isMaximized;
+        if (changed) {
+          desktopSettings = {
+            ...desktopSettings,
+            roomsWindowBounds: normalized,
+            roomsWindowMaximized: isMaximized,
+          };
+          input.roomsWindowBoundsUpdates?.push(normalized);
+          input.roomsWindowMaximizedUpdates?.push(isMaximized);
+        }
+        return { settings: desktopSettings, changed };
+      }),
+    setRoomsWindowAlwaysOnTop: (alwaysOnTop) =>
+      Effect.gen(function* () {
+        if (input.beforeRoomsWindowAlwaysOnTopUpdate) {
+          yield* input.beforeRoomsWindowAlwaysOnTopUpdate(alwaysOnTop);
+        }
+        const changed = desktopSettings.roomsWindowAlwaysOnTop !== alwaysOnTop;
+        if (changed) {
+          desktopSettings = {
+            ...desktopSettings,
+            roomsWindowAlwaysOnTop: alwaysOnTop,
+          };
+          input.roomsWindowAlwaysOnTopUpdates?.push(alwaysOnTop);
+        }
+        return { settings: desktopSettings, changed };
+      }),
     setServerExposureMode: () => Effect.die("unexpected server exposure update"),
     setTailscaleServe: () => Effect.die("unexpected Tailscale Serve update"),
     setUpdateChannel: () => Effect.die("unexpected update channel change"),
@@ -298,16 +369,35 @@ function layerTest(input: {
     applyWslWindowsFallbackInMemory: Effect.die("unexpected WSL Windows fallback"),
   } satisfies DesktopAppSettings.DesktopAppSettings["Service"]);
 
+  let roomsWindowCreateIndex = 0;
   const layerElectronWindow = Layer.succeed(ElectronWindow.ElectronWindow, {
-    create: (options) =>
+    create: (options, behavior) =>
       Effect.sync(() => {
         input.createdWindowOptions?.push(options);
+        input.createdWindowBehaviors?.push(behavior);
+        const created =
+          behavior?.trustedAppWindow === true && input.roomsWindows !== undefined
+            ? (input.roomsWindows[roomsWindowCreateIndex++] ??
+              input.roomsWindows.at(-1) ??
+              input.window)
+            : behavior?.trustedAppWindow === true && input.roomsWindow !== undefined
+              ? input.roomsWindow
+              : input.window;
+        if (behavior?.trustedAppWindow === true) {
+          trustedAuxWindows.add(created);
+        }
+        return created;
       }).pipe(
-        Effect.andThen(Ref.update(input.createCount, (count) => count + 1)),
-        Effect.andThen(input.onWindowCreate ?? Effect.void),
-        Effect.as(input.window),
+        Effect.tap(() => Ref.update(input.createCount, (count) => count + 1)),
+        Effect.tap(() => input.onWindowCreate ?? Effect.void),
       ),
     main: Ref.get(input.mainWindow),
+    trustedAppWindows: Ref.get(input.mainWindow).pipe(
+      Effect.map((main) => [
+        ...(Option.isSome(main) ? [main.value] : []),
+        ...[...trustedAuxWindows].filter((candidate) => !candidate.isDestroyed()),
+      ]),
+    ),
     currentMainOrFirst: Ref.get(input.mainWindow).pipe(
       Effect.map(Option.orElse(() => Option.fromNullishOr(input.fallbackWindow ?? null))),
     ),
@@ -317,8 +407,16 @@ function layerTest(input: {
         : Effect.succeedSome(input.focusedWindow),
     setMain: (window) => Ref.set(input.mainWindow, Option.some(window)),
     clearMain: () => Ref.set(input.mainWindow, Option.none()),
+    clearTrustedAppWindow: (window) =>
+      Effect.sync(() => {
+        trustedAuxWindows.delete(window);
+        input.clearedTrustedAppWindows?.push(window);
+      }),
     prepareReveal: () => Effect.succeed(false),
-    reveal: (window) => Effect.sync(() => input.onReveal?.(window)),
+    reveal: (window) =>
+      Effect.sync(() => input.onReveal?.(window)).pipe(
+        Effect.andThen(input.onRevealEffect ? input.onRevealEffect(window) : Effect.void),
+      ),
     sendAll: () => Effect.void,
     destroyAll: input.destroyAll ?? Effect.void,
     syncAllAppearance: (sync) =>
@@ -330,6 +428,24 @@ function layerTest(input: {
             { discard: true },
           ),
   } satisfies ElectronWindow.ElectronWindow["Service"]);
+
+  const resolvedElectronTheme =
+    input.shouldUseDarkColors === undefined
+      ? layerElectronTheme
+      : Layer.succeed(ElectronTheme.ElectronTheme, {
+          shouldUseDarkColors: Effect.succeed(input.shouldUseDarkColors),
+          setSource: () => Effect.void,
+          onUpdated: () => Effect.void,
+        } satisfies ElectronTheme.ElectronTheme["Service"]);
+
+  const resolvedElectronApp =
+    input.onAppQuit === undefined
+      ? layerElectronApp
+      : Layer.mock(ElectronApp.ElectronApp)({
+          quit: Effect.sync(() => {
+            input.onAppQuit?.();
+          }),
+        });
 
   return DesktopWindow.layer.pipe(
     Layer.provide(
@@ -347,7 +463,7 @@ function layerTest(input: {
         layerDesktopClientSettings,
         layerDesktopServerExposure,
         DesktopState.layer,
-        layerElectronApp,
+        resolvedElectronApp,
         Layer.succeed(ElectronMenu.ElectronMenu, {
           pasteAndMatchStyle: Effect.void,
           setApplicationMenu: () => Effect.void,
@@ -360,10 +476,11 @@ function layerTest(input: {
               input.openedExternalUrls?.push(url);
               return true;
             }),
+          openInFileManager: () => Effect.succeed({ ok: true }),
           openSystemSettings: () => Effect.succeed(true),
           copyText: input.onCopyText ?? (() => Effect.void),
         } satisfies ElectronShell.ElectronShell["Service"]),
-        layerElectronTheme,
+        resolvedElectronTheme,
         layerElectronWindow,
         Layer.succeed(DesktopPrimaryPaste.DesktopPrimaryPaste, {
           enabled: input.primaryPasteEnabled ?? true,
@@ -444,10 +561,14 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
           return outcome;
         }),
       main: Ref.get(mainWindow),
+      trustedAppWindows: Ref.get(mainWindow).pipe(
+        Effect.map((main) => (Option.isSome(main) ? [main.value] : [])),
+      ),
       currentMainOrFirst,
       focusedMainOrFirst: currentMainOrFirst,
       setMain: (window) => Ref.set(mainWindow, Option.some(window)),
       clearMain: () => Ref.set(mainWindow, Option.none()),
+      clearTrustedAppWindow: () => Effect.void,
       prepareReveal: () => Effect.succeed(false),
       reveal: (window) => Ref.update(revealedWindows, (windows) => [...windows, window]),
       sendAll: () => Effect.void,
@@ -474,6 +595,7 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
           layerElectronMenu,
           Layer.succeed(ElectronShell.ElectronShell, {
             openExternal: () => Effect.succeed(true),
+            openInFileManager: () => Effect.succeed({ ok: true }),
             openSystemSettings: () => Effect.succeed(true),
             copyText: () => Effect.void,
           } satisfies ElectronShell.ElectronShell["Service"]),
@@ -1759,5 +1881,749 @@ describe("DesktopWindow", () => {
         assert.equal(onReveal.mock.calls.length, 0);
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "creates a hardened singleton standalone rooms window, reuses it on repeat open, and syncs always-on-top",
+    () =>
+      Effect.gen(function* () {
+        const mainFake = makeFakeBrowserWindow(1);
+        const roomsFake = makeFakeBrowserWindow(2);
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const createdWindowOptions: Electron.BrowserWindowConstructorOptions[] = [];
+        const createdWindowBehaviors: Array<
+          { readonly auxiliary?: boolean; readonly trustedAppWindow?: boolean } | undefined
+        > = [];
+        const revealed: Electron.BrowserWindow[] = [];
+        const alwaysOnTopUpdates: boolean[] = [];
+
+        const layer = layerTest({
+          window: mainFake.window,
+          roomsWindow: roomsFake.window,
+          createCount,
+          mainWindow,
+          createdWindowOptions,
+          createdWindowBehaviors,
+          roomsWindowAlwaysOnTopUpdates: alwaysOnTopUpdates,
+          onReveal: (win) => revealed.push(win),
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.createMain;
+
+          const state1 = yield* desktopWindow.openRoomsWindow({
+            roomId: "room-alpha",
+            view: "office",
+            alwaysOnTop: true,
+          });
+          assert.deepEqual(state1, { open: true, alwaysOnTop: true });
+          assert.equal(yield* Ref.get(createCount), 2);
+          assert.deepEqual(createdWindowBehaviors[1], {
+            auxiliary: true,
+            trustedAppWindow: true,
+          });
+          const roomsOpts = createdWindowOptions[1]!;
+          assert.equal(roomsOpts.width, DesktopAppSettings.DEFAULT_ROOMS_WINDOW_SIZE.width);
+          assert.equal(roomsOpts.height, DesktopAppSettings.DEFAULT_ROOMS_WINDOW_SIZE.height);
+          assert.equal(roomsOpts.minWidth, DesktopAppSettings.MIN_ROOMS_WINDOW_SIZE.width);
+          assert.equal(roomsOpts.minHeight, DesktopAppSettings.MIN_ROOMS_WINDOW_SIZE.height);
+          assert.equal(roomsOpts.alwaysOnTop, true);
+          assert.equal(roomsOpts.webPreferences?.contextIsolation, true);
+          assert.equal(roomsOpts.webPreferences?.nodeIntegration, false);
+          assert.equal(roomsOpts.webPreferences?.sandbox, true);
+          assert.equal(roomsOpts.webPreferences?.webviewTag, false);
+          assert.deepEqual(roomsFake.loadURL.mock.calls, [
+            ["t3code-dev://app/#/rooms?standalone=1&room=room-alpha&view=office"],
+          ]);
+          assert.deepEqual(alwaysOnTopUpdates, [true]);
+
+          // Reusing before ready-to-show updates the target without revealing an unpainted frame.
+          const stateBeforeReady = yield* desktopWindow.openRoomsWindow({
+            roomId: "room-pre-ready",
+            view: "office",
+          });
+          assert.deepEqual(stateBeforeReady, { open: true, alwaysOnTop: true });
+          assert.isFalse(revealed.includes(roomsFake.window));
+
+          roomsFake.windowListeners.get("ready-to-show")?.();
+          yield* Effect.promise(() => Promise.resolve());
+          assert.isTrue(revealed.includes(roomsFake.window));
+          revealed.length = 0;
+
+          // Second open reuses the singleton without spawning or calling loadURL again.
+          const state2 = yield* desktopWindow.openRoomsWindow({
+            roomId: "room-beta",
+            view: "compare",
+          });
+          assert.deepEqual(state2, { open: true, alwaysOnTop: true });
+          assert.equal(yield* Ref.get(createCount), 2);
+          assert.equal(roomsFake.loadURL.mock.calls.length, 1);
+          assert.isTrue(revealed.includes(roomsFake.window));
+          assert.deepEqual(
+            roomsFake.send.mock.calls.filter(
+              ([channel]) => channel === ROOMS_WINDOW_NAVIGATE_CHANNEL,
+            ),
+            [
+              [ROOMS_WINDOW_NAVIGATE_CHANNEL, { roomId: "room-pre-ready", view: "office" }],
+              [ROOMS_WINDOW_NAVIGATE_CHANNEL, { roomId: "room-beta", view: "compare" }],
+            ],
+          );
+
+          // Toggle always-on-top live and broadcast to both windows.
+          const unpinned = yield* desktopWindow.setRoomsWindowAlwaysOnTop(false);
+          assert.deepEqual(unpinned, { open: true, alwaysOnTop: false });
+          assert.deepEqual(roomsFake.setAlwaysOnTop.mock.calls, [[false]]);
+          assert.deepEqual(alwaysOnTopUpdates, [true, false]);
+          assert.deepEqual(mainFake.send.mock.calls.at(-1), [
+            ROOMS_WINDOW_STATE_CHANNEL,
+            { open: true, alwaysOnTop: false },
+          ]);
+          assert.deepEqual(roomsFake.send.mock.calls.at(-1), [
+            ROOMS_WINDOW_STATE_CHANNEL,
+            { open: true, alwaysOnTop: false },
+          ]);
+          assert.deepEqual(yield* desktopWindow.getRoomsWindowState, {
+            open: true,
+            alwaysOnTop: false,
+          });
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "restores saved rooms bounds on visible displays and falls back cleanly for disconnected displays",
+    () =>
+      Effect.gen(function* () {
+        const mainFake = makeFakeBrowserWindow(1);
+        const roomsFake = makeFakeBrowserWindow(2);
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const createdWindowOptions: Electron.BrowserWindowConstructorOptions[] = [];
+
+        const validLayer = layerTest({
+          window: mainFake.window,
+          roomsWindow: roomsFake.window,
+          createCount,
+          mainWindow,
+          createdWindowOptions,
+          desktopSettings: {
+            ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+            roomsWindowBounds: { x: 120, y: 80, width: 820, height: 640 },
+            roomsWindowMaximized: true,
+            roomsWindowAlwaysOnTop: true,
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          const state = yield* desktopWindow.openRoomsWindow();
+          assert.deepEqual(state, { open: true, alwaysOnTop: true });
+          assert.equal(createdWindowOptions[0]?.x, 120);
+          assert.equal(createdWindowOptions[0]?.y, 80);
+          assert.equal(createdWindowOptions[0]?.width, 820);
+          assert.equal(createdWindowOptions[0]?.height, 640);
+          assert.equal(createdWindowOptions[0]?.alwaysOnTop, true);
+          roomsFake.windowListeners.get("ready-to-show")?.();
+          assert.equal(roomsFake.maximize.mock.calls.length, 1);
+        }).pipe(Effect.provide(validLayer));
+
+        // Off-screen saved bounds (disconnected monitor) fall back to default size without overwriting.
+        const roomsOffscreenFake = makeFakeBrowserWindow(3);
+        roomsOffscreenFake.getBounds.mockReturnValue({ x: 50, y: 50, width: 960, height: 740 });
+        const createCount2 = yield* Ref.make(0);
+        const mainWindow2 = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const createdOptions2: Electron.BrowserWindowConstructorOptions[] = [];
+        const roomsBoundsUpdates: DesktopAppSettings.DesktopWindowBounds[] = [];
+        const offscreenLayer = layerTest({
+          window: mainFake.window,
+          roomsWindow: roomsOffscreenFake.window,
+          createCount: createCount2,
+          mainWindow: mainWindow2,
+          createdWindowOptions: createdOptions2,
+          roomsWindowBoundsUpdates: roomsBoundsUpdates,
+          desktopSettings: {
+            ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+            roomsWindowBounds: { x: 3200, y: 100, width: 900, height: 700 },
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.openRoomsWindow();
+          assert.isUndefined(createdOptions2[0]?.x);
+          assert.equal(
+            createdOptions2[0]?.width,
+            DesktopAppSettings.DEFAULT_ROOMS_WINDOW_SIZE.width,
+          );
+          assert.equal(
+            createdOptions2[0]?.height,
+            DesktopAppSettings.DEFAULT_ROOMS_WINDOW_SIZE.height,
+          );
+          roomsOffscreenFake.windowListeners.get("close")?.();
+          yield* desktopWindow.flushMainWindowBounds;
+          assert.deepEqual(roomsBoundsUpdates, []);
+        }).pipe(Effect.provide(offscreenLayer));
+      }),
+  );
+
+  it.effect(
+    "persists rooms bounds on debounce, close, and quit flush, syncs theme to both windows, docks back, and closes without quitting",
+    () =>
+      Effect.gen(function* () {
+        const mainFake = makeFakeBrowserWindow(1);
+        const roomsFake = makeFakeBrowserWindow(2);
+        roomsFake.getBounds.mockReturnValue({ x: 200, y: 120, width: 880, height: 680 });
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const mainBoundsUpdates: DesktopAppSettings.DesktopWindowBounds[] = [];
+        const roomsBoundsUpdates: DesktopAppSettings.DesktopWindowBounds[] = [];
+        const clearedTrusted: Electron.BrowserWindow[] = [];
+        const revealed: Electron.BrowserWindow[] = [];
+        let quitCalls = 0;
+
+        const layer = layerTest({
+          window: mainFake.window,
+          roomsWindow: roomsFake.window,
+          createCount,
+          mainWindow,
+          platform: "win32",
+          shouldUseDarkColors: true,
+          mainWindowBoundsUpdates: mainBoundsUpdates,
+          roomsWindowBoundsUpdates: roomsBoundsUpdates,
+          clearedTrustedAppWindows: clearedTrusted,
+          onReveal: (win) => revealed.push(win),
+          onAppQuit: () => {
+            quitCalls += 1;
+          },
+          appearanceWindows: [
+            { window: mainFake.window, titleBarOverlay: true },
+            { window: roomsFake.window, titleBarOverlay: true },
+          ],
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.createMain;
+          yield* desktopWindow.openRoomsWindow({ roomId: "room-sync" });
+
+          // Theme sync updates both mainWindow and roomsWindow background + titleBarOverlay.
+          yield* desktopWindow.syncAppearance;
+          assert.deepEqual(mainFake.setBackgroundColor.mock.calls, [["#000000"]]);
+          assert.deepEqual(roomsFake.setBackgroundColor.mock.calls, [["#000000"]]);
+          assert.equal(mainFake.setTitleBarOverlay.mock.calls.length, 1);
+          assert.equal(roomsFake.setTitleBarOverlay.mock.calls.length, 1);
+
+          // Resize + TestClock debounce persists rooms bounds.
+          roomsFake.getBounds.mockReturnValue({ x: 240, y: 150, width: 920, height: 700 });
+          roomsFake.windowListeners.get("resize")?.();
+          yield* TestClock.adjust("500 millis");
+          assert.deepEqual(roomsBoundsUpdates, [{ x: 240, y: 150, width: 920, height: 700 }]);
+
+          // Quit flush persists both mainWindow and latest roomsWindow bounds immediately.
+          mainFake.getBounds.mockReturnValue({ x: 40, y: 40, width: 1200, height: 820 });
+          roomsFake.getBounds.mockReturnValue({ x: 260, y: 160, width: 940, height: 710 });
+          roomsFake.windowListeners.get("move")?.();
+          yield* desktopWindow.flushMainWindowBounds;
+          assert.deepEqual(mainBoundsUpdates.at(-1), { x: 40, y: 40, width: 1200, height: 820 });
+          assert.deepEqual(roomsBoundsUpdates.at(-1), { x: 260, y: 160, width: 940, height: 710 });
+
+          // Docking reveals mainWindow, sends navigation event, and closes roomsWindow.
+          revealed.length = 0;
+          yield* desktopWindow.dockRoomsToMainWindow({ roomId: "room-sync", view: "office" });
+          assert.deepEqual(
+            mainFake.send.mock.calls.filter(
+              ([channel]) => channel === MAIN_WINDOW_NAVIGATE_ROOMS_CHANNEL,
+            ),
+            [[MAIN_WINDOW_NAVIGATE_ROOMS_CHANNEL, { roomId: "room-sync", view: "office" }]],
+          );
+          assert.equal(roomsFake.close.mock.calls.length, 1);
+
+          // Closing roomsWindow never prevents default, hides mainWindow, or quits the app.
+          const closeEvent = { preventDefault: vi.fn() };
+          roomsFake.windowListeners.get("close")?.(closeEvent);
+          assert.equal(closeEvent.preventDefault.mock.calls.length, 0);
+          assert.equal(mainFake.hide.mock.calls.length, 0);
+          assert.equal(quitCalls, 0);
+
+          roomsFake.windowListeners.get("closed")?.();
+          assert.deepEqual(clearedTrusted, [roomsFake.window]);
+          assert.deepEqual(yield* desktopWindow.getRoomsWindowState, {
+            open: false,
+            alwaysOnTop: false,
+          });
+          assert.deepEqual(mainFake.send.mock.calls.at(-1), [
+            ROOMS_WINDOW_STATE_CHANNEL,
+            { open: false, alwaysOnTop: false },
+          ]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "cleans up safely when roomsWindow closed fires after webContents is destroyed and throws",
+    () =>
+      Effect.gen(function* () {
+        const mainFake = makeFakeBrowserWindow(1);
+        const roomsFake = makeFakeBrowserWindow(2);
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const clearedTrusted: Electron.BrowserWindow[] = [];
+        const layer = layerTest({
+          window: mainFake.window,
+          roomsWindow: roomsFake.window,
+          createCount,
+          mainWindow,
+          clearedTrustedAppWindows: clearedTrusted,
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.createMain;
+          yield* desktopWindow.openRoomsWindow({ roomId: "room-a", alwaysOnTop: true });
+
+          // Real Electron throws TypeError: Object has been destroyed if webContents is read in "closed".
+          roomsFake.isDestroyed.mockReturnValue(true);
+          Object.defineProperty(roomsFake.window, "webContents", {
+            configurable: true,
+            get() {
+              throw new TypeError("Object has been destroyed");
+            },
+          });
+
+          assert.doesNotThrow(() => {
+            roomsFake.windowListeners.get("closed")?.();
+          });
+          yield* Effect.promise(() => Promise.resolve());
+
+          assert.deepEqual(clearedTrusted, [roomsFake.window]);
+          assert.deepEqual(yield* desktopWindow.getRoomsWindowState, {
+            open: false,
+            alwaysOnTop: true,
+          });
+          assert.deepEqual(mainFake.send.mock.calls.at(-1), [
+            ROOMS_WINDOW_STATE_CHANNEL,
+            { open: false, alwaysOnTop: true },
+          ]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "serializes interleaved dockRoomsToMainWindow and openRoomsWindow so stale close never kills the new window",
+    () =>
+      Effect.gen(function* () {
+        const mainFake = makeFakeBrowserWindow(1);
+        const roomsFake1 = makeFakeBrowserWindow(2);
+        const roomsFake2 = makeFakeBrowserWindow(3);
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const dockRevealStarted = yield* Deferred.make<void>();
+        const releaseDockReveal = yield* Deferred.make<void>();
+        let gateNextMainReveal = false;
+
+        const layer = layerTest({
+          window: mainFake.window,
+          roomsWindows: [roomsFake1.window, roomsFake2.window],
+          createCount,
+          mainWindow,
+          onRevealEffect: (win) => {
+            if (win === mainFake.window && gateNextMainReveal) {
+              gateNextMainReveal = false;
+              return Deferred.succeed(dockRevealStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseDockReveal)),
+              );
+            }
+            return Effect.void;
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.createMain;
+          mainFake.windowListeners.get("ready-to-show")?.();
+          yield* Effect.promise(() => Promise.resolve());
+
+          yield* desktopWindow.openRoomsWindow({ roomId: "room-first" });
+          roomsFake1.windowListeners.get("ready-to-show")?.();
+          yield* Effect.promise(() => Promise.resolve());
+
+          gateNextMainReveal = true;
+          const dockFiber = yield* desktopWindow
+            .dockRoomsToMainWindow({ roomId: "room-first" })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(dockRevealStarted);
+
+          const reopenFiber = yield* desktopWindow
+            .openRoomsWindow({ roomId: "room-second" })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Effect.yieldNow;
+          // openRoomsWindow must wait behind dockRoomsToMainWindow on roomsWindowMutex.
+          assert.equal(yield* Ref.get(createCount), 2);
+
+          yield* Deferred.succeed(releaseDockReveal, undefined);
+          yield* Fiber.join(dockFiber);
+          const reopenedState = yield* Fiber.join(reopenFiber);
+
+          assert.deepEqual(reopenedState, { open: true, alwaysOnTop: false });
+          assert.equal(roomsFake1.close.mock.calls.length, 1);
+          assert.equal(roomsFake2.close.mock.calls.length, 0);
+          assert.equal(yield* Ref.get(createCount), 3);
+
+          // Late "closed" from the old window must NOT clear the new window or broadcast open:false.
+          roomsFake1.isDestroyed.mockReturnValue(true);
+          roomsFake1.windowListeners.get("closed")?.();
+          yield* Effect.promise(() => Promise.resolve());
+
+          assert.deepEqual(yield* desktopWindow.getRoomsWindowState, {
+            open: true,
+            alwaysOnTop: false,
+          });
+          assert.deepEqual(mainFake.send.mock.calls.at(-1), [
+            ROOMS_WINDOW_STATE_CHANNEL,
+            { open: true, alwaysOnTop: false },
+          ]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "guards against roomsWindow closing mid-async-yield before setAlwaysOnTop or navigate",
+    () =>
+      Effect.gen(function* () {
+        const mainFake = makeFakeBrowserWindow(1);
+        const roomsFake = makeFakeBrowserWindow(2);
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const persistStarted = yield* Deferred.make<void>();
+        const releasePersist = yield* Deferred.make<void>();
+        let gatePersist = false;
+
+        const layer = layerTest({
+          window: mainFake.window,
+          roomsWindow: roomsFake.window,
+          createCount,
+          mainWindow,
+          beforeRoomsWindowAlwaysOnTopUpdate: () => {
+            if (!gatePersist) return Effect.void;
+            gatePersist = false;
+            return Deferred.succeed(persistStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releasePersist)),
+            );
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.createMain;
+          yield* desktopWindow.openRoomsWindow({ roomId: "room-a" });
+          roomsFake.windowListeners.get("ready-to-show")?.();
+          yield* Effect.promise(() => Promise.resolve());
+
+          roomsFake.send.mockClear();
+          mainFake.send.mockClear();
+
+          gatePersist = true;
+          const openFiber = yield* desktopWindow
+            .openRoomsWindow({ roomId: "room-b", alwaysOnTop: true })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(persistStarted);
+
+          // Window closes while persistRoomsAlwaysOnTop is suspended.
+          roomsFake.windowListeners.get("close")?.();
+          roomsFake.isDestroyed.mockReturnValue(true);
+          yield* Deferred.succeed(releasePersist, undefined);
+
+          const result = yield* Fiber.join(openFiber);
+          assert.deepEqual(result, { open: false, alwaysOnTop: true });
+          assert.equal(roomsFake.setAlwaysOnTop.mock.calls.length, 0);
+          assert.equal(
+            roomsFake.send.mock.calls.filter(
+              ([channel]) => channel === ROOMS_WINDOW_NAVIGATE_CHANNEL,
+            ).length,
+            0,
+          );
+          assert.equal(
+            mainFake.send.mock.calls.filter(
+              ([channel, payload]) =>
+                channel === ROOMS_WINDOW_STATE_CHANNEL &&
+                typeof payload === "object" &&
+                payload !== null &&
+                (payload as { open?: unknown }).open === true,
+            ).length,
+            0,
+          );
+        }).pipe(Effect.provide(layer));
+
+        // Also verify setRoomsWindowAlwaysOnTop skips setAlwaysOnTop when closed mid-yield.
+        const mainFake2 = makeFakeBrowserWindow(3);
+        const roomsFake2 = makeFakeBrowserWindow(4);
+        const persistStarted2 = yield* Deferred.make<void>();
+        const releasePersist2 = yield* Deferred.make<void>();
+        const layer2 = layerTest({
+          window: mainFake2.window,
+          roomsWindow: roomsFake2.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+          beforeRoomsWindowAlwaysOnTopUpdate: () =>
+            Deferred.succeed(persistStarted2, undefined).pipe(
+              Effect.andThen(Deferred.await(releasePersist2)),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const dw2 = yield* DesktopWindow.DesktopWindow;
+          yield* dw2.openRoomsWindow({ roomId: "room-pin-race" });
+          const pinFiber = yield* dw2
+            .setRoomsWindowAlwaysOnTop(true)
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(persistStarted2);
+          roomsFake2.windowListeners.get("close")?.();
+          roomsFake2.isDestroyed.mockReturnValue(true);
+          yield* Deferred.succeed(releasePersist2, undefined);
+          const pinResult = yield* Fiber.join(pinFiber);
+          assert.deepEqual(pinResult, { open: false, alwaysOnTop: true });
+          assert.equal(roomsFake2.setAlwaysOnTop.mock.calls.length, 0);
+        }).pipe(Effect.provide(layer2));
+      }),
+  );
+
+  it.effect("reloads the latest navigated room and view after a standalone renderer crash", () =>
+    Effect.gen(function* () {
+      const mainFake = makeFakeBrowserWindow(1);
+      const roomsFake = makeFakeBrowserWindow(2);
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+      const layer = layerTest({
+        window: mainFake.window,
+        roomsWindow: roomsFake.window,
+        createCount,
+        mainWindow,
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.openRoomsWindow({ roomId: "room-a", view: "office" });
+        yield* desktopWindow.openRoomsWindow({ roomId: "room-b", view: "compare" });
+
+        const renderProcessGone = roomsFake.webContentsListeners.get("render-process-gone");
+        assert.isDefined(renderProcessGone);
+        renderProcessGone?.({}, { reason: "crashed", exitCode: 1 });
+        yield* TestClock.adjust("500 millis");
+        yield* Effect.promise(() => Promise.resolve());
+
+        assert.deepEqual(roomsFake.loadURL.mock.calls.at(-1), [
+          "t3code-dev://app/#/rooms?standalone=1&room=room-b&view=compare",
+        ]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "keeps RemoteRequestHeaders active for roomsWindow after mainWindow closes and tears down once both close",
+    () =>
+      Effect.gen(function* () {
+        const mainFake = makeFakeBrowserWindow(11);
+        const roomsFake = makeFakeBrowserWindow(22);
+        // Real Electron shares defaultSession between mainWindow and roomsWindow.
+        const sharedSession = mainFake.window.webContents.session;
+        (roomsFake.window.webContents as unknown as { session: Electron.Session }).session =
+          sharedSession;
+
+        let activeBeforeSend:
+          | ((
+              details: {
+                url: string;
+                webContentsId?: number;
+                frame?: { parent: unknown } | null;
+                requestHeaders: Record<string, string>;
+              },
+              callback: (response: { requestHeaders?: Record<string, string> }) => void,
+            ) => void)
+          | null = null;
+        mainFake.onBeforeSendHeaders.mockImplementation(
+          (
+            filterOrNull: unknown,
+            listener?: (
+              details: {
+                url: string;
+                webContentsId?: number;
+                frame?: { parent: unknown } | null;
+                requestHeaders: Record<string, string>;
+              },
+              callback: (response: { requestHeaders?: Record<string, string> }) => void,
+            ) => void,
+          ) => {
+            if (filterOrNull === null) {
+              activeBeforeSend = null;
+              return;
+            }
+            activeBeforeSend = listener ?? null;
+          },
+        );
+
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const layer = layerTest({
+          window: mainFake.window,
+          roomsWindow: roomsFake.window,
+          createCount,
+          mainWindow,
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.createMain;
+          yield* desktopWindow.openRoomsWindow({ roomId: "room-remote" });
+          assert.isNotNull(activeBeforeSend);
+
+          // Closing mainWindow must NOT detach session.webRequest.onBeforeSendHeaders while roomsWindow is open.
+          mainFake.isDestroyed.mockReturnValue(true);
+          mainFake.windowListeners.get("closed")?.();
+          yield* Effect.promise(() => Promise.resolve());
+          assert.isNotNull(activeBeforeSend);
+
+          const roomsResponse = vi.fn();
+          activeBeforeSend!(
+            {
+              url: "https://remote.example.com/api/rooms",
+              webContentsId: 22,
+              frame: { parent: null },
+              requestHeaders: {
+                Origin: "t3code-dev://app",
+                "Sec-Fetch-Site": "cross-site",
+                Authorization: "Bearer secret",
+              },
+            },
+            roomsResponse,
+          );
+          assert.deepEqual(roomsResponse.mock.calls, [
+            [{ requestHeaders: { Authorization: "Bearer secret" } }],
+          ]);
+
+          // Closed mainWindow's webContentsId is no longer matched.
+          const closedMainResponse = vi.fn();
+          activeBeforeSend!(
+            {
+              url: "https://remote.example.com/api/rooms",
+              webContentsId: 11,
+              frame: { parent: null },
+              requestHeaders: {
+                Origin: "t3code-dev://app",
+                "Sec-Fetch-Site": "cross-site",
+              },
+            },
+            closedMainResponse,
+          );
+          assert.deepEqual(closedMainResponse.mock.calls, [[{}]]);
+
+          // Once roomsWindow also closes, the policy detaches cleanly.
+          roomsFake.isDestroyed.mockReturnValue(true);
+          roomsFake.windowListeners.get("closed")?.();
+          yield* Effect.promise(() => Promise.resolve());
+          assert.isNull(activeBeforeSend);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "clamps initial roomsWindow size to small screens and repositions off-screen reused windows after monitor disconnect",
+    () =>
+      Effect.gen(function* () {
+        const getAllDisplays = vi.mocked(Electron.screen.getAllDisplays);
+        const smallDisplay = { x: 0, y: 0, width: 800, height: 600 };
+        const smallWorkArea = { x: 0, y: 0, width: 800, height: 560 };
+        getAllDisplays.mockReturnValue([
+          { bounds: smallDisplay, workArea: smallWorkArea },
+        ] as unknown as Electron.Display[]);
+
+        const mainFake = makeFakeBrowserWindow(1);
+        const roomsFake = makeFakeBrowserWindow(2);
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const createdOptions: Electron.BrowserWindowConstructorOptions[] = [];
+        const layer = layerTest({
+          window: mainFake.window,
+          roomsWindow: roomsFake.window,
+          createCount,
+          mainWindow,
+          createdWindowOptions: createdOptions,
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.openRoomsWindow({ roomId: "room-small" });
+          assert.equal(createdOptions[0]?.width, 800);
+          assert.equal(createdOptions[0]?.height, 560);
+          assert.equal(createdOptions[0]?.minWidth, DesktopAppSettings.MIN_ROOMS_WINDOW_SIZE.width);
+          assert.equal(
+            createdOptions[0]?.minHeight,
+            DesktopAppSettings.MIN_ROOMS_WINDOW_SIZE.height,
+          );
+
+          // Simulate monitor disconnect leaving the reused roomsWindow off-screen at x=2400.
+          roomsFake.getBounds.mockReturnValue({ x: 2400, y: 120, width: 900, height: 700 });
+          yield* desktopWindow.openRoomsWindow({ roomId: "room-small" });
+          assert.deepEqual(roomsFake.setBounds.mock.calls, [
+            [{ x: 0, y: 0, width: 800, height: 560 }],
+          ]);
+        }).pipe(
+          Effect.provide(layer),
+          Effect.ensuring(
+            Effect.sync(() => {
+              getAllDisplays.mockReturnValue([
+                { bounds: { x: 0, y: 0, width: 1920, height: 1080 } },
+              ] as unknown as Electron.Display[]);
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "hands off validated routes to mainWindow via openRouteInMainWindow without closing roomsWindow",
+    () =>
+      Effect.gen(function* () {
+        const mainFake = makeFakeBrowserWindow(1);
+        const roomsFake = makeFakeBrowserWindow(2);
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const revealed: Electron.BrowserWindow[] = [];
+        const layer = layerTest({
+          window: mainFake.window,
+          roomsWindow: roomsFake.window,
+          createCount,
+          mainWindow,
+          onReveal: (win) => revealed.push(win),
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.createMain;
+          mainFake.windowListeners.get("ready-to-show")?.();
+          yield* Effect.promise(() => Promise.resolve());
+          yield* desktopWindow.openRoomsWindow({ roomId: "room-a" });
+          revealed.length = 0;
+
+          yield* desktopWindow.openRouteInMainWindow({
+            kind: "thread",
+            environmentId: "env-1" as never,
+            threadId: "thread-42" as never,
+          });
+          assert.isTrue(revealed.includes(mainFake.window));
+          assert.equal(roomsFake.close.mock.calls.length, 0);
+          assert.deepEqual(
+            mainFake.send.mock.calls.filter(
+              ([channel]) => channel === MAIN_WINDOW_NAVIGATE_ROUTE_CHANNEL,
+            ),
+            [
+              [
+                MAIN_WINDOW_NAVIGATE_ROUTE_CHANNEL,
+                { kind: "thread", environmentId: "env-1", threadId: "thread-42" },
+              ],
+            ],
+          );
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });

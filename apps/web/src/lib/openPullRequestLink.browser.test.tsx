@@ -31,6 +31,7 @@ vi.mock("../state/server", async (original) => {
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { __setClientSettingsForTests } from "../hooks/useSettings";
 import { ToastProvider } from "../components/ui/toast";
+import { resetRoomsEntranceForTests } from "../components/rooms/roomsEntrance";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import { ISSUES_PANEL_REF, useRightPanelStore } from "../rightPanelStore";
 import { useDiffPanelStore } from "../diffPanelStore";
@@ -74,6 +75,22 @@ function IssuesPagePullRequestLink() {
       onClick={(event) => open(event, pullRequestUrl, undefined, environmentId)}
     >
       Pull request
+    </a>
+  );
+}
+
+function StandalonePullRequestLink({ onResult }: { onResult: (handled: boolean) => void }) {
+  const open = useOpenChangeRequestLink(undefined);
+  return (
+    <a
+      href={pullRequestUrl}
+      onClick={(event) => {
+        const handled = open(event, pullRequestUrl, undefined, environmentId);
+        onResult(handled);
+        event.preventDefault();
+      }}
+    >
+      Standalone PR
     </a>
   );
 }
@@ -184,4 +201,34 @@ it("opens a pull request linked on the Issues page beside its issues", async () 
     useRightPanelStore.getState().byThreadKey[scopedThreadKey(ISSUES_PANEL_REF)],
   ).toMatchObject({ isOpen: true, surfaces: [{ kind: "pull-request", number: 86 }] });
   expect(screen.router?.state.location.pathname).toBe("/issues");
+});
+
+it("returns false instead of navigating to /pull-requests without threadRef in standalone rooms mode", async () => {
+  setup();
+  resetRoomsEntranceForTests();
+  using _cleanup = { [Symbol.dispose]: () => resetRoomsEntranceForTests() };
+  const standaloneResults: boolean[] = [];
+  await using standaloneScreen = await render(
+    <AppAtomRegistryProvider>
+      <StandalonePullRequestLink onResult={(handled) => standaloneResults.push(handled)} />
+    </AppAtomRegistryProvider>,
+    { router: "/rooms?standalone=1" },
+  );
+  await standaloneScreen.getByRole("link", { name: "Standalone PR" }).click();
+  expect(standaloneResults).toEqual([false]);
+  expect(standaloneScreen.router?.state.location.pathname).toBe("/rooms");
+
+  // Control: outside standalone rooms, clicking the same link without threadRef navigates to /pull-requests.
+  const mainResults: boolean[] = [];
+  await using mainScreen = await render(
+    <AppAtomRegistryProvider>
+      <StandalonePullRequestLink onResult={(handled) => mainResults.push(handled)} />
+    </AppAtomRegistryProvider>,
+    { router: "/" },
+  );
+  await mainScreen.getByRole("link", { name: "Standalone PR" }).click();
+  expect(mainResults).toEqual([true]);
+  await vi.waitFor(() => {
+    expect(mainScreen.router?.state.location.pathname).toBe("/pull-requests");
+  });
 });

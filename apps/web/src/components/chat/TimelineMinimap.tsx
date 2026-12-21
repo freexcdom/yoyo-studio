@@ -1,17 +1,23 @@
 import { resolveTimelineMinimapPreview, type TimelineMinimapItem } from "./timelineMinimapItems";
-import { useRef, useState, type MouseEvent } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type MouseEvent } from "react";
 import { T, useGT } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import { Button } from "../ui/button";
 import {
+  resolveTimelineAdjacentTurnIndex,
   resolveTimelineMinimapHeightStyle,
   resolveTimelineMinimapIndexFromPointer,
   resolveTimelineMinimapNavigationInteractive,
   resolveTimelineMinimapTopPercent,
+  resolveTimelineTurnShortcutDirection,
   TIMELINE_MINIMAP_MIN_ITEMS,
 } from "./MessagesTimeline.logic";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { isCommandPaletteOpen } from "~/commandPaletteBus";
+import { isEditableFocused } from "~/lib/editableFocus";
+import { isTerminalFocused } from "~/lib/terminalFocus";
 import { cn } from "~/lib/utils";
+import { isModelPickerOpen } from "~/modelPickerVisibility";
 
 // A release outside the window can skip `mouseup`, so the next button-free
 // `mousemove` also counts.
@@ -51,7 +57,9 @@ export function TimelineMinimap({
 }) {
   const gt = useGT();
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const rootNodeRef = useRef<HTMLDivElement | null>(null);
   const wheelTargetRef = (node: HTMLDivElement | null) => {
+    rootNodeRef.current = node;
     if (!node) return;
     node.addEventListener("wheel", onWheel, { passive: false });
     return () => node.removeEventListener("wheel", onWheel);
@@ -77,6 +85,45 @@ export function TimelineMinimap({
     resolvedCurrentIndex === null ? null : (items[resolvedCurrentIndex - 1] ?? null);
   const nextItem =
     resolvedCurrentIndex === null || atEnd ? null : (items[resolvedCurrentIndex + 1] ?? null);
+
+  const handleShortcutKeyDown = useEffectEvent((event: KeyboardEvent) => {
+    if (items.length < TIMELINE_MINIMAP_MIN_ITEMS) return;
+    const ownSidePane = rootNodeRef.current?.closest("[data-side-chat-pane]") ?? null;
+    const activeSidePane =
+      document.activeElement instanceof Element
+        ? document.activeElement.closest("[data-side-chat-pane]")
+        : null;
+    if (ownSidePane !== activeSidePane) return;
+
+    const blocked =
+      isCommandPaletteOpen() ||
+      isModelPickerOpen() ||
+      isTerminalFocused() ||
+      isEditableFocused(event.target) ||
+      isEditableFocused(document.activeElement);
+    const direction = resolveTimelineTurnShortcutDirection(event, blocked);
+    if (direction === null) return;
+
+    const targetIndex = resolveTimelineAdjacentTurnIndex({
+      currentIndex: resolvedCurrentIndex,
+      itemCount: items.length,
+      atEnd,
+      direction,
+    });
+    if (targetIndex === null) return;
+    const targetItem = items[targetIndex];
+    if (!targetItem) return;
+    event.preventDefault();
+    onSelect(targetItem);
+  });
+
+  const shortcutsEnabled = items.length >= TIMELINE_MINIMAP_MIN_ITEMS;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to window keydown for Alt+ArrowUp/ArrowDown turn jumping
+  useEffect(() => {
+    if (!shortcutsEnabled) return;
+    window.addEventListener("keydown", handleShortcutKeyDown);
+    return () => window.removeEventListener("keydown", handleShortcutKeyDown);
+  }, [shortcutsEnabled]);
 
   const resolveActiveIndexFromPointer = (event: MouseEvent<HTMLElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -226,19 +273,37 @@ export function TimelineMinimap({
                 />
               );
             })}
-            {activeItem ? (
+            {activeItem && resolvedActiveIndex !== null ? (
               // Display-only: it overlaps the message column, and the strip keeps tracking beneath it.
               <span
                 className="pointer-events-none absolute left-8 w-80 -translate-y-1/2"
                 style={{ top: `${activeTopPercent}%` }}
               >
                 <span className="dropdown-glass block rounded-xl p-3 text-left text-popover-foreground shadow-xl shadow-black/25">
-                  <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap text-sm font-medium leading-5">
+                  <span className="mb-1 flex items-center justify-between gap-2 text-2xs text-muted-foreground">
+                    <span className="font-medium tracking-wide uppercase">
+                      <T>Turn</T>
+                    </span>
+                    <span
+                      className="rounded-md bg-muted/70 px-1.5 py-0.5 font-mono text-3xs leading-none text-foreground/85 tabular-nums"
+                      data-testid="timeline-minimap-preview-index"
+                    >
+                      {resolvedActiveIndex + 1} / {items.length}
+                    </span>
+                  </span>
+                  <span
+                    className="overflow-hidden text-sm font-medium leading-5"
+                    style={{
+                      display: "-webkit-box",
+                      WebkitBoxOrient: "vertical",
+                      WebkitLineClamp: 2,
+                    }}
+                  >
                     {activeItem.userText ?? <T>User message</T>}
                   </span>
                   {activeItem.assistantText ? (
                     <span
-                      className="mt-1 max-h-[3.75rem] overflow-hidden text-muted-foreground text-sm leading-5"
+                      className="mt-1.5 max-h-[3.75rem] overflow-hidden border-t border-border/40 pt-1.5 text-muted-foreground text-xs leading-5"
                       style={{
                         display: "-webkit-box",
                         WebkitBoxOrient: "vertical",
@@ -280,6 +345,7 @@ function TimelineMinimapNavigationButton({
   const gt = useGT();
   const previous = direction === "previous";
   const label = previous ? gt("Previous turn") : gt("Next turn");
+  const shortcutHint = previous ? "Alt+↑" : "Alt+↓";
   const Icon = previous ? ChevronUpIcon : ChevronDownIcon;
 
   return (
@@ -306,7 +372,14 @@ function TimelineMinimapNavigationButton({
           <Icon className="size-4 text-foreground/90" />
         </Button>
       </TooltipTrigger>
-      <TooltipPopup side={previous ? "top" : "bottom"}>{label}</TooltipPopup>
+      <TooltipPopup side={previous ? "top" : "bottom"}>
+        <span className="inline-flex items-center gap-1.5">
+          <span>{label}</span>
+          <kbd className="rounded bg-muted/60 px-1 py-0.5 font-mono text-3xs text-muted-foreground">
+            {shortcutHint}
+          </kbd>
+        </span>
+      </TooltipPopup>
     </Tooltip>
   );
 }

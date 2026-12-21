@@ -10,6 +10,7 @@ import type { MFunctionType } from "gt-i18n/types";
 import {
   collectExternalUsageLinks as collectExternalUsageLinksWith,
   cursorUsageWindowDetails as cursorUsageWindowDetailsBase,
+  hasReadableUsageCredits,
   type LimitPool,
   type LimitPresentations,
   providersWithLimits,
@@ -70,13 +71,18 @@ export function limitsNotice(
   limits: ServerProviderUsageLimits,
   resolve: MFunctionType = mFallback,
 ): string | null {
+  if (limits.needsUsageAccess) {
+    return resolve(msg("Allow usage access to show this agent's limits."));
+  }
   if (limits.unavailable?.reason === "unsupported") {
     return limits.unavailable.message ?? resolve(msg("This account has no subscription limits."));
   }
   if (limits.unavailable?.reason === "probeFailed") {
     return limits.unavailable.message ?? resolve(msg("Could not read limits."));
   }
-  return limits.windows.length === 0 ? resolve(msg("No limits reported.")) : null;
+  return limits.windows.length === 0 && !hasReadableUsageCredits(limits.credits)
+    ? resolve(msg("No limits reported."))
+    : null;
 }
 
 /** @public */

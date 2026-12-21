@@ -134,6 +134,12 @@ import {
   resetPullRequestHosts,
   type PullRequestHostRead,
 } from "./pullRequestProjectAssignment.logic";
+import {
+  SourceControlUpstreamHiddenState,
+  SourceControlWatchlistEmptyState,
+  SourceControlWatchlistMenu,
+} from "~/components/SourceControlWatchlistControl";
+import { useSourceControlWatchlist } from "~/state/sourceControlWatchlist";
 
 import { changeRequestTermKind } from "./changeRequestTerm";
 
@@ -204,6 +210,7 @@ export function PullRequestsPage() {
   const [hostReads, setHostReads] = useState<ReadonlyMap<EnvironmentId, PullRequestHostRead>>(
     () => new Map(),
   );
+  const watchlist = useSourceControlWatchlist();
   const {
     capableEnvironments,
     scopedEnvironmentId,
@@ -211,6 +218,9 @@ export function PullRequestsPage() {
     capabilityKnown,
     pullRequestsSupported,
     projects,
+    watchableProjects,
+    watchlistEmpty,
+    upstreamOnlyHidden,
     environmentLabels,
     scopedProjectId,
     scopedProject,
@@ -223,7 +233,7 @@ export function PullRequestsPage() {
     linkedSelection,
     expectedHosts,
     projectsKnown,
-  } = usePullRequestScope(search, hostReads);
+  } = usePullRequestScope(search, hostReads, watchlist.state);
   const rightPanelRef = capableEnvironments.length === 0 ? null : PULL_REQUESTS_PANEL_REF;
   const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(rightPanelRef);
   const rightPanelState = useRightPanelStore((state) =>
@@ -334,7 +344,8 @@ export function PullRequestsPage() {
   const turnRefreshToken = turnRefreshes
     .map(([environmentId, revision]) => `${environmentId}:${revision}`)
     .join("|");
-  const scopeKey = `${environmentKey}:${assignmentKey}:${search.state}:${search.involvement}:${scopedProjectId ?? ""}:${search.host ?? ""}:${search.draft ?? ""}:${search.review ?? ""}:${search.checks ?? ""}:${search.author ?? ""}:${search.labels?.join("\u0000") ?? ""}`;
+  const watchlistKey = `${watchlist.state.mode}:${watchlist.state.projectKeys.join(",")}:${watchlist.state.includeUpstream}`;
+  const scopeKey = `${environmentKey}:${assignmentKey}:${watchlistKey}:${search.state}:${search.involvement}:${scopedProjectId ?? ""}:${search.host ?? ""}:${search.draft ?? ""}:${search.review ?? ""}:${search.checks ?? ""}:${search.author ?? ""}:${search.labels?.join("\u0000") ?? ""}`;
   const filterKey = `${scopeKey}:${sentQuery}`;
   const statsScope: PullRequestStatsScope = { key: filterKey, policy: statsPolicy };
   const [page, setPage] = useState<{
@@ -1260,6 +1271,18 @@ export function PullRequestsPage() {
           title={gt("Pull requests unavailable")}
           error={gt("Update your T3 Code servers to browse pull requests.")}
         />
+      ) : watchlistEmpty ? (
+        <SourceControlWatchlistEmptyState
+          projects={watchableProjects}
+          environmentLabels={environmentLabels}
+          includeUpstream={watchlist.state.includeUpstream}
+          onToggleProject={watchlist.toggleProject}
+          onShowAll={() => watchlist.setMode("all")}
+        />
+      ) : upstreamOnlyHidden ? (
+        <SourceControlUpstreamHiddenState
+          onIncludeUpstream={() => watchlist.setIncludeUpstream(true)}
+        />
       ) : firstLoad ? (
         <PullRequestListGhost rows={7} caption={gt("Loading pull requests…")} />
       ) : listError && shownCount === 0 ? (
@@ -1434,6 +1457,16 @@ export function PullRequestsPage() {
     onHost: (host: string | undefined) => updateListScope({ host }),
     searchInput,
     sortMenu,
+    watchlistMenu: (
+      <SourceControlWatchlistMenu
+        projects={watchableProjects}
+        environmentLabels={environmentLabels}
+        watchlist={watchlist.state}
+        onToggleProject={watchlist.toggleProject}
+        onSetMode={watchlist.setMode}
+        onSetIncludeUpstream={watchlist.setIncludeUpstream}
+      />
+    ),
     filtersMenu,
     savedViewsMenu: (
       <SavedViewsMenu

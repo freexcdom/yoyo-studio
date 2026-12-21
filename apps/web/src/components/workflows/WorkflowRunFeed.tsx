@@ -26,18 +26,11 @@ import {
   MoonIcon,
   SquareIcon,
 } from "lucide-react";
-import { secondTick } from "@t3tools/client-runtime/clock";
-import {
-  createContext,
-  useContext,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { createContext, useContext, useRef, useState, type ReactNode } from "react";
 
 import { requestConfirmDialog } from "../../confirmDialog";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { useVisibleSecond } from "../../hooks/useNowSecond";
 import { cn } from "../../lib/utils";
 import { useQuietThreadShell } from "../../state/entities";
 import { useEnvironment, useEnvironmentProviders } from "../../state/environments";
@@ -110,20 +103,6 @@ function useNowMs(): number {
 const wholeSeconds = (ms: number) => Math.max(1000, Math.round(ms / 1000) * 1000);
 const elapsedOf = (beat: WorkflowBeat) =>
   beat.status === "running" ? wholeSeconds(beat.endMs - beat.startMs) : beat.endMs - beat.startMs;
-
-const never = () => () => {};
-const noTick = () => 0;
-
-/** The clock a run is told by: to the second while it is under way, to the minute after. */
-function useRunNowMs(live: boolean): number {
-  const minute = useNowMs();
-  const second = useSyncExternalStore(
-    live ? secondTick.subscribe : never,
-    live ? secondTick.getSnapshot : noTick,
-    live ? secondTick.getSnapshot : noTick,
-  );
-  return live ? second : minute;
-}
 
 export function RelativeLabel({ value }: { readonly value: string }) {
   return formatRelativeTimeLabel(value, useNowMs());
@@ -216,7 +195,7 @@ export function WorkflowRunFeed({
 }) {
   const { run } = node;
   const gt = useGT();
-  const clockMs = useRunNowMs(node.run.endedAt === null);
+  const [clockMs, observeRun] = useVisibleSecond(run.endedAt === null);
   // An ended run's last step can still read as running for a moment; it ran until the run ended.
   const nowMs = node.run.endedAt === null ? clockMs : Date.parse(node.run.endedAt);
   const panel = useRef<HTMLElement | null>(null);
@@ -438,6 +417,7 @@ export function WorkflowRunFeed({
   return (
     <AnswerDrafts.Provider value={answerDrafts}>
       <article
+        ref={observeRun}
         aria-label={run.title}
         className="mx-auto flex w-full max-w-5xl min-w-0 flex-col px-5 pt-5 pb-10"
       >

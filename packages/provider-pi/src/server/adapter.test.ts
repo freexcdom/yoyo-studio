@@ -5211,6 +5211,280 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("marks ask_user_question allowOptionNote false and rejects non-empty optionNotes", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({
+        type: "tool_execution_start",
+        toolCallId: "ask-call-noted",
+        toolName: "ask_user_question",
+        args: {
+          questions: [
+            {
+              header: "Area",
+              question: "Which area should we work on?",
+              options: [
+                {
+                  label: "Docker/Compose",
+                  description: "Review or edit Compose projects",
+                },
+                {
+                  label: "Home Assistant",
+                  description: "Automations, dashboards or YAML",
+                },
+              ],
+            },
+          ],
+        },
+      });
+      const dockerLine = "1. Docker/Compose — Review or edit Compose projects";
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "ui-ask-noted",
+        method: "select",
+        title: "[Area] Which area should we work on?",
+        options: [
+          dockerLine,
+          "2. Home Assistant — Automations, dashboards or YAML",
+          "3. Type something.",
+        ],
+      });
+      const event = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
+      );
+      if (event.type !== "turn_item.updated" || event.turnItem.type !== "user_input_request") {
+        return assert.fail("expected a user input request");
+      }
+      const question = decodeUserInputQuestions(event.turnItem.questions)[0];
+      assert.equal(question?.allowOptionNote, false);
+      const rejected = yield* runtime
+        .respondToRuntimeRequest({
+          requestId: event.turnItem.requestId,
+          answers: {
+            [question!.id]: {
+              selectedOptionValues: [question!.options[0]!.value],
+              optionNote: "Pin Compose v2",
+            },
+          },
+        })
+        .pipe(Effect.result);
+      assert.equal(rejected._tag, "Failure");
+      yield* runtime.respondToRuntimeRequest({
+        requestId: event.turnItem.requestId,
+        answers: {
+          [question!.id]: {
+            selectedOptionValues: [question!.options[0]!.value],
+            optionNote: "",
+          },
+        },
+      });
+      const response = yield* fake.takeRequest("extension_ui_response");
+      assert.equal(response["id"], "ui-ask-noted");
+      assert.equal(response["value"], dockerLine);
+
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "ui-ask-attached",
+        method: "select",
+        title: "[Area] Which area should we work on?",
+        options: [
+          dockerLine,
+          "2. Home Assistant — Automations, dashboards or YAML",
+          "3. Type something.",
+        ],
+      });
+      const attachedEvent = yield* takeEvent(
+        (candidate) =>
+          candidate.type === "turn_item.updated" &&
+          candidate.turnItem.type === "user_input_request" &&
+          candidate.turnItem.status === "waiting" &&
+          candidate.turnItem.nativeItemRef?.nativeId === "ui-ask-attached",
+      );
+      if (
+        attachedEvent.type !== "turn_item.updated" ||
+        attachedEvent.turnItem.type !== "user_input_request"
+      ) {
+        return assert.fail("expected an attached user input request");
+      }
+      const attachedQuestion = decodeUserInputQuestions(attachedEvent.turnItem.questions)[0];
+      const attachmentRef = 'Attached image "screen.png": "/tmp/screen.png"';
+      fake.setCompacting(true);
+      const rejectedSteer = yield* runtime
+        .respondToRuntimeRequest({
+          requestId: attachedEvent.turnItem.requestId,
+          answers: {
+            [attachedQuestion!.id]: `${attachedQuestion!.options[0]!.value}\n\n${attachmentRef}`,
+          },
+        })
+        .pipe(Effect.result);
+      assert.equal(rejectedSteer._tag, "Failure");
+      if (
+        rejectedSteer._tag === "Failure" &&
+        rejectedSteer.failure._tag === "ProviderAdapterRuntimeRequestResponseError"
+      ) {
+        assert.equal(rejectedSteer.failure.requestStillPending, true);
+      } else {
+        assert.fail("expected ProviderAdapterRuntimeRequestResponseError");
+      }
+      const failedPrompt = yield* fake.takeRequest("prompt");
+      assert.equal(failedPrompt["streamingBehavior"], "steer");
+      assert.equal(failedPrompt["message"], attachmentRef);
+      fake.setCompacting(false);
+
+      yield* runtime.respondToRuntimeRequest({
+        requestId: attachedEvent.turnItem.requestId,
+        answers: {
+          [attachedQuestion!.id]: `${attachedQuestion!.options[0]!.value}\n\n${attachmentRef}`,
+        },
+      });
+      const steeredAttachment = yield* fake.takeRequest("prompt");
+      assert.equal(steeredAttachment["streamingBehavior"], "steer");
+      assert.equal(steeredAttachment["message"], attachmentRef);
+      const attachedResponse = yield* fake.takeRequest("extension_ui_response");
+      assert.equal(attachedResponse["id"], "ui-ask-attached");
+      assert.equal(attachedResponse["value"], dockerLine);
+
+      // Multi-line option descriptions containing "\n\nAttached " still match the exact preset line.
+      const multilineDesc = "Use Compose\n\nAttached services stay local";
+      const multilineLine = `1. Docker/Compose — ${multilineDesc}`;
+      yield* fake.emit({
+        type: "tool_execution_start",
+        toolCallId: "ask-call-multiline",
+        toolName: "ask_user_question",
+        args: {
+          questions: [
+            {
+              header: "Deploy",
+              question: "How should services run?",
+              options: [
+                { label: "Docker/Compose", description: multilineDesc },
+                { label: "Native", description: "Run directly" },
+              ],
+            },
+          ],
+        },
+      });
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "ui-ask-multiline",
+        method: "select",
+        title: "[Deploy] How should services run?",
+        options: [multilineLine, "2. Native — Run directly", "3. Type something."],
+      });
+      const multilineEvent = yield* takeEvent(
+        (candidate) =>
+          candidate.type === "turn_item.updated" &&
+          candidate.turnItem.type === "user_input_request" &&
+          candidate.turnItem.status === "waiting" &&
+          candidate.turnItem.nativeItemRef?.nativeId === "ui-ask-multiline",
+      );
+      if (
+        multilineEvent.type !== "turn_item.updated" ||
+        multilineEvent.turnItem.type !== "user_input_request"
+      ) {
+        return assert.fail("expected a multiline user input request");
+      }
+      const multilineQuestion = decodeUserInputQuestions(multilineEvent.turnItem.questions)[0];
+      yield* runtime.respondToRuntimeRequest({
+        requestId: multilineEvent.turnItem.requestId,
+        answers: {
+          [multilineQuestion!.id]: `${multilineQuestion!.options[0]!.value}\n\n${attachmentRef}`,
+        },
+      });
+      const multilineSteer = yield* fake.takeRequest("prompt");
+      assert.equal(multilineSteer["streamingBehavior"], "steer");
+      assert.equal(multilineSteer["message"], attachmentRef);
+      const multilineResponse = yield* fake.takeRequest("extension_ui_response");
+      assert.equal(multilineResponse["id"], "ui-ask-multiline");
+      assert.equal(multilineResponse["value"], multilineLine);
+
+      // A timed-out attachment steer ack is ambiguous: never mark requestStillPending and never resend a duplicate steer.
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "ui-ask-timeout",
+        method: "select",
+        title: "[Area] Which area should we work on?",
+        options: [
+          dockerLine,
+          "2. Home Assistant — Automations, dashboards or YAML",
+          "3. Type something.",
+        ],
+      });
+      const timeoutEvent = yield* takeEvent(
+        (candidate) =>
+          candidate.type === "turn_item.updated" &&
+          candidate.turnItem.type === "user_input_request" &&
+          candidate.turnItem.status === "waiting" &&
+          candidate.turnItem.nativeItemRef?.nativeId === "ui-ask-timeout",
+      );
+      if (
+        timeoutEvent.type !== "turn_item.updated" ||
+        timeoutEvent.turnItem.type !== "user_input_request"
+      ) {
+        return assert.fail("expected a timeout user input request");
+      }
+      const timeoutQuestion = decodeUserInputQuestions(timeoutEvent.turnItem.questions)[0];
+      const timeoutAttachmentRef = 'Attached image "timeout.png": "/tmp/timeout.png"';
+      fake.deferNextLifecycle("prompt");
+      const firstAttempt = yield* runtime
+        .respondToRuntimeRequest({
+          requestId: timeoutEvent.turnItem.requestId,
+          answers: {
+            [timeoutQuestion!.id]:
+              `${timeoutQuestion!.options[0]!.value}\n\n${timeoutAttachmentRef}`,
+          },
+        })
+        .pipe(Effect.result, Effect.forkChild);
+      const sentOnce = yield* fake.takeRequest("prompt");
+      assert.equal(sentOnce["streamingBehavior"], "steer");
+      assert.equal(sentOnce["message"], timeoutAttachmentRef);
+      yield* TestClock.adjust(Duration.seconds(31));
+      const timedOutResult = yield* Fiber.join(firstAttempt);
+      assert.equal(timedOutResult._tag, "Failure");
+      if (
+        timedOutResult._tag === "Failure" &&
+        timedOutResult.failure._tag === "ProviderAdapterRuntimeRequestResponseError"
+      ) {
+        assert.isUndefined(timedOutResult.failure.requestStillPending);
+      } else {
+        assert.fail("expected ProviderAdapterRuntimeRequestResponseError");
+      }
+      const retryAfterTimeout = yield* runtime
+        .respondToRuntimeRequest({
+          requestId: timeoutEvent.turnItem.requestId,
+          answers: {
+            [timeoutQuestion!.id]:
+              `${timeoutQuestion!.options[0]!.value}\n\n${timeoutAttachmentRef}`,
+          },
+        })
+        .pipe(Effect.result);
+      assert.equal(retryAfterTimeout._tag, "Failure");
+      if (
+        retryAfterTimeout._tag === "Failure" &&
+        retryAfterTimeout.failure._tag === "ProviderAdapterRuntimeRequestResponseError"
+      ) {
+        assert.isUndefined(retryAfterTimeout.failure.requestStillPending);
+      } else {
+        assert.fail("expected ProviderAdapterRuntimeRequestResponseError");
+      }
+      assert.lengthOf(
+        fake
+          .allRequests()
+          .filter((req) => req["type"] === "prompt" && req["message"] === timeoutAttachmentRef),
+        1,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("matches an ask_user_question select to the question with the same full title", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -5518,6 +5792,38 @@ describe("PiAdapterV2", () => {
       const emptyResponse = yield* fake.takeRequest("extension_ui_response");
       assert.equal(emptyResponse["value"], "");
       assert.isUndefined(emptyResponse["cancelled"]);
+
+      // Structured preset+note answers send value text instead of cancelling the prompt.
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "ui-select-noted",
+        method: "select",
+        title: "Choose channel",
+        options: ["stable", "canary"],
+      });
+      const selectNoted = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "user_input_request" &&
+          event.turnItem.questions.some((question) => question.id === "ui-select-noted"),
+      );
+      if (
+        selectNoted.type !== "turn_item.updated" ||
+        selectNoted.turnItem.type !== "user_input_request"
+      )
+        return;
+      yield* runtime.respondToRuntimeRequest({
+        requestId: selectNoted.turnItem.requestId,
+        answers: {
+          "ui-select-noted": {
+            selectedOptionValues: ["stable"],
+            optionNote: "Prefer LTS",
+          },
+        },
+      });
+      const notedResponse = yield* fake.takeRequest("extension_ui_response");
+      assert.equal(notedResponse["value"], "stable\n\nPrefer LTS");
+      assert.isUndefined(notedResponse["cancelled"]);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

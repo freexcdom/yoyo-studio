@@ -35,6 +35,7 @@ import {
   DraftId,
 } from "../../composerDraftStore";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
+import type { ReplyStyleMode } from "@t3tools/contracts/settings";
 import { createModelSelection } from "@t3tools/shared/model";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { getComposerPromptInjectionState, getComposerProviderState } from "./composerProviderState";
@@ -357,8 +358,9 @@ export function resolveMultipleModelTargets(input: {
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   readonly messageText: string;
+  readonly replyStyleMode?: ReplyStyleMode;
 }): Array<MultipleModelTarget | { readonly error: string }> {
-  const { messageText } = input;
+  const { messageText, replyStyleMode } = input;
   return input.selections.map((selection) => {
     const provider = input.providerInstanceEntries.find(
       (entry) => entry.instanceId === selection.instanceId,
@@ -387,6 +389,7 @@ export function resolveMultipleModelTargets(input: {
         models: provider.models,
         effort: providerState.promptEffort,
         text: messageText || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+        ...(replyStyleMode !== undefined ? { replyStyleMode } : {}),
       }),
     };
   });

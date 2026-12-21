@@ -288,6 +288,58 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
     }).pipe(Effect.provide(layerKeybindings())),
   );
 
+  it.effect("adds the late ctrl+enter steer default once alongside mod+shift+enter", () =>
+    Effect.gen(function* () {
+      const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
+      const keybindings = yield* Keybindings.Keybindings;
+      const existing = {
+        key: "mod+shift+enter",
+        command: "thread.steerQueuedMessage",
+        when: "!terminalFocus",
+      } as const;
+      const steerRules = Effect.map(readKeybindingsConfig(keybindingsConfigPath), (rules) =>
+        rules.filter((entry) => entry.command === "thread.steerQueuedMessage"),
+      );
+
+      yield* writeKeybindingsConfig(keybindingsConfigPath, [existing]);
+      yield* keybindings.syncDefaultKeybindingsOnStartup;
+      assert.deepStrictEqual(
+        (yield* steerRules).map((entry) => entry.key),
+        ["ctrl+enter", "mod+shift+enter"],
+      );
+
+      yield* writeKeybindingsConfig(keybindingsConfigPath, [existing]);
+      yield* keybindings.syncDefaultKeybindingsOnStartup;
+      assert.deepStrictEqual(yield* steerRules, [existing]);
+    }).pipe(Effect.provide(layerKeybindings())),
+  );
+
+  it.effect("skips the late ctrl+enter steer default on canonicalized when conflict", () =>
+    Effect.gen(function* () {
+      const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
+      const keybindings = yield* Keybindings.Keybindings;
+      const existing = {
+        key: "mod+shift+enter",
+        command: "thread.steerQueuedMessage",
+        when: "!terminalFocus",
+      } as const;
+      const compactWhen =
+        "!terminalFocus&&(!editableFocus||composerFocus)&&(isMac||!composerFocus||composerEmpty)";
+
+      yield* writeKeybindingsConfig(keybindingsConfigPath, [
+        existing,
+        { key: "ctrl+enter", command: "script.custom-steer.run", when: compactWhen },
+      ]);
+
+      yield* keybindings.syncDefaultKeybindingsOnStartup;
+      const persisted = yield* readKeybindingsConfig(keybindingsConfigPath);
+      assert.deepStrictEqual(
+        persisted.filter((entry) => entry.command === "thread.steerQueuedMessage"),
+        [existing],
+      );
+    }).pipe(Effect.provide(layerKeybindings())),
+  );
+
   it.effect("leaves a customized command without the late default", () =>
     Effect.gen(function* () {
       const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
@@ -852,5 +904,78 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
           ),
         );
       }).pipe(Effect.scoped, Effect.provide(layerKeybindings())),
+  );
+
+  it.effect(
+    "registers conflict-free agentIsland default keybindings (mod+alt+. and mod+alt+]) and supports rebinding",
+    () =>
+      Effect.gen(function* () {
+        const keybindings = yield* Keybindings.Keybindings;
+        yield* keybindings.syncDefaultKeybindingsOnStartup;
+        const state = yield* keybindings.loadConfigState;
+        assert.deepEqual(state.issues, []);
+
+        const toggleRule = state.keybindings.find((rule) => rule.command === "agentIsland.toggle");
+        const nextAttentionRule = state.keybindings.find(
+          (rule) => rule.command === "agentIsland.nextAttention",
+        );
+        assert.isDefined(toggleRule);
+        assert.isDefined(nextAttentionRule);
+        assert.deepEqual(toggleRule?.shortcut, {
+          key: ".",
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: true,
+          modKey: true,
+        });
+        assert.deepEqual(nextAttentionRule?.shortcut, {
+          key: "]",
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: true,
+          modKey: true,
+        });
+
+        // No duplicate default shortcut+context collision with either agentIsland command.
+        const matchingToggleShortcut = state.keybindings.filter(
+          (rule) =>
+            rule.shortcut.key === "." &&
+            rule.shortcut.modKey &&
+            rule.shortcut.altKey &&
+            !rule.shortcut.shiftKey,
+        );
+        const matchingNextShortcut = state.keybindings.filter(
+          (rule) =>
+            rule.shortcut.key === "]" &&
+            rule.shortcut.modKey &&
+            rule.shortcut.altKey &&
+            !rule.shortcut.shiftKey,
+        );
+        assert.deepEqual(
+          matchingToggleShortcut.map((rule) => rule.command),
+          ["agentIsland.toggle"],
+        );
+        assert.deepEqual(
+          matchingNextShortcut.map((rule) => rule.command),
+          ["agentIsland.nextAttention"],
+        );
+
+        const rebound = yield* keybindings.upsertKeybindingRule({
+          key: "mod+alt+/",
+          command: "agentIsland.toggle",
+          replace: { key: "mod+alt+.", command: "agentIsland.toggle" },
+        });
+        assert.isTrue(
+          rebound.keybindings.some(
+            (rule) =>
+              rule.command === "agentIsland.toggle" &&
+              rule.shortcut.key === "/" &&
+              rule.shortcut.modKey &&
+              rule.shortcut.altKey,
+          ),
+        );
+      }).pipe(Effect.provide(layerKeybindings())),
   );
 });

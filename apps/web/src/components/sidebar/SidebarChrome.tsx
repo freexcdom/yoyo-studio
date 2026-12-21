@@ -1,4 +1,10 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChartNoAxesColumnIcon,
+  MessagesSquareIcon,
+  SettingsIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -6,6 +12,7 @@ import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 
 import { useAtomValue } from "@effect/atom-react";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
+import { useHiddenNavigationEntries } from "../../hooks/useHiddenNavigationEntries";
 import { shortcutLabelForCommand } from "../../keybindings";
 import {
   navigateHistory,
@@ -15,7 +22,7 @@ import {
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { cn } from "../../lib/utils";
 import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
-import { T3Wordmark } from "../T3Wordmark";
+import { YoyoStudioLogo } from "../YoyoStudioLogo";
 import {
   resolveEnvironmentIdentificationPillLabel,
   resolveSidebarStageBackdropVariant,
@@ -42,6 +49,8 @@ import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
+import { formatCompactBadgeCount } from "~/state/rooms/notifications";
+import { readActiveRoomId, useRoomsBadgeSummary } from "~/state/rooms/useRoomsController";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -171,7 +180,7 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
   const gt = useGT();
   return (
     <Link
-      aria-label={gt("T3 Code home")}
+      aria-label={gt("Yoyo Studio home")}
       className={cn(
         "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
         onBackdrop ? "text-white" : "text-foreground",
@@ -185,17 +194,16 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
 
 function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
   return (
-    <span className="inline-flex min-w-0 items-baseline gap-1 text-sm font-medium tracking-tight">
-      <T3Wordmark aria-label="T3" className="h-[1cap] w-auto shrink-0" />
-      <span
-        className={cn(
-          "truncate [text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1",
-          onBackdrop ? "text-white/70" : "text-muted-foreground",
-        )}
-      >
-        {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
-        {"Code"}
-      </span>
+    <span
+      data-testid="sidebar-brand-mark"
+      className={cn(
+        "inline-flex min-w-0 items-center gap-1.5 text-sm font-semibold tracking-tight",
+        onBackdrop ? "text-white" : "text-foreground",
+      )}
+    >
+      <YoyoStudioLogo aria-hidden="true" className="size-5 shrink-0" />
+      {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product brand name */}
+      <span className="truncate">Yoyo Studio</span>
     </span>
   );
 }
@@ -203,14 +211,19 @@ function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
 function SidebarUtilityItem({
   icon,
   label,
+  badgeCount = 0,
+  activeDot = false,
   onClick,
 }: {
   icon: ReactNode;
   label: string;
+  badgeCount?: number;
+  activeDot?: boolean;
   onClick: () => void;
 }) {
+  const badgeText = formatCompactBadgeCount(badgeCount);
   return (
-    <SidebarMenuItem className="shrink-0">
+    <SidebarMenuItem className="relative shrink-0">
       <Tooltip>
         <TooltipTrigger
           render={
@@ -221,20 +234,55 @@ function SidebarUtilityItem({
         />
         <TooltipPopup side="top">{label}</TooltipPopup>
       </Tooltip>
+      {badgeText ? (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute -top-0.5 -right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 font-mono text-3xs leading-none font-semibold text-destructive-foreground ring-2 ring-sidebar tabular-nums"
+        >
+          {badgeText}
+        </span>
+      ) : activeDot ? (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-info ring-2 ring-sidebar"
+        />
+      ) : null}
     </SidebarMenuItem>
   );
 }
 
-const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
+  compactUtilityForRail = false,
+}: {
+  readonly compactUtilityForRail?: boolean;
+}) {
   const navigate = useNavigate();
   const navigateToMainApp = useNavigateToMainApp();
   const gt = useGT();
   const { isMobile, setOpenMobile } = useSidebar();
-  const isOnUtilityPage = useLocation({
-    select: (location) => isSidebarUtilityPage(location.pathname),
+  const locationInfo = useLocation({
+    select: (location) => ({
+      isOnUtilityPage: isSidebarUtilityPage(location.pathname),
+      isRoomsPage: location.pathname.startsWith("/rooms"),
+      roomParam:
+        typeof location.search === "object" &&
+        location.search !== null &&
+        "room" in location.search &&
+        typeof (location.search as { readonly room?: unknown }).room === "string"
+          ? (location.search as { readonly room: string }).room
+          : null,
+    }),
   });
+  const isOnUtilityPage = locationInfo.isOnUtilityPage;
+  const viewingRoomId = locationInfo.isRoomsPage ? readActiveRoomId(locationInfo.roomParam) : null;
+  const roomsBadge = useRoomsBadgeSummary(viewingRoomId);
+  const roomsLabel =
+    roomsBadge.totalUnread > 0
+      ? gt("Group chat ({count} unread)", { count: roomsBadge.totalUnread })
+      : gt("Group chat");
   const pullRequestsSupported = usePullRequestsSupported();
   const issuesSupported = useIssuesSupported();
+  const [hiddenEntries] = useHiddenNavigationEntries();
   const closeMobileSidebar = () => {
     if (isMobile) {
       setOpenMobile(false);
@@ -263,6 +311,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
     void navigate({ to: "/usage" });
   };
 
+  const handleRoomsClick = () => {
+    closeMobileSidebar();
+    void navigate({ to: "/rooms" });
+  };
+
   const handleBackClick = () => {
     closeMobileSidebar();
     void navigateToMainApp();
@@ -280,32 +333,41 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
           </SidebarMenuButton>
         </SidebarMenuItem>
       ) : (
-        <>
+        <div className={cn("flex items-center", compactUtilityForRail && "md:hidden")}>
           <SidebarUtilityItem
             icon={<SettingsIcon />}
             label={gt("Settings")}
             onClick={handleSettingsClick}
           />
-          {pullRequestsSupported ? (
+          {pullRequestsSupported && !hiddenEntries.includes("pullRequests") ? (
             <SidebarUtilityItem
               icon={<PullRequestGlyph.pullRequest />}
               label={gt("Pull requests")}
               onClick={handlePullRequestsClick}
             />
           ) : null}
-          {issuesSupported ? (
+          {issuesSupported && !hiddenEntries.includes("issues") ? (
             <SidebarUtilityItem
               icon={<IssueGlyph.issue />}
               label={gt("Issues", { $context: "sidebar link to the list of issues" })}
               onClick={handleIssuesClick}
             />
           ) : null}
+          {!hiddenEntries.includes("usage") ? (
+            <SidebarUtilityItem
+              icon={<ChartNoAxesColumnIcon />}
+              label={gt("Usage")}
+              onClick={handleUsageClick}
+            />
+          ) : null}
           <SidebarUtilityItem
-            icon={<ChartNoAxesColumnIcon />}
-            label={gt("Usage")}
-            onClick={handleUsageClick}
+            icon={<MessagesSquareIcon />}
+            label={roomsLabel}
+            badgeCount={roomsBadge.totalUnread}
+            activeDot={roomsBadge.totalUnread === 0 && roomsBadge.totalRunning > 0}
+            onClick={handleRoomsClick}
           />
-        </>
+        </div>
       )}
       <SidebarThreadUndoNotice />
       <SidebarUpdatePill />
@@ -313,12 +375,16 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   );
 });
 
-export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
+export const SidebarChromeFooter = memo(function SidebarChromeFooter({
+  compactUtilityForRail = false,
+}: {
+  readonly compactUtilityForRail?: boolean;
+}) {
   return (
     <SidebarFooter>
       <SidebarProviderUpdatePill />
       <SidebarUpdateArchitectureWarning />
-      <SidebarUtilityMenu />
+      <SidebarUtilityMenu compactUtilityForRail={compactUtilityForRail} />
     </SidebarFooter>
   );
 });

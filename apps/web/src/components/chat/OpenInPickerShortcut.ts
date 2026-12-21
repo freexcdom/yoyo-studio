@@ -10,8 +10,10 @@ import { useEffect } from "react";
 import { usePreferredEditor } from "../../editorPreferences";
 import { editorLabelForPlatform } from "../../editorLabels";
 import { isOpenFavoriteEditorShortcut } from "../../keybindings";
+import { showDesktopFileManagerErrorToast } from "../desktopFileManagerToast";
 import { m } from "../../i18n/messages";
 import { announce } from "../../lib/announce";
+import { tryOpenInLocalDesktopFileManager } from "../../lib/desktopFileManager";
 import { openRemoteEditorUrl, useRemoteCapableEditors, useRemoteOpenState } from "../../remoteOpen";
 import { registerCommands } from "../../shortcuts/dispatcher";
 import { shellEnvironment } from "../../state/shell";
@@ -86,6 +88,37 @@ export function useOpenFavoriteEditorShortcut({
         if (url === undefined) return;
         void openRemoteEditorUrl(url).then((opened) => {
           if (opened) announce(m(msg("Opened in {editor}", { editor: label })));
+        });
+        return;
+      }
+      if (preferredEditor === "file-manager") {
+        void tryOpenInLocalDesktopFileManager({
+          environmentId,
+          path: openInCwd,
+        }).then((nativeResult) => {
+          if (nativeResult !== null) {
+            if (nativeResult.ok) {
+              announce(m(msg("Opened in {editor}", { editor: label })));
+            } else {
+              showDesktopFileManagerErrorToast({
+                result: nativeResult,
+                targetPath: openInCwd,
+                platform: navigator.platform,
+                resolve: m,
+              });
+            }
+            return;
+          }
+          void openInEditorMutation({
+            environmentId,
+            input: {
+              cwd: openInCwd,
+              editor: preferredEditor,
+            },
+          }).then((result) => {
+            if (result._tag === "Success")
+              announce(m(msg("Opened in {editor}", { editor: label })));
+          });
         });
         return;
       }

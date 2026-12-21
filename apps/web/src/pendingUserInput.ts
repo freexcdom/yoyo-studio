@@ -1,9 +1,10 @@
-import type {
-  PreviewAnnotationContextRecord,
-  PreviewAnnotationPayload,
-  ReviewCommentContextRecord,
-  ThreadContextRecord,
-  UserInputQuestion,
+import {
+  isNotedUserInputAnswer,
+  type PreviewAnnotationContextRecord,
+  type PreviewAnnotationPayload,
+  type ReviewCommentContextRecord,
+  type ThreadContextRecord,
+  type UserInputQuestion,
 } from "@t3tools/contracts";
 import {
   projectComposerContextForProvider,
@@ -50,11 +51,7 @@ export function answerContextRecords(
   ];
 }
 
-export function projectPendingUserInputAnswer(
-  answer: unknown,
-  records: ReadonlyArray<AnswerContextRecord>,
-) {
-  if (typeof answer !== "string" || records.length === 0) return answer;
+function projectAnswerString(answer: string, records: ReadonlyArray<AnswerContextRecord>): string {
   const recordsById = new Map(records.map((record) => [record.contextId, record]));
   return replaceComposerContextReferences(answer, (reference) => {
     const record = recordsById.get(reference.contextId);
@@ -63,6 +60,21 @@ export function projectPendingUserInputAnswer(
       ? formatThreadLink(record, reference.label)
       : projectComposerContextForProvider({ text: reference.source, records: [record] });
   });
+}
+
+export function projectPendingUserInputAnswer(
+  answer: unknown,
+  records: ReadonlyArray<AnswerContextRecord>,
+): unknown {
+  if (records.length === 0) return answer;
+  if (isNotedUserInputAnswer(answer)) {
+    const projectedNote = projectAnswerString(answer.optionNote, records);
+    return projectedNote !== answer.optionNote
+      ? { selectedOptionValues: answer.selectedOptionValues, optionNote: projectedNote }
+      : answer;
+  }
+  if (typeof answer !== "string") return answer;
+  return projectAnswerString(answer, records);
 }
 
 // Question drafts retain deleted chip records for undo; only transfer referenced records.

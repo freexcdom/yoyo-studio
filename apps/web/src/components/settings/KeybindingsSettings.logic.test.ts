@@ -10,6 +10,8 @@ import { resolveShortcutCommand } from "../../keybindings";
 import {
   buildKeybindingRows,
   buildWhenVariableOptions,
+  commandLabel,
+  groupKeybindingRows,
   keybindingConflictLabels,
   keybindingFromKeyboardEvent,
   parseWhenExpressionDraft,
@@ -403,5 +405,27 @@ describe("KeybindingsSettings.logic", () => {
     );
 
     expect(rows.map((row) => row.conflicts)).toEqual([[], []]);
+  });
+
+  it("exposes Agent Island toggle and next-attention commands in the Navigation group", () => {
+    const rows = buildKeybindingRows(
+      compileResolvedKeybindingsConfig([
+        { command: "agentIsland.toggle", key: "mod+alt+." },
+        { command: "agentIsland.nextAttention", key: "mod+alt+]" },
+      ]),
+      "Win32",
+    );
+    const groups = groupKeybindingRows(rows);
+    expect(groups.map((group) => group.id)).toEqual(["navigation"]);
+    expect(commandLabel("agentIsland.toggle")).toBe("Agent Island: Toggle");
+    expect(commandLabel("agentIsland.nextAttention")).toBe(
+      "Agent Island: Jump to Next Thread Needing Attention",
+    );
+    expect(rows.find((row) => row.command === "agentIsland.toggle")?.previewLabels).toEqual([
+      "Ctrl+Alt+.",
+    ]);
+    expect(rows.find((row) => row.command === "agentIsland.nextAttention")?.previewLabels).toEqual([
+      "Ctrl+Alt+]",
+    ]);
   });
 });

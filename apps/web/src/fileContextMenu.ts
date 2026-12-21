@@ -4,13 +4,19 @@ import {
   type EditorId,
   type EnvironmentId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 
 import { resolveDiffPathForWorkspace } from "./diffFileActions";
 import {
   revealInFileExplorerLabelForKind,
   revealInFileExplorerLabelForOs,
 } from "~/components/preview/fileExplorerLabel";
+import {
+  formatMissingFileManagerPathMessage,
+  showDesktopFileManagerErrorToast,
+} from "./components/desktopFileManagerToast";
 import { readLocalApi } from "./localApi";
+import { tryOpenInLocalDesktopFileManager } from "./lib/desktopFileManager";
 import { serverEnvironment } from "./state/server";
 import { shellEnvironment } from "./state/shell";
 import { useAtomCommand } from "./state/use-atom-command";
@@ -94,6 +100,27 @@ function buildFileContextMenuItems(input: {
   return items;
 }
 
+export function resolveFileContextMenuErrorDescription(
+  cause: Cause.Cause<unknown>,
+  absolutePath: string,
+  resolve: MessageResolver,
+): string {
+  const error: unknown = Cause.squash(cause);
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "_tag" in error &&
+    error._tag === "ExternalLauncherRevealTargetMissingError"
+  ) {
+    const target =
+      "target" in error && typeof error.target === "string" && error.target.length > 0
+        ? error.target
+        : absolutePath;
+    return formatMissingFileManagerPathMessage(target, resolve);
+  }
+  return absolutePath;
+}
+
 export function useFileContextMenu(environmentId: EnvironmentId | null) {
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
@@ -128,6 +155,26 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
         : (action.slice("editor:".length) as EditorId);
     if (action !== "open" && !reveal && !capabilities.editorIds.includes(editor)) return;
 
+    if (reveal) {
+      const nativeResult = await tryOpenInLocalDesktopFileManager({
+        environmentId,
+        path: absolutePath,
+        reveal: true,
+      });
+      if (nativeResult !== null) {
+        if (!nativeResult.ok) {
+          showDesktopFileManagerErrorToast({
+            result: nativeResult,
+            targetPath: absolutePath,
+            reveal: true,
+            platform: navigator.platform,
+            resolve,
+          });
+        }
+        return;
+      }
+    }
+
     const result = await openInEditor({
       environmentId,
       input: { cwd: absolutePath, editor, ...(reveal ? { reveal: true } : {}) },
@@ -145,7 +192,7 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
                   editor: EDITOR_LABEL_BY_ID.get(editor) ?? editor,
                 }),
               ),
-      description: absolutePath,
+      description: resolveFileContextMenuErrorDescription(result.cause, absolutePath, resolve),
     });
   };
 

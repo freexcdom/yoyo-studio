@@ -13,10 +13,16 @@ export const resolveCodexLaunchArgs = (
 const codexLaunchArgv = (launchArgs?: string): ReadonlyArray<string> => tokenizeCliArgs(launchArgs);
 
 // T3 unsubscribes only when it unloads a thread; Codex's own unload delay would stack on that.
-export const codexAppServerArgs = (launchArgs?: string) => [
+export const codexAppServerArgs = (
+  launchArgs?: string,
+  options?: { readonly modelCatalogJsonPath?: string | undefined },
+) => [
   "app-server",
   "-c",
   "thread_unload_delay_secs=0",
+  ...(options?.modelCatalogJsonPath
+    ? ["-c", `model_catalog_json=${JSON.stringify(options.modelCatalogJsonPath)}`]
+    : []),
   ...codexLaunchArgv(launchArgs),
 ];
 

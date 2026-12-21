@@ -2,9 +2,11 @@ import {
   AuthEnvironmentMaintainScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   AuthAccessWriteScope,
+  CLIENT_GUARDED_RPC_SCOPES,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProviderDriverKind,
@@ -57,6 +59,15 @@ describe("RPC authorization scopes", () => {
   it("lets only a session that operates threads approve sending a feedback report", () => {
     // Guest links have no RPC session, and read-only sessions lack this scope.
     expect(requiredScopeForRpcMethod(WS_METHODS.agentFeedbackAnswerRequest)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+  });
+
+  it("requires the same operate scope for pasted secrets in the client and server", () => {
+    expect(requiredScopeForRpcMethod(WS_METHODS.secretsStorePasted)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.secretsStorePasted]).toBe(
       AuthOrchestrationOperateScope,
     );
   });
@@ -836,5 +847,172 @@ it.effect("requires provider management to send /logout through chat", () =>
       "kept-attachments-edit",
       "manager",
     ]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("gates all four agent rules RPCs against unauthorized and read-only clients", () =>
+  Effect.gen(function* () {
+    const allowedMethods = new Set<string>([
+      WS_METHODS.serverListAgentRules,
+      WS_METHODS.serverReadAgentRule,
+      WS_METHODS.serverWriteAgentRule,
+      WS_METHODS.serverSyncGlobalAgentRules,
+    ]);
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (
+          tag,
+        ): tag is Exclude<
+          keyof typeof RPC_REQUIRED_SCOPES,
+          | typeof WS_METHODS.serverListAgentRules
+          | typeof WS_METHODS.serverReadAgentRule
+          | typeof WS_METHODS.serverWriteAgentRule
+          | typeof WS_METHODS.serverSyncGlobalAgentRules
+        > => !allowedMethods.has(tag),
+      ),
+    );
+
+    const calls: string[] = [];
+    const handlers = Layer.mergeAll(
+      group.toLayerHandler(WS_METHODS.serverListAgentRules, () =>
+        Effect.sync(() => {
+          calls.push("list");
+          return { globalRules: [], projectRules: [] };
+        }),
+      ),
+      group.toLayerHandler(WS_METHODS.serverReadAgentRule, (input) =>
+        Effect.sync(() => {
+          calls.push("read");
+          return {
+            target: input.target,
+            displayPath: "/tmp/AGENTS.md",
+            exists: false,
+            content: "",
+            sizeBytes: 0,
+            lineCount: 0,
+            updatedAt: null,
+            contentHash: null,
+          };
+        }),
+      ),
+      group.toLayerHandler(WS_METHODS.serverWriteAgentRule, (input) =>
+        Effect.sync(() => {
+          calls.push(`write:${input.target.scope}`);
+          return {
+            target: input.target,
+            displayPath: "/tmp/AGENTS.md",
+            exists: true as const,
+            sizeBytes: 5,
+            lineCount: 1,
+            updatedAt: "2026-12-01T00:00:00.000Z",
+            contentHash: "abc",
+          };
+        }),
+      ),
+      group.toLayerHandler(WS_METHODS.serverSyncGlobalAgentRules, () =>
+        Effect.sync(() => {
+          calls.push("sync");
+          return {
+            source: {
+              provider: "codex" as const,
+              file: "AGENTS.md" as const,
+              displayPath: "/tmp/AGENTS.md",
+              exists: true,
+              sizeBytes: 5,
+              lineCount: 1,
+              updatedAt: "2026-12-01T00:00:00.000Z",
+              contentHash: "abc",
+              hasOverride: false,
+            },
+            updatedTargets: [],
+          };
+        }),
+      ),
+    );
+
+    const globalTarget = {
+      scope: "global" as const,
+      provider: "codex" as const,
+      file: "AGENTS.md" as const,
+    };
+    const projectTarget = {
+      scope: "project" as const,
+      projectId: ProjectId.make("proj-1"),
+      file: "AGENTS.md" as const,
+    };
+
+    // Guest / orchestration:read-only client is denied on all 4 RPCs.
+    const guest = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthOrchestrationReadScope]))),
+    );
+    expect(yield* guest[WS_METHODS.serverListAgentRules]({}).pipe(Effect.flip)).toMatchObject({
+      requiredPermission: AuthFilesystemReadScope,
+    });
+    expect(
+      yield* guest[WS_METHODS.serverReadAgentRule]({ target: globalTarget }).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthFilesystemReadScope });
+    expect(
+      yield* guest[WS_METHODS.serverWriteAgentRule]({
+        target: projectTarget,
+        content: "hi",
+      }).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthFilesystemWriteScope });
+    expect(
+      yield* guest[WS_METHODS.serverSyncGlobalAgentRules]({
+        sourceProvider: "codex",
+        sourceFile: "AGENTS.md",
+        targets: [{ provider: "claudeAgent", file: "CLAUDE.md" }],
+      }).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+
+    // filesystem:read allows list & read, denies writes & sync.
+    const reader = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthFilesystemReadScope]))),
+    );
+    yield* reader[WS_METHODS.serverListAgentRules]({});
+    yield* reader[WS_METHODS.serverReadAgentRule]({ target: globalTarget });
+    expect(
+      yield* reader[WS_METHODS.serverWriteAgentRule]({
+        target: projectTarget,
+        content: "hi",
+      }).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthFilesystemWriteScope });
+
+    // filesystem:write alone allows project writes, denies global writes & global sync (which also require settings:write).
+    const fsWriter = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthFilesystemWriteScope]))),
+    );
+    yield* fsWriter[WS_METHODS.serverWriteAgentRule]({ target: projectTarget, content: "hi" });
+    expect(
+      yield* fsWriter[WS_METHODS.serverWriteAgentRule]({
+        target: globalTarget,
+        content: "hi",
+      }).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+    expect(
+      yield* fsWriter[WS_METHODS.serverSyncGlobalAgentRules]({
+        sourceProvider: "codex",
+        sourceFile: "AGENTS.md",
+        targets: [{ provider: "claudeAgent", file: "CLAUDE.md" }],
+      }).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+
+    // settings:write + filesystem:write allows global writes & sync.
+    const admin = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(
+          handlers,
+          RpcAuthorization.layer([AuthFilesystemWriteScope, AuthSettingsWriteScope]),
+        ),
+      ),
+    );
+    yield* admin[WS_METHODS.serverWriteAgentRule]({ target: globalTarget, content: "hi" });
+    yield* admin[WS_METHODS.serverSyncGlobalAgentRules]({
+      sourceProvider: "codex",
+      sourceFile: "AGENTS.md",
+      targets: [{ provider: "claudeAgent", file: "CLAUDE.md" }],
+    });
+
+    expect(calls).toEqual(["list", "read", "write:project", "write:global", "sync"]);
   }).pipe(Effect.scoped),
 );

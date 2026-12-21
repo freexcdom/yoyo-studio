@@ -1,7 +1,12 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import * as NodeURL from "node:url";
 
-import type { ChatAttachment, ModelSelection, ProviderApprovalDecision } from "@t3tools/contracts";
+import {
+  isNotedUserInputAnswer,
+  type ChatAttachment,
+  type ModelSelection,
+  type ProviderApprovalDecision,
+} from "@t3tools/contracts";
 import {
   createOpencodeClient,
   type Agent,
@@ -486,6 +491,13 @@ export function toOpenCodeQuestionAnswers(
       answers[openCodeQuestionId(index, question)] ??
       answers[question.header] ??
       answers[question.question];
+    if (isNotedUserInputAnswer(raw)) {
+      const selected = raw.selectedOptionValues.filter((value) => value.trim().length > 0);
+      const note = raw.optionNote.trim();
+      if (selected.length === 0) return note.length > 0 ? [note] : [];
+      if (note.length === 0 || question.custom === false) return selected;
+      return [...selected.slice(0, -1), `${selected.at(-1)}\n\n${note}`];
+    }
     if (Array.isArray(raw)) {
       return raw.filter((value): value is string => typeof value === "string");
     }

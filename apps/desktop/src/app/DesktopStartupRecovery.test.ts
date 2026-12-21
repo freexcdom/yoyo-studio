@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -17,7 +17,11 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 
 import { createInitialDesktopUpdateState } from "../updates/updateMachine.ts";
-import { listen, resolveStartupRecoveryOffer } from "./DesktopStartupRecovery.ts";
+import {
+  listen,
+  resolveStartupRecoveryOffer,
+  resolveStartupRecoveryReleasesUrl,
+} from "./DesktopStartupRecovery.ts";
 
 const updateState = (patch: Partial<DesktopUpdateState>): DesktopUpdateState => ({
   ...createInitialDesktopUpdateState(
@@ -30,34 +34,42 @@ const updateState = (patch: Partial<DesktopUpdateState>): DesktopUpdateState => 
 });
 
 describe("resolveStartupRecoveryOffer", () => {
-  it("offers a newer version before going back", () => {
+  it("offers a strictly newer version", () => {
     expect(
       resolveStartupRecoveryOffer(
         updateState({ status: "available", availableVersion: "0.1.4" }),
-        "0.1.2",
+        "generic",
       ),
     ).toEqual({ _tag: "Update", version: "0.1.4" });
+  });
+
+  it("does not offer a downgrade after a startup failure", () => {
+    expect(
+      resolveStartupRecoveryOffer(
+        updateState({ status: "downloaded", downloadedVersion: "0.1.2" }),
+        "generic",
+      ),
+    ).toEqual({ _tag: "Releases" });
+    expect(
+      resolveStartupRecoveryOffer(
+        updateState({ status: "downloading", availableVersion: "0.1.2", downloadPercent: 40 }),
+        "incompatible-database",
+      ),
+    ).toEqual({ _tag: "Releases" });
   });
 
   it("offers a retained download after a later check fails", () => {
     expect(
       resolveStartupRecoveryOffer(
         updateState({ status: "error", errorContext: "check", downloadedVersion: "0.1.4" }),
-        null,
+        "generic",
       ),
     ).toEqual({ _tag: "Update", version: "0.1.4" });
   });
 
-  it("waits for the update check before offering to go back", () => {
-    expect(resolveStartupRecoveryOffer(updateState({ status: "checking" }), "0.1.2")).toEqual({
+  it("waits for the update check before falling back to releases", () => {
+    expect(resolveStartupRecoveryOffer(updateState({ status: "checking" }), "generic")).toEqual({
       _tag: "Checking",
-    });
-  });
-
-  it("offers the last version that started when no update exists", () => {
-    expect(resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "0.1.2")).toEqual({
-      _tag: "Reinstall",
-      version: "0.1.2",
     });
   });
 
@@ -69,66 +81,51 @@ describe("resolveStartupRecoveryOffer", () => {
           downloadedVersion: "0.1.4",
           notAppliedVersion: "0.1.4",
         }),
-        "0.1.2",
+        "generic",
       ),
-    ).toEqual({ _tag: "Reinstall", version: "0.1.2" });
+    ).toEqual({ _tag: "Releases" });
   });
 
   it("blames the managed policy unless a newer version can read it", () => {
     expect(
       resolveStartupRecoveryOffer(
         updateState({ status: "available", availableVersion: "0.1.4" }),
-        "0.1.2",
-        true,
+        "managed-policy",
       ),
     ).toEqual({ _tag: "Update", version: "0.1.4" });
     expect(
-      resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "0.1.2", true),
+      resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "managed-policy"),
     ).toEqual({ _tag: "ManagedPolicy" });
   });
 
-  it("falls back to the releases page when this version never started", () => {
-    expect(resolveStartupRecoveryOffer(updateState({ status: "disabled" }), "0.1.3")).toEqual({
+  it("falls back to the releases page when no newer update exists", () => {
+    expect(resolveStartupRecoveryOffer(updateState({ status: "disabled" }), "generic")).toEqual({
       _tag: "Releases",
     });
-    expect(resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), null)).toEqual({
+    expect(
+      resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "incompatible-database"),
+    ).toEqual({
       _tag: "Releases",
     });
   });
 });
 
-it.effect.each([
-  { visible: false, started: false, closeMain: false },
-  { visible: true, started: false, closeMain: false },
-  { visible: true, started: true, closeMain: false },
-  { visible: true, started: false, closeMain: true },
-])("closes recovery safely with closeMain=$closeMain", ({ visible, started, closeMain }) =>
+it.effect.each([false, true])("shows a refusal after a crash (started: %s)", (started) =>
   Effect.scoped(
     Effect.gen(function* () {
       const checked = yield* Deferred.make<void>();
-      const remembered = yield* Deferred.make<void>();
-      const shouldRecover = !visible || !started;
-      const closed = Promise.withResolvers<void>();
-      const loaded: string[] = [];
-      const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
-      const mainListeners = new Map<string, () => void>();
-      let closeCount = 0;
-      let mainVisible = visible;
+      const mainSeen = yield* Deferred.make<void>();
+      const closed = yield* Deferred.make<void>();
+      const loaded = yield* Queue.unbounded<string>();
       const main = {
         isDestroyed: () => false,
-        isVisible: () => mainVisible,
-        on: (event: string, listener: () => void) => mainListeners.set(event, listener),
-        once: (event: string, listener: () => void) => mainListeners.set(event, listener),
+        isVisible: () => true,
       } as unknown as Electron.BrowserWindow;
-      const mainRef = yield* Ref.make(Option.some(main));
       const recovery = {
         isDestroyed: () => false,
-        close: () => {
-          closeCount++;
-          closed.resolve();
-        },
+        close: () => Deferred.doneUnsafe(closed, Effect.void),
         loadURL: (url: string) => {
-          loaded.push(url);
+          Queue.offerUnsafe(loaded, decodeURIComponent(url));
           return Promise.resolve();
         },
         once: () => {},
@@ -139,21 +136,13 @@ it.effect.each([
       yield* listen.pipe(
         Effect.provide(
           Layer.mergeAll(
-            FileSystem.layerNoop({
-              readFileString: () => Effect.succeed("0.1.2"),
-              writeFileString: () => Deferred.succeed(remembered, undefined).pipe(Effect.asVoid),
-            }),
+            FileSystem.layerNoop({}),
             Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
               appVersion: "0.1.3",
-              stateDir: "/task/state",
               logDir: "/task/logs",
-              path: { join: (...parts: string[]) => parts.join("/") },
-            } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+            } as DesktopEnvironment.DesktopEnvironment["Service"]),
             Layer.succeed(ElectronApp.ElectronApp, {
-              on: (event: string, listener: (...args: readonly unknown[]) => void) =>
-                Effect.sync(() => {
-                  appListeners.set(event, listener);
-                }),
+              on: () => Effect.void,
             } as unknown as ElectronApp.ElectronApp["Service"]),
             Layer.succeed(
               ElectronShell.ElectronShell,
@@ -163,12 +152,13 @@ it.effect.each([
               shouldUseDarkColors: Effect.succeed(false),
             } as ElectronTheme.ElectronTheme["Service"]),
             Layer.succeed(ElectronWindow.ElectronWindow, {
-              main: Ref.get(mainRef),
+              main: Deferred.succeed(mainSeen, undefined).pipe(Effect.as(Option.some(main))),
               create: () => Effect.succeed(recovery),
+              reveal: () => Effect.void,
             } as unknown as ElectronWindow.ElectronWindow["Service"]),
             Layer.succeed(DesktopUpdates.DesktopUpdates, {
               subscribe: Effect.succeed({
-                latest: updateState({ status: "disabled" }),
+                latest: updateState({ status: "up-to-date" }),
                 changes: Stream.empty,
               }),
               check: () => Deferred.succeed(checked, undefined),
@@ -176,38 +166,26 @@ it.effect.each([
           ),
         ),
       );
-      appListeners.get("browser-window-created")?.({}, main);
-      if (started) yield* Deferred.await(remembered);
+      if (started) yield* Deferred.await(mainSeen);
       yield* SubscriptionRef.set(state.primaryBackendStartup, {
         _tag: "Failing",
         reason: "Server failed before readiness",
-        managedPolicy: false,
+        kind: "generic",
         output: "Failure details",
       });
       yield* Deferred.await(checked);
-      expect(loaded.length).toBe(shouldRecover ? 1 : 0);
-      if (shouldRecover) {
-        expect(decodeURIComponent(loaded[0]!)).toContain("Failure details");
-        if (closeMain) yield* Ref.set(mainRef, Option.none());
-        yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
-        yield* Deferred.await(remembered);
-        if (closeMain || !visible) {
-          expect(closeCount).toBe(0);
-          if (closeMain) {
-            yield* Ref.set(mainRef, Option.some(main));
-            mainVisible = false;
-            appListeners.get("browser-window-created")?.({}, main);
-          }
-          mainListeners.get("ready-to-show")?.();
-          expect(closeCount).toBe(0);
-          mainVisible = true;
-          const show = mainListeners.get("show");
-          expect(show).toBeDefined();
-          show!();
-        }
-        yield* Effect.promise(() => closed.promise);
-        expect(closeCount).toBe(1);
-      }
+      if (!started) expect(yield* Queue.take(loaded)).toContain("Failure details");
+      yield* SubscriptionRef.set(state.primaryBackendStartup, {
+        _tag: "Failing",
+        reason: "Server refused startup",
+        kind: "incompatible-database",
+        output: "Conflicting migration",
+      });
+      const html = yield* Queue.take(loaded);
+      expect(html).toContain("Conflicting migration");
+      expect(html).not.toContain("tries again");
+      yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
+      yield* Deferred.await(closed);
     }),
   ).pipe(Effect.provide(DesktopState.layer)),
 );
@@ -235,13 +213,11 @@ it.effect("installs the build the update action downloaded, not the one it offer
       yield* listen.pipe(
         Effect.provide(
           Layer.mergeAll(
-            FileSystem.layerNoop({ readFileString: () => Effect.succeed("0.1.3") }),
+            FileSystem.layerNoop({}),
             Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
               appVersion: "0.1.3",
-              stateDir: "/task/state",
               logDir: "/task/logs",
-              path: { join: (...parts: string[]) => parts.join("/") },
-            } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+            } as DesktopEnvironment.DesktopEnvironment["Service"]),
             Layer.succeed(ElectronApp.ElectronApp, {
               on: () => Effect.void,
             } as unknown as ElectronApp.ElectronApp["Service"]),
@@ -274,12 +250,222 @@ it.effect("installs the build the update action downloaded, not the one it offer
       yield* SubscriptionRef.set(state.primaryBackendStartup, {
         _tag: "Failing",
         reason: "Server failed before readiness",
-        managedPolicy: false,
+        kind: "incompatible-database",
         output: "Failure details",
       });
       yield* Deferred.await(shown);
       navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/update");
       expect(yield* Deferred.await(installed)).toBe("0.1.5");
+    }),
+  ).pipe(Effect.provide(DesktopState.layer)),
+);
+
+it.effect("opens fork releases URL for manual recovery and ignores legacy reinstall action", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const openedUrls: string[] = [];
+      const opened = yield* Deferred.make<void>();
+      const shown = yield* Deferred.make<void>();
+      let navigate: ((event: { preventDefault: () => void }, url: string) => void) | undefined;
+      const recovery = {
+        isDestroyed: () => false,
+        loadURL: () => Promise.resolve(),
+        once: () => {},
+        webContents: {
+          setWindowOpenHandler: () => {},
+          on: (_event: string, listener: typeof navigate) => {
+            navigate = listener;
+            Deferred.doneUnsafe(shown, Effect.void);
+          },
+        },
+      } as unknown as Electron.BrowserWindow;
+      const state = yield* DesktopState.DesktopState;
+      yield* listen.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            FileSystem.layerNoop({}),
+            Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+              appVersion: "0.1.3",
+              logDir: "/task/logs",
+            } as DesktopEnvironment.DesktopEnvironment["Service"]),
+            Layer.succeed(ElectronApp.ElectronApp, {
+              on: () => Effect.void,
+            } as unknown as ElectronApp.ElectronApp["Service"]),
+            Layer.succeed(ElectronShell.ElectronShell, {
+              openExternal: (url: string) =>
+                Effect.gen(function* () {
+                  openedUrls.push(url);
+                  yield* Deferred.succeed(opened, undefined);
+                }),
+            } as unknown as ElectronShell.ElectronShell["Service"]),
+            Layer.succeed(ElectronTheme.ElectronTheme, {
+              shouldUseDarkColors: Effect.succeed(false),
+            } as ElectronTheme.ElectronTheme["Service"]),
+            Layer.succeed(ElectronWindow.ElectronWindow, {
+              main: Effect.succeedNone,
+              create: () => Effect.succeed(recovery),
+            } as unknown as ElectronWindow.ElectronWindow["Service"]),
+            Layer.succeed(DesktopUpdates.DesktopUpdates, {
+              subscribe: Effect.succeed({
+                latest: updateState({ status: "up-to-date" }),
+                changes: Stream.empty,
+              }),
+              check: () => Effect.void,
+            } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
+          ),
+        ),
+      );
+      yield* SubscriptionRef.set(state.primaryBackendStartup, {
+        _tag: "Failing",
+        reason: "Server failed before readiness",
+        kind: "generic",
+        output: "Failure details",
+      });
+      yield* Deferred.await(shown);
+      navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/reinstall");
+      navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/releases");
+      yield* Deferred.await(opened);
+      expect(openedUrls).toEqual(["https://github.com/freexcdom/yoyo-t3-mod/releases"]);
+    }),
+  ).pipe(Effect.provide(DesktopState.layer)),
+);
+
+describe("resolveStartupRecoveryReleasesUrl", () => {
+  it("resolves custom GitHub release repositories from valid YAML including comments and flow mappings", () => {
+    expect(
+      resolveStartupRecoveryReleasesUrl(
+        "owner: example\nrepo: rebranded\nprovider: github\nreleaseType: release\nprivate: false\n",
+      ),
+    ).toBe("https://github.com/example/rebranded/releases");
+    expect(
+      resolveStartupRecoveryReleasesUrl(
+        "provider: github\nowner: 'example' # publisher\nrepo: rebranded # package\n",
+      ),
+    ).toBe("https://github.com/example/rebranded/releases");
+    expect(
+      resolveStartupRecoveryReleasesUrl("{ provider: github, owner: example, repo: rebranded }\n"),
+    ).toBe("https://github.com/example/rebranded/releases");
+    expect(
+      resolveStartupRecoveryReleasesUrl(
+        'provider: "github"\r\nowner: "example"\r\nrepo: \'rebranded\'\r\nhost: git.corp.example:8443\r\nprotocol: "https:"\r\n',
+      ),
+    ).toBe("https://git.corp.example:8443/example/rebranded/releases");
+    expect(
+      resolveStartupRecoveryReleasesUrl(
+        "provider: github\nowner: example\nrepo: rebranded\nhost: git.corp.example\nprotocol: https\n",
+      ),
+    ).toBe("https://git.corp.example/example/rebranded/releases");
+  });
+
+  it("falls back to the fork releases URL for non-GitHub, malformed YAML, or unsafe segments/hosts", () => {
+    expect(resolveStartupRecoveryReleasesUrl(null)).toBe(
+      "https://github.com/freexcdom/yoyo-t3-mod/releases",
+    );
+    expect(resolveStartupRecoveryReleasesUrl(":::\n\t[")).toBe(
+      "https://github.com/freexcdom/yoyo-t3-mod/releases",
+    );
+    expect(
+      resolveStartupRecoveryReleasesUrl("provider: generic\nurl: https://mirror.example.com\n"),
+    ).toBe("https://github.com/freexcdom/yoyo-t3-mod/releases");
+    expect(
+      resolveStartupRecoveryReleasesUrl("provider: github\nowner: ../bad\nrepo: rebranded\n"),
+    ).toBe("https://github.com/freexcdom/yoyo-t3-mod/releases");
+    expect(resolveStartupRecoveryReleasesUrl("provider: github\nowner: example\nrepo: ..\n")).toBe(
+      "https://github.com/freexcdom/yoyo-t3-mod/releases",
+    );
+    expect(resolveStartupRecoveryReleasesUrl("provider: github\nowner: .\nrepo: rebranded\n")).toBe(
+      "https://github.com/freexcdom/yoyo-t3-mod/releases",
+    );
+    expect(
+      resolveStartupRecoveryReleasesUrl(
+        "provider: github\nowner: example\nrepo: rebranded\nhost: user:pass@evil.example\n",
+      ),
+    ).toBe("https://github.com/freexcdom/yoyo-t3-mod/releases");
+    expect(
+      resolveStartupRecoveryReleasesUrl(
+        "provider: github\nowner: example\nrepo: rebranded\nhost: evil.example/path\n",
+      ),
+    ).toBe("https://github.com/freexcdom/yoyo-t3-mod/releases");
+    expect(
+      resolveStartupRecoveryReleasesUrl(
+        "provider: github\nowner: example\nrepo: rebranded\nprotocol: javascript:\n",
+      ),
+    ).toBe("https://github.com/freexcdom/yoyo-t3-mod/releases");
+  });
+});
+
+it.effect("uses the configured GitHub app-update.yml repository for manual recovery actions", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const openedUrls: string[] = [];
+      const opened = yield* Deferred.make<void>();
+      const shown = yield* Deferred.make<void>();
+      let navigate: ((event: { preventDefault: () => void }, url: string) => void) | undefined;
+      const recovery = {
+        isDestroyed: () => false,
+        loadURL: () => Promise.resolve(),
+        once: () => {},
+        webContents: {
+          setWindowOpenHandler: () => {},
+          on: (_event: string, listener: typeof navigate) => {
+            navigate = listener;
+            Deferred.doneUnsafe(shown, Effect.void);
+          },
+        },
+      } as unknown as Electron.BrowserWindow;
+      const state = yield* DesktopState.DesktopState;
+      yield* listen.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            FileSystem.layerNoop({
+              readFileString: (filePath: string) =>
+                filePath.endsWith("app-update.yml")
+                  ? Effect.succeed("provider: github\nowner: example\nrepo: rebranded\n")
+                  : Effect.fail(new Error("unexpected read") as never),
+            }),
+            Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+              appVersion: "0.1.3",
+              logDir: "/task/logs",
+              appUpdateYmlPath: "/task/resources/app-update.yml",
+            } as DesktopEnvironment.DesktopEnvironment["Service"]),
+            Layer.succeed(ElectronApp.ElectronApp, {
+              on: () => Effect.void,
+            } as unknown as ElectronApp.ElectronApp["Service"]),
+            Layer.succeed(ElectronShell.ElectronShell, {
+              openExternal: (url: string) =>
+                Effect.gen(function* () {
+                  openedUrls.push(url);
+                  yield* Deferred.succeed(opened, undefined);
+                }),
+            } as unknown as ElectronShell.ElectronShell["Service"]),
+            Layer.succeed(ElectronTheme.ElectronTheme, {
+              shouldUseDarkColors: Effect.succeed(false),
+            } as ElectronTheme.ElectronTheme["Service"]),
+            Layer.succeed(ElectronWindow.ElectronWindow, {
+              main: Effect.succeedNone,
+              create: () => Effect.succeed(recovery),
+            } as unknown as ElectronWindow.ElectronWindow["Service"]),
+            Layer.succeed(DesktopUpdates.DesktopUpdates, {
+              subscribe: Effect.succeed({
+                latest: updateState({ status: "up-to-date" }),
+                changes: Stream.empty,
+              }),
+              check: () => Effect.void,
+            } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
+          ),
+        ),
+      );
+      yield* SubscriptionRef.set(state.primaryBackendStartup, {
+        _tag: "Failing",
+        reason: "Server failed before readiness",
+        kind: "generic",
+        output: "Failure details",
+      });
+      yield* Deferred.await(shown);
+      navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/reinstall");
+      navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/releases");
+      yield* Deferred.await(opened);
+      expect(openedUrls).toEqual(["https://github.com/example/rebranded/releases"]);
     }),
   ).pipe(Effect.provide(DesktopState.layer)),
 );

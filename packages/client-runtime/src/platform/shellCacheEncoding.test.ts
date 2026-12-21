@@ -22,6 +22,9 @@ const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
 const PROVIDER_INSTANCE_ID = ProviderInstanceId.make("codex");
 const NOW = DateTime.makeUnsafe("2026-07-29T12:00:00.000Z");
+const decodeSnapshot = Schema.decodeUnknownSync(
+  Schema.fromJsonString(StoredOrchestrationShellSnapshot),
+);
 const SHELL_SNAPSHOT: OrchestrationV2ShellSnapshot = {
   schemaVersion: 1,
   snapshotSequence: 3,
@@ -156,6 +159,7 @@ describe("cooperative shell cache encoding", () => {
           : {
               ...base,
               id: ThreadId.make(`row-${index}`),
+              activeContextItemCount: index % 2,
               snoozedUntil: DateTime.add(NOW, { minutes: index }),
               pinnedAt: index % 2 === 0 ? null : NOW,
             };
@@ -176,6 +180,10 @@ describe("cooperative shell cache encoding", () => {
       expect(parsed.snapshot.threads).toHaveLength(65);
       expect(parsed.snapshot.threads[63]).not.toHaveProperty("titleRegeneration");
       expect(parsed.snapshot.threads[63]).not.toHaveProperty("unsettledAt");
+      const decoded = decodeSnapshot(actual);
+      expect(decoded.snapshot.threads[63]).not.toHaveProperty("activeContextItemCount");
+      expect(decoded.snapshot.threads[64]?.activeContextItemCount).toBe(0);
+      expect(decoded.snapshot.archivedThreads[31]?.activeContextItemCount).toBe(1);
       expect(parsed.snapshot.threads[64].snoozedUntil).toBe(
         DateTime.formatIso(DateTime.add(NOW, { minutes: 64 })),
       );

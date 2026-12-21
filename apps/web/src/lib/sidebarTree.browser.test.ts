@@ -33,6 +33,20 @@ function press(target: HTMLElement, key: string, init: KeyboardEventInit = {}) {
   return event;
 }
 
+function release(target: HTMLElement, key: string, init: KeyboardEventInit = {}) {
+  target.dispatchEvent(
+    new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true, ...init }),
+  );
+}
+
+function virtualRow(root: HTMLElement, id: string) {
+  const row = document.createElement("div");
+  row.dataset.sidebarVirtualRow = id;
+  row.setAttribute("aria-hidden", "true");
+  root.append(row);
+  return row;
+}
+
 describe("sidebar keyboard navigation", () => {
   it("moves focus without activating rows, clamps at the ends, and keeps every row in the Tab order", () => {
     using tree = setup();
@@ -94,6 +108,106 @@ describe("sidebar keyboard navigation", () => {
     );
     expect(contextMenu).toHaveBeenCalledOnce();
     expect(document.activeElement).toBe(selected);
+  });
+
+  it.each([
+    ["Enter", false, false],
+    [" ", false, false],
+    ["F2", false, false],
+    ["ContextMenu", false, true],
+    ["F10", true, true],
+  ] as const)(
+    "runs %s on the logical row after fast navigation over a 330-row window",
+    async (key, shiftKey, menu) => {
+      using tree = setup();
+      const first = tree.row("thread-0");
+      for (let i = 1; i < 12; i++) tree.row(`thread-${i}`);
+      const placeholders = Array.from({ length: 318 }, (_, i) =>
+        virtualRow(tree.root, `thread-${i + 12}`),
+      );
+      const acted = vi.fn();
+      const action = (event: Event) => {
+        if (menu || (event as KeyboardEvent).key === key)
+          acted((event.target as HTMLElement).dataset.sidebarRow);
+      };
+      tree.root.addEventListener(menu ? "contextmenu" : "keydown", action);
+      tree.install();
+
+      first.focus();
+      for (let i = 0; i < 30; i++) press(document.activeElement as HTMLElement, "ArrowDown");
+      const retained = document.activeElement as HTMLElement;
+      expect(retained.dataset.sidebarRow).toBe("thread-11");
+      press(retained, key, { shiftKey });
+      release(retained, key, { shiftKey });
+      expect(acted).not.toHaveBeenCalled();
+
+      const revealed = tree.row("thread-30");
+      placeholders[18]!.replaceWith(revealed);
+      await vi.waitFor(() => expect(acted).toHaveBeenCalledExactlyOnceWith("thread-30"));
+      expect(document.activeElement).toBe(revealed);
+    },
+  );
+
+  it.each([false, true])(
+    "keeps navigation working when the pending row disappears (observer ran: %s)",
+    async (observeRemoval) => {
+      using tree = setup();
+      const first = tree.row("thread-0");
+      const missing = virtualRow(tree.root, "thread-329");
+      const shelf = tree.row("shelf:settled");
+      const acted = vi.fn();
+      shelf.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") acted();
+      });
+      tree.install();
+      shelf.focus();
+      press(shelf, "ArrowUp");
+      press(shelf, "Enter");
+      missing.remove();
+      if (observeRemoval) await Promise.resolve();
+      press(shelf, "Home");
+      expect(acted).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(first);
+    },
+  );
+
+  it("cancels a queued context menu when a navigation key selects a different row", async () => {
+    using tree = setup();
+    const first = tree.row("first");
+    const oldTarget = virtualRow(tree.root, "old");
+    const newTarget = virtualRow(tree.root, "new");
+    const menu = vi.fn();
+    tree.root.addEventListener("contextmenu", menu);
+    tree.install();
+    first.focus();
+    press(first, "ArrowDown");
+    press(first, "F10", { shiftKey: true });
+    press(first, "ArrowDown");
+    release(first, "F10", { shiftKey: true });
+    oldTarget.replaceWith(tree.row("old"));
+    const revealed = tree.row("new");
+    newTarget.replaceWith(revealed);
+    await vi.waitFor(() => expect(document.activeElement).toBe(revealed));
+    expect(menu).not.toHaveBeenCalled();
+  });
+
+  it("waits for key release when the pending context menu row mounts during the press", async () => {
+    using tree = setup();
+    const first = tree.row("first");
+    const placeholder = virtualRow(tree.root, "pending");
+    const menu = vi.fn();
+    tree.install();
+    first.focus();
+    press(first, "ArrowDown");
+    press(first, "ContextMenu");
+
+    const revealed = tree.row("pending");
+    revealed.addEventListener("contextmenu", menu);
+    placeholder.replaceWith(revealed);
+    await vi.waitFor(() => expect(document.activeElement).toBe(revealed));
+    expect(menu).not.toHaveBeenCalled();
+    release(revealed, "ContextMenu");
+    expect(menu).toHaveBeenCalledOnce();
   });
 
   it("leaves every row's buttons in the Tab order", () => {

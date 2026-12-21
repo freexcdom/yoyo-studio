@@ -2291,6 +2291,7 @@ describe("AcpAdapterV2", () => {
           id: "q0",
           header: "Fruit",
           question: "Which fruit?",
+          allowOptionNote: false,
           options: [
             { label: "Apple", description: "Apple", value: "Apple" },
             { label: "Banana", description: "Banana", value: "Banana" },
@@ -2688,7 +2689,8 @@ describe("AcpAdapterV2", () => {
         const firstDefault = yield* runTurn(2, defaultPolicy, "First default request.");
         assert.equal(firstDefault.textBlockCount, 2);
         assert.include(firstDefault.prompt, "T3 Code interaction mode: Default");
-        assert.include(firstDefault.prompt, "## T3 Code browser");
+        assert.notInclude(firstDefault.prompt, "## T3 Code browser");
+        assert.notInclude(firstDefault.prompt, "### Visuals and preview");
         assert.include(firstDefault.prompt, "T3 Code orchestration");
         assert.include(firstDefault.prompt, "<runtime_info>");
         assert.notInclude(
@@ -6752,17 +6754,38 @@ describe("AcpAdapterV2", () => {
 
   it.live("Stop closes an MCP-over-ACP call stalled on its SSE response", () =>
     Effect.gen(function* () {
-      const responseStarted = yield* Deferred.make<void>();
+      const responseStarted = yield* Deferred.make<string | ReadonlyArray<string> | undefined>();
       const responseClosed = yield* Deferred.make<void>();
+      const outgoingMcpNotifications: unknown[] = [];
       const server = yield* Effect.acquireRelease(
         Effect.promise(
           () =>
             new Promise<NodeHttp.Server>((resolve) => {
-              const server = NodeHttp.createServer((_request, response) => {
-                response.on("close", () => Deferred.doneUnsafe(responseClosed, Effect.void));
-                response.writeHead(200, { "content-type": "text/event-stream" });
-                response.write('data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n');
-                Deferred.doneUnsafe(responseStarted, Effect.void);
+              const server = NodeHttp.createServer((request, response) => {
+                let body = "";
+                request.setEncoding("utf8");
+                request.on("data", (chunk: string) => {
+                  body += chunk;
+                });
+                request.on("end", () => {
+                  const message = JSON.parse(body) as { id: number; params: { name: string } };
+                  response.writeHead(200, { "content-type": "text/event-stream" });
+                  if (message.params.name === "tool_search") {
+                    response.write(
+                      'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n',
+                    );
+                    response.end(
+                      `data: ${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content: [] } })}\n\n`,
+                    );
+                    return;
+                  }
+                  response.on("close", () => Deferred.doneUnsafe(responseClosed, Effect.void));
+                  response.write('data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n');
+                  Deferred.doneUnsafe(
+                    responseStarted,
+                    Effect.succeed(request.headers["t3-tool-exposure"]),
+                  );
+                });
               });
               server.listen(0, "127.0.0.1", () => resolve(server));
             }),
@@ -6797,6 +6820,7 @@ describe("AcpAdapterV2", () => {
         flavor: {
           driver: ACP_TEST_DRIVER,
           capabilities: AcpProviderCapabilitiesV2,
+          deferMcpTools: true,
           interruptPromptOnCancel: true,
           makeRuntime: makeMockRuntime({
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
@@ -6804,6 +6828,14 @@ describe("AcpAdapterV2", () => {
             environment: { T3_ACP_HANG_PROMPT_FOREVER: "1" },
             wrapRuntime: (runtime) => ({
               ...runtime,
+              notify: (method, params) =>
+                runtime.notify(method, params).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      if (method === "mcp/message") outgoingMcpNotifications.push(params);
+                    }),
+                  ),
+                ),
               handleMcpConnect: (handler) =>
                 Effect.sync(() => {
                   mcpConnect = handler;
@@ -6853,11 +6885,24 @@ describe("AcpAdapterV2", () => {
         { serverId: "t3-code" },
         { requestId: "stop-mcp-connect", method: "mcp/connect" },
       );
+      const found = yield* mcpMessage(
+        {
+          connectionId,
+          method: "tools/call",
+          params: { name: "tool_search", arguments: { query: "schedule_task" } },
+        },
+        { requestId: "deferred-mcp-search", method: "mcp/message" },
+      );
+      assert.deepEqual(found, { content: [] });
+      assert.deepEqual(outgoingMcpNotifications, [
+        { connectionId, method: "notifications/tools/list_changed" },
+      ]);
       const call = yield* mcpMessage(
         { connectionId, method: "tools/call", params: { name: "task_status", arguments: {} } },
         { requestId: "stop-mcp-call", method: "mcp/message" },
       ).pipe(Effect.exit, Effect.forkScoped);
-      yield* Deferred.await(responseStarted);
+      const exposure = yield* Deferred.await(responseStarted);
+      assert.equal(exposure, "deferred");
 
       yield* runtime.interruptTurn({
         providerThread,
@@ -7168,6 +7213,7 @@ describe("AcpAdapterV2", () => {
       ) {
         return yield* Effect.die("Expected an ACP approval request");
       }
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
       const responseFiber = yield* runtime
         .respondToRuntimeRequest({
           requestId: pending.runtimeRequest.id,
@@ -7180,6 +7226,7 @@ describe("AcpAdapterV2", () => {
       }
       yield* runtimeInput.onOutgoingResponse("always-allow-request");
       yield* Fiber.join(responseFiber);
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
 
       yield* runtime.interruptTurn({
         providerThread,
@@ -7379,6 +7426,7 @@ describe("AcpAdapterV2", () => {
       );
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let firstSessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      const firstPromptStarted = yield* Deferred.make<void>();
       const firstPromptGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
       const firstPromptCallbackDone = yield* Deferred.make<void>();
       const replacementPromptText = yield* Deferred.make<string>();
@@ -7404,7 +7452,10 @@ describe("AcpAdapterV2", () => {
                       Effect.sync(() => {
                         firstSessionUpdate = handler;
                       }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-                    prompt: () => Deferred.await(firstPromptGate),
+                    prompt: () =>
+                      Deferred.succeed(firstPromptStarted, undefined).pipe(
+                        Effect.andThen(Deferred.await(firstPromptGate)),
+                      ),
                   }
                 : {
                     ...runtime,
@@ -7461,11 +7512,14 @@ describe("AcpAdapterV2", () => {
         sessionId: "mock-session-1",
         update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "echo" } },
       });
+      yield* Deferred.await(firstPromptStarted);
+      assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
       yield* firstSessionUpdate({
         sessionId: "mock-session-1",
         update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
       });
       while ((yield* Queue.take(events)).type !== "turn.terminal") {}
+      assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
 
       const rolledBack = yield* runtime.rollbackThread({
         providerThread,
@@ -13034,22 +13088,22 @@ describe("AcpAdapterV2", () => {
         // Slash steer skips appContext so the next normal steer carries the changed note.
         const steerSlash = yield* queueGate();
         yield* steer(1, "/status", "Note B");
+        yield* Deferred.succeed(steer1.gate, { stopReason: "end_turn" });
         yield* Deferred.await(steerSlash.started);
         assert.notInclude(prompts.at(-1) ?? "", "external_mcp_app_item-1");
-        yield* Deferred.succeed(steer1.gate, { stopReason: "end_turn" });
 
         const steerChanged = yield* queueGate();
         yield* steer(1, "Use updated note", "Note B");
+        yield* Deferred.succeed(steerSlash.gate, { stopReason: "end_turn" });
         yield* Deferred.await(steerChanged.started);
         assert.include(prompts.at(-1) ?? "", tag("Note B"));
-        yield* Deferred.succeed(steerSlash.gate, { stopReason: "end_turn" });
 
         // Second steer with the same note does not resend it.
         const steerSame = yield* queueGate();
         yield* steer(1, "One more detail", "Note B");
+        yield* Deferred.succeed(steerChanged.gate, { stopReason: "end_turn" });
         yield* Deferred.await(steerSame.started);
         assert.notInclude(prompts.at(-1) ?? "", "external_mcp_app_item-1");
-        yield* Deferred.succeed(steerChanged.gate, { stopReason: "end_turn" });
         yield* Deferred.succeed(steerSame.gate, { stopReason: "end_turn" });
         yield* runtime.events.pipe(
           Stream.takeUntil((event) => event.type === "turn.terminal"),

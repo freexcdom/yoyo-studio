@@ -13,6 +13,8 @@ const state = vi.hoisted(() => ({
   clientEditors: ["vscode"] as readonly EditorId[],
   run: vi.fn(),
   openUrl: vi.fn(),
+  openNativeFileManager: vi.fn(),
+  toastAdd: vi.fn(),
   setPreferred: vi.fn(),
   markHintSeen: vi.fn(),
   listeners: new Set<() => void>(),
@@ -64,6 +66,23 @@ vi.mock(import("../../remoteOpen"), async (importOriginal) => ({
   useRemoteOpenHint: () => [false, state.markHintSeen] as const,
   openRemoteEditorUrl: state.openUrl,
 }));
+vi.mock(import("../../lib/desktopFileManager"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    tryOpenInLocalDesktopFileManager: state.openNativeFileManager,
+  };
+});
+vi.mock(import("../ui/toast"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    toastManager: {
+      ...actual.toastManager,
+      add: state.toastAdd,
+    },
+  };
+});
 
 import { OpenInPicker } from "./OpenInPicker";
 import {
@@ -81,10 +100,15 @@ async function setup() {
   state.clientEditors = editors;
   state.run.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.openUrl.mockReset().mockResolvedValue(true);
+  state.openNativeFileManager.mockReset().mockResolvedValue(null);
+  state.toastAdd.mockReset();
   state.setPreferred.mockReset();
   state.markHintSeen.mockReset();
   state.listeners.clear();
   window.localStorage.clear();
+  for (const region of document.querySelectorAll('body > [aria-live="polite"]')) {
+    region.textContent = "";
+  }
 
   await using stack = new AsyncDisposableStack();
   const _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux");
@@ -253,5 +277,70 @@ describe("open in editor announcement", () => {
     expect(await spoken()).toBe("");
     await pressOpenFavorite();
     expect(await spoken()).toBe("Opened in VS Code");
+  });
+});
+
+describe("desktop native file-manager fast path", () => {
+  it("uses native desktop IPC for local file-manager without calling server RPC", async () => {
+    await using fixture = await setup();
+    const { renderPicker, primaryButton, click } = fixture;
+    state.allowed.add(selected);
+    state.openNativeFileManager.mockResolvedValueOnce({ ok: true });
+    await renderPicker(["file-manager"], false, {
+      openInCwd: "D:/work/project",
+      revealFileManager: true,
+    });
+
+    await click(primaryButton());
+
+    expect(state.openNativeFileManager).toHaveBeenCalledWith({
+      environmentId: selected,
+      path: "D:/work/project",
+      reveal: true,
+    });
+    expect(state.run).not.toHaveBeenCalled();
+    expect(state.toastAdd).not.toHaveBeenCalled();
+  });
+
+  it("never calls native desktop file manager on remote environments", async () => {
+    await using fixture = await setup();
+    const { renderPicker, primaryButton, click } = fixture;
+    state.allowed.add(selected);
+    state.remote = { mode: "remote-links", host: { kind: "ssh-alias", host: "sol" } };
+    state.clientEditors = ["vscode"];
+    await renderPicker(["file-manager", "vscode"], false, { openInCwd: "/remote/project" });
+
+    await click(primaryButton());
+
+    expect(state.openNativeFileManager).not.toHaveBeenCalled();
+    expect(state.openUrl).toHaveBeenCalledWith(expect.stringContaining("ssh-remote+sol"));
+  });
+
+  it("shows a clear error toast and skips success announcement when the path is missing", async () => {
+    await using fixture = await setup();
+    const { renderPicker, primaryButton, click } = fixture;
+    state.allowed.add(selected);
+    state.openNativeFileManager.mockResolvedValueOnce({
+      ok: false,
+      code: "not-found",
+      message: "No file or folder exists at D:\\work\\deleted",
+    });
+    await renderPicker(["file-manager"], false, { openInCwd: "D:/work/deleted" });
+
+    using _timers = fakeTimers();
+    await click(primaryButton());
+    await act(async () => vi.advanceTimersByTime(250));
+
+    expect(state.run).not.toHaveBeenCalled();
+    expect(state.toastAdd).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "error",
+        description: expect.stringContaining("D:/work/deleted"),
+      }),
+    );
+    const spokenText = [...document.querySelectorAll('body > [aria-live="polite"]')]
+      .map((region) => region.textContent)
+      .join("");
+    expect(spokenText).toBe("");
   });
 });

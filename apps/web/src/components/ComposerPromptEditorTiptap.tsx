@@ -20,7 +20,7 @@ import { useGT } from "gt-react";
 import { newlineInCode, splitBlockKeepMarks } from "@tiptap/pm/commands";
 import { isHistoryTransaction } from "@tiptap/pm/history";
 import {
-  type EditorState,
+  EditorState,
   NodeSelection,
   Plugin,
   PluginKey,
@@ -127,6 +127,7 @@ import { primaryServerKeybindingsAtom } from "~/state/server";
 import { hasCommandForKeyDown } from "~/shortcuts/dispatcher";
 import { basenameOfPath } from "~/pierre-icons";
 import { WorkspaceEntryTooltip } from "./chat/WorkspaceEntryIcon";
+import { SavedSecretChip } from "./chat/SavedSecretChip";
 import { FileTagChipContent } from "./chat/FileTagChip";
 import { SkillChipPopover, skillPopoverDescription } from "./chat/SkillInlineText";
 import { AssistantCitationChip } from "./chat/AssistantCitationChip";
@@ -159,6 +160,7 @@ export interface ComposerPromptEditorHandle {
   focus: () => void;
   focusAt: (cursor: number) => void;
   focusAtEnd: () => void;
+  pasteAtCodeBlockEnd: (text: string) => boolean;
   readSelectionRange: () => { start: number; end: number };
   captureAttachmentInsertion: () => ComposerAttachmentInsertion | undefined;
   requestCitationComment: (request: ComposerCitationCommentRequest) => void;
@@ -269,6 +271,30 @@ function resolvedThemeFromDocument(): "light" | "dark" {
 
 const CHIP_NODE_SELECTION_CLASS_NAME =
   "relative inline-flex min-w-0 max-w-full select-none items-baseline data-[composer-chip-selected]:after:pointer-events-none data-[composer-chip-selected]:after:absolute data-[composer-chip-selected]:after:inset-0 data-[composer-chip-selected]:after:rounded-sm data-[composer-chip-selected]:after:bg-[Highlight] data-[composer-chip-selected]:after:opacity-30 data-[composer-chip-selected]:after:content-['']";
+
+const ComposerSecretExtension = Node.create({
+  name: "composer-secret",
+  group: "inline",
+  inline: true,
+  atom: true,
+  addAttributes() {
+    return { name: { default: "" }, source: { default: "" } };
+  },
+  renderHTML({ node }) {
+    return ["span", {}, node.attrs.source];
+  },
+  addNodeView() {
+    return ReactNodeViewRenderer(ComposerSecretNodeView);
+  },
+});
+
+function ComposerSecretNodeView({ node }: NodeViewProps) {
+  return (
+    <NodeViewWrapper as="span" className={CHIP_NODE_SELECTION_CLASS_NAME}>
+      <SavedSecretChip name={node.attrs.name} />
+    </NodeViewWrapper>
+  );
+}
 
 const ComposerMentionExtension = Node.create({
   name: "composer-mention",
@@ -798,6 +824,26 @@ function chipSelectionDecorations({ doc, selection }: EditorState): DecorationSe
 
 type TiptapEditor = NonNullable<ReturnType<typeof useEditor>>;
 
+declare module "@tiptap/core" {
+  interface Storage {
+    "composer-undo-grouping": { previous: ComposerChangeKind | null };
+  }
+}
+
+function resetEditorDraft(editor: TiptapEditor, content: JSONContent): void {
+  const { schema, plugins } = editor.state;
+  editor.storage["composer-undo-grouping"].previous = null;
+  editor.view.updateState(
+    EditorState.create({
+      schema,
+      plugins,
+      doc: schema.nodeFromJSON(content),
+      // Reset ProseMirror's composition bookkeeping as well as the browser's editing session.
+      storedMarks: editor.view.composing ? [] : null,
+    }),
+  );
+}
+
 const SILENT_SELECTION_META = "composerSilentSelection";
 
 function replaceSkillChips(
@@ -813,6 +859,7 @@ export function ComposerPromptEditorTiptap(props: ComposerPromptEditorProps) {
   const restoreFocusRef = useRef(false);
   const { onChange: onPromptChange } = props;
   const [selection, setSelection] = useState<{
+    draftKey: string | undefined;
     value: string;
     cursor: number;
     expandedCursor: number;
@@ -823,18 +870,20 @@ export function ComposerPromptEditorTiptap(props: ComposerPromptEditorProps) {
     expandedCursor,
     ...rest
   ) => {
-    setSelection({ value, cursor, expandedCursor });
+    setSelection({ draftKey: props.draftKey, value, cursor, expandedCursor });
     onPromptChange(value, cursor, expandedCursor, ...rest);
   };
   // Changing text mode remounts the editor. Its collapsed cursor cannot represent
   // a caret inside unknown `$name` text, so retain the exact Markdown offset here.
   return (
     <ComposerPromptEditorTiptapInner
-      key={`${props.draftKey ?? ""}:${props.literalText ? "literal" : props.richTextEnabled ? "rich" : "plain"}`}
+      key={props.literalText ? "literal" : props.richTextEnabled ? "rich" : "plain"}
       {...props}
       restoreFocusRef={restoreFocusRef}
       initialExpandedCursor={
-        selection?.value === props.value && selection.cursor === props.cursor
+        selection?.draftKey === props.draftKey &&
+        selection?.value === props.value &&
+        selection.cursor === props.cursor
           ? selection.expandedCursor
           : expandCollapsedComposerCursor(props.value, props.cursor, props.literalText)
       }
@@ -887,6 +936,7 @@ function createComposerExtensions(richText: boolean) {
     ComposerUndoGroupingExtension,
     ComposerTextDirectionExtension,
     ComposerMentionExtension,
+    ComposerSecretExtension,
     ComposerSkillExtension,
     ComposerModelExtension,
     ComposerCitationExtension,
@@ -978,6 +1028,7 @@ function ComposerPromptEditorTiptapInner(
   },
 ) {
   const {
+    draftKey,
     value,
     cursor,
     richTextEnabled,
@@ -1031,7 +1082,7 @@ function ComposerPromptEditorTiptapInner(
 
   const { environmentId } = use(ComposerContextActionsContext);
   const modelKeys = useAtomValue(modelMentionKeysAtom(environmentId ?? ""));
-  // Stable so a skills or models refresh does not rerun the controlled-value effect.
+  // Editor handlers run outside React renders and need the latest skill and model lists.
   const skillLabelFor = useStableCallback((name: string) => composerSkillMeta(skills, name));
   const isKnownModel = useStableCallback((instanceId: string, model: string) =>
     modelKeys.has(modelMentionKey(instanceId, model)),
@@ -1048,6 +1099,7 @@ function ComposerPromptEditorTiptapInner(
   const selectionRangeRef = useRef({ start: initialExpandedCursor, end: initialExpandedCursor });
   const isApplyingControlledUpdateRef = useRef(false);
   const hasAppliedControlledSelectionRef = useRef(false);
+  const appliedDraftKeyRef = useRef(draftKey);
   const citationRequestRef = useRef<ComposerCitationCommentRequest | null>(null);
   const [openCitation, setOpenCitation] = useState<OpenCitationComment | null>(null);
   const citationDraftRef = useRef<{ key: string; comment: string } | null>(null);
@@ -1135,8 +1187,10 @@ function ComposerPromptEditorTiptapInner(
   };
 
   const editorAttributes = {
+    // Two relaxed lines are a fractional height; rounded up so the composer, and the banners
+    // stacked above it, sit on whole pixels where icons and text render crisp and aligned.
     class: cn(
-      "composer-tiptap -m-1 block max-h-52 min-h-[calc(2lh+--spacing(2))] overflow-y-auto p-1 whitespace-pre-wrap wrap-break-word bg-transparent leading-relaxed text-foreground focus:outline-none",
+      "composer-tiptap -m-1 block max-h-52 min-h-[round(up,calc(2lh+--spacing(2)),1px)] overflow-y-auto p-1 whitespace-pre-wrap wrap-break-word bg-transparent leading-relaxed text-foreground focus:outline-none",
       className,
     ),
     "data-testid": "composer-editor",
@@ -1160,14 +1214,15 @@ function ComposerPromptEditorTiptapInner(
     "aria-placeholder": placeholder,
   };
 
+  const content = buildDocJson(value, (name) => composerSkillMeta(skills, name), {
+    styling: richText,
+    literalText,
+    isKnownModel: (instanceId, model) => modelKeys.has(modelMentionKey(instanceId, model)),
+  });
   const editor = useEditor(
     {
       extensions: richText ? RICH_TEXT_EXTENSIONS : PLAIN_TEXT_EXTENSIONS,
-      content: buildDocJson(value, (name) => composerSkillMeta(skills, name), {
-        styling: richText,
-        literalText,
-        isKnownModel: (instanceId, model) => modelKeys.has(modelMentionKey(instanceId, model)),
-      }),
+      content,
       editable: !disabled,
       editorProps: {
         attributes: editorAttributes,
@@ -1493,6 +1548,7 @@ function ComposerPromptEditorTiptapInner(
               : pastedText;
           const tokens = literalText ? [] : collectComposerPromptInlineTokens(`${text}\n`);
           const isChip = (token: (typeof tokens)[number] | undefined) =>
+            token?.type === "secret" ||
             token?.type === "mention" ||
             (token?.type === "skill" && skillLabelFor(token.value) !== null) ||
             (token?.type === "model" && isKnownModel(token.instanceId, token.model));
@@ -1668,7 +1724,9 @@ function ComposerPromptEditorTiptapInner(
   useLayoutEffect(() => {
     latestValueRef.current = value;
     if (!editor) return;
-    const initialSelection = !hasAppliedControlledSelectionRef.current;
+    const draftChanged = appliedDraftKeyRef.current !== draftKey;
+    const initialSelection = !hasAppliedControlledSelectionRef.current || draftChanged;
+    appliedDraftKeyRef.current = draftKey;
     hasAppliedControlledSelectionRef.current = true;
     const normalizedCursor = clampEditorCursor(value, cursor);
     const previousSnapshot = snapshotRef.current;
@@ -1699,17 +1757,23 @@ function ComposerPromptEditorTiptapInner(
 
     isApplyingControlledUpdateRef.current = true;
     const pendingCitation =
-      citationRequestRef.current?.value === value ? citationRequestRef.current : null;
-    if (previousSnapshot.value !== value) {
+      !draftChanged && citationRequestRef.current?.value === value
+        ? citationRequestRef.current
+        : null;
+    if (draftChanged) {
+      // Equal document text can retain the browser's composition range across updateState.
+      // End the native editing session before installing the next draft or restoring its caret.
+      if (isFocused) rootElement.blur();
+      citationRequestRef.current = null;
+      citationDraftRef.current = null;
+      setOpenCitation(null);
+      resetEditorDraft(editor, content);
+    } else if (previousSnapshot.value !== value) {
       saveCitationDraft(editor, previousSnapshot.value);
-      editor.commands.setContent(
-        buildDocJson(value, skillLabelFor, { styling: richText, literalText, isKnownModel }),
-        {
-          emitUpdate: false,
-        },
-      );
+      editor.commands.setContent(content, { emitUpdate: false });
     }
     selectMarkdownOffset(editor, value, normalizedExpandedCursor);
+    if (draftChanged && isFocused) editor.view.focus();
     const map = serializeEditorDoc(editor.state.doc);
     if (isFocused) scrollTiptapCaretIntoView(editor);
     // A redraw later in this commit drops the editor's scroll offset, so reveal on the next frame.
@@ -1743,14 +1807,12 @@ function ComposerPromptEditorTiptapInner(
     });
   }, [
     clampEditorCursor,
+    content,
     cursor,
+    draftKey,
     editor,
     expandEditorCursor,
     initialExpandedCursor,
-    literalText,
-    richText,
-    skillLabelFor,
-    isKnownModel,
     value,
   ]);
 
@@ -1834,6 +1896,20 @@ function ComposerPromptEditorTiptapInner(
                 snapshotRef.current.value.length,
               ),
         );
+      },
+      pasteAtCodeBlockEnd: (text) => {
+        if (!editor?.isEditable || !text) return false;
+        const { view } = editor;
+        const end = TextSelection.atEnd(view.state.doc);
+        if (!end.$from.parent.type.spec.code) return false;
+        view.focus();
+        view.dispatch(
+          markAsClipboardEdit(
+            view.state.tr.setSelection(end).insertText(text),
+            "paste",
+          ).scrollIntoView(),
+        );
+        return true;
       },
       readSelectionRange: () => {
         readSnapshot();

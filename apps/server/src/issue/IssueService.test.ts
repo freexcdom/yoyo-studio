@@ -202,6 +202,21 @@ function makeService(input: {
 }
 
 describe("IssueService", () => {
+  it.effect("detects a tracker on another project's checkout", () =>
+    Effect.gen(function* () {
+      const untracked = project({ id: "untracked" });
+      const tracked = project({ id: "tracked", repository: "acme/web" });
+      const trackers = [fakeTracker()];
+      const withoutTracker = yield* makeService({ projects: [untracked], trackers });
+      expect(yield* withoutTracker.hasProjectWithTracker).toBe(false);
+      const service = yield* makeService({ projects: [untracked, tracked], trackers });
+      expect(yield* service.hasProjectWithTracker).toBe(true);
+      expect(yield* service.projectScope(untracked.id).pipe(Effect.flip)).toMatchObject({
+        reason: "tracker-unsupported",
+      });
+    }),
+  );
+
   it.effect("places a project where its host keeps its issues", () =>
     Effect.gen(function* () {
       const azure = IssueTrackerKind.make("azure-devops");

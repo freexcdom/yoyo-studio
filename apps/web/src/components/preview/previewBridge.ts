@@ -19,6 +19,10 @@ export const previewBridge = nativePreviewBridge
       ...nativePreviewBridge,
       captureScreenshot: async (tabId: string) =>
         unwrapPreviewCaptureResult(await nativePreviewBridge.captureScreenshot(tabId)),
+      captureFrame: nativePreviewBridge.captureFrame
+        ? async (tabId: string) =>
+            unwrapPreviewCaptureResult(await nativePreviewBridge.captureFrame!(tabId))
+        : undefined,
       recording: {
         ...nativePreviewBridge.recording,
         startScreencast: async (tabId: string) =>

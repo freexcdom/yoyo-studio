@@ -7,11 +7,16 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import { FetchHttpClient, HttpBody, HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -31,6 +36,7 @@ import {
 import type { AcpSessionModeState } from "@t3tools/provider-acp/server/runtimeModel";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 import packageJson from "../../../package.json" with { type: "json" };
+import { isAntigravityPluginLoaded } from "../Drivers/AntigravitySkills.ts";
 import { normalizeAntigravitySessionUpdate } from "./AntigravityProtocol.ts";
 
 export interface AntigravityAcpRuntimeInput extends Omit<
@@ -56,10 +62,12 @@ export interface AntigravityAcpRuntimeInput extends Omit<
   /** Conversational sessions only; helpers and probes leave the system prompt untouched. */
   readonly sessionSystemPromptAppend?: string;
   readonly authMethod?: AntigravityAuthMethod;
+  /** Servers the profile's own config already loads; agy keeps a session copy as `<name>_<hash>`. */
+  readonly profileMcpNames?: ReadonlyArray<string>;
 }
 
 function parseAntigravityVersion(version: string | null | undefined) {
-  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version?.trim() ?? "");
+  const match = /^(?:v|agy_acp_server_)?(\d+)\.(\d+)\.(\d+)/.exec(version?.trim() ?? "");
   return match === null ? undefined : [Number(match[1]), Number(match[2]), Number(match[3])];
 }
 
@@ -72,7 +80,7 @@ function compareVersions(left: ReadonlyArray<number>, right: ReadonlyArray<numbe
 }
 
 // `agy acp` 1.5.1 offers every model to every ACP client; older runtimes allowlist editors.
-const OPEN_MODEL_ACCESS_RELEASE = [1, 5, 1] as const;
+export const OPEN_MODEL_ACCESS_RELEASE = [1, 5, 1] as const;
 // `agy acp` 1.5.0 steers a running turn with the next prompt; the 1.4 harness queues it.
 const PROMPT_STEERING_RELEASE = [1, 5, 0] as const;
 
@@ -81,6 +89,12 @@ export const antigravitySteersWithPrompt = (
 ) => {
   const parsed = parseAntigravityVersion(initializeResult.agentInfo?.version);
   return parsed !== undefined && compareVersions(parsed, PROMPT_STEERING_RELEASE) >= 0;
+};
+
+/** Whether a runtime that reported its version serves T3 Code, not only allowlisted editors. */
+export const antigravityServesT3Code = (version: string) => {
+  const parsed = parseAntigravityVersion(version);
+  return parsed === undefined || compareVersions(parsed, OPEN_MODEL_ACCESS_RELEASE) >= 0;
 };
 
 export const antigravityAppendsSystemPrompt = (
@@ -103,14 +117,6 @@ export function antigravitySessionMeta(
     : undefined;
 }
 
-/** Older releases offer non-Gemini models only to allowlisted clients such as Zed. */
-export function antigravityClientInfo(version: string | null | undefined) {
-  const parsed = parseAntigravityVersion(version);
-  return parsed !== undefined && compareVersions(parsed, OPEN_MODEL_ACCESS_RELEASE) >= 0
-    ? { name: "t3-code", title: "T3 Code", version: packageJson.version }
-    : { name: "zed", version: "0.0.0" };
-}
-
 export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(function* (
   input: AntigravityAcpRuntimeInput,
 ): Effect.fn.Return<
@@ -118,14 +124,31 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
   EffectAcpErrors.AcpError,
   SecureRandom.SecureRandom | Scope.Scope
 > {
+  const profileMcpNames = new Set(input.profileMcpNames);
+  const withoutProfileMcp = <Options extends AcpSessionRuntime.AcpSessionActivationOptions>(
+    options: Options,
+  ): Options => {
+    const filter = (servers: ReadonlyArray<EffectAcpSchema.McpServer> | undefined) =>
+      servers?.filter((server) => !("name" in server && profileMcpNames.has(String(server.name))));
+    return {
+      ...options,
+      ...(options.mcpServers === undefined ? {} : { mcpServers: filter(options.mcpServers) }),
+      ...(options.acpMcpServers === undefined
+        ? {}
+        : { acpMcpServers: filter(options.acpMcpServers) }),
+      ...(options.httpMcpServers === undefined
+        ? {}
+        : { httpMcpServers: filter(options.httpMcpServers) }),
+    };
+  };
   const context = yield* Layer.build(
     AcpSessionRuntime.layer({
-      ...input,
+      ...withoutProfileMcp(input),
       authMethodId: input.authMethod ?? "oauth-personal",
       authenticateEagerly: true,
       resumeMethod: "resume",
       cancelBehavior: "wait-for-prompt",
-      clientInfo: antigravityClientInfo(input.runtimeVersion),
+      clientInfo: { name: "t3-code", title: "T3 Code", version: packageJson.version },
       sessionMeta: (initializeResult) =>
         antigravitySessionMeta(initializeResult, input.sessionSystemPromptAppend),
       clientCapabilities: {
@@ -150,7 +173,19 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
       ),
     ),
   );
-  return yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(Effect.provide(context));
+  const runtime = yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
+    Effect.provide(context),
+  );
+  if (profileMcpNames.size === 0) return runtime;
+  return {
+    ...runtime,
+    loadSession: (sessionId, options) =>
+      runtime.loadSession(sessionId, options && withoutProfileMcp(options)),
+    resumeSession: (sessionId, options) =>
+      runtime.resumeSession(sessionId, options && withoutProfileMcp(options)),
+    forkSession: (sessionId, options, meta) =>
+      runtime.forkSession(sessionId, options && withoutProfileMcp(options), meta),
+  };
 });
 
 export function antigravityPermissionMode(runtimeMode: RuntimeMode): string {
@@ -543,3 +578,165 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
   }
   return blocks;
 });
+
+const decodeAntigravityMcpConfig = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      mcpServers: Schema.optional(
+        Schema.Record(
+          Schema.String,
+          Schema.Struct({
+            disabled: Schema.optional(Schema.Boolean),
+          }),
+        ),
+      ),
+    }),
+  ),
+);
+
+const decodeAntigravityPluginPreferences = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      plugins: Schema.optional(
+        Schema.Record(
+          Schema.String,
+          Schema.Struct({
+            enabled: Schema.optional(Schema.Boolean),
+          }),
+        ),
+      ),
+    }),
+  ),
+);
+
+const readEnabledMcpNames = Effect.fn("readEnabledMcpNames")(function* (configFile: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const config = yield* fs.readFileString(configFile).pipe(
+    Effect.map((text) => text.replace(/^\uFEFF/, "")),
+    Effect.flatMap(decodeAntigravityMcpConfig),
+    Effect.option,
+  );
+  if (Option.isNone(config) || config.value.mcpServers === undefined) return [];
+  return Object.entries(config.value.mcpServers)
+    .flatMap(([name, server]) => (server.disabled === true ? [] : [name]))
+    .toSorted();
+});
+
+export const readAntigravityProfileMcpNames = Effect.fn("readAntigravityProfileMcpNames")(
+  function* (profileDirectory: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const names = [
+      ...(yield* readEnabledMcpNames(path.join(profileDirectory, "config", "mcp_config.json"))),
+    ];
+    const pluginsDirectory = path.join(profileDirectory, "config", "plugins");
+    const plugins = yield* fs.readDirectory(pluginsDirectory).pipe(Effect.option);
+    if (Option.isNone(plugins) || plugins.value.length === 0) return names;
+    const preferences = yield* fs
+      .readFileString(path.join(profileDirectory, "config", "config.json"))
+      .pipe(
+        Effect.map((text) => text.replace(/^\uFEFF/, "")),
+        Effect.flatMap(decodeAntigravityPluginPreferences),
+        Effect.option,
+      );
+    const pluginPreferences = Option.isSome(preferences) ? preferences.value.plugins : undefined;
+    for (const plugin of plugins.value.toSorted()) {
+      const pluginDirectory = path.join(pluginsDirectory, plugin);
+      if (
+        !(yield* isAntigravityPluginLoaded(pluginDirectory, pluginPreferences?.[plugin]?.enabled))
+      ) {
+        continue;
+      }
+      // agy reports a plugin's server as `<plugin>_<server>` in GetMcpServerStates.
+      const pluginNames = yield* readEnabledMcpNames(path.join(pluginDirectory, "mcp_config.json"));
+      names.push(...pluginNames.map((name) => `${plugin}_${name}`));
+    }
+    return names;
+  },
+);
+
+const AntigravityMcpStates = Schema.Struct({
+  states: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        spec: Schema.Struct({ serverName: Schema.String }),
+        status: Schema.String,
+      }),
+    ),
+  ),
+});
+
+const terminalProfileMcpStatuses = new Set([
+  "MCP_SERVER_STATUS_READY",
+  "MCP_SERVER_STATUS_ERROR",
+  "MCP_SERVER_STATUS_DISABLED_BY_ADMIN",
+]);
+
+type AntigravityProfileMcpWaitOutcome = "ready" | "timed_out";
+
+// agy registers profile MCP tools asynchronously. The language server in this process knows
+// which servers have settled; the shared schema cache belongs to the whole profile.
+export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravityProfileMcpServers")(
+  function* (
+    profileDirectory: string,
+    logFile: string,
+    options?: {
+      readonly pollInterval?: Duration.Input;
+      readonly timeout?: Duration.Input;
+    },
+  ): Effect.fn.Return<AntigravityProfileMcpWaitOutcome, never, FileSystem.FileSystem | Path.Path> {
+    const fs = yield* FileSystem.FileSystem;
+    const names = yield* readAntigravityProfileMcpNames(profileDirectory);
+    if (names.length === 0) return "ready";
+
+    const readLanguageServerPort = fs.readFileString(logFile).pipe(
+      Effect.map((content) => {
+        const port = Number(
+          /^I.* server\.go:\d+\] Language server listening on random port at (\d+) for HTTP\r?$/m.exec(
+            content,
+          )?.[1],
+        );
+        return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : undefined;
+      }),
+      Effect.orElseSucceed(() => undefined),
+    );
+
+    const checkOnce = Effect.gen(function* () {
+      const port = yield* readLanguageServerPort;
+      // Missing log file or port line not yet flushed is transient; keep polling until timeout.
+      if (port === undefined) return false;
+      return yield* HttpClient.post(
+        `http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/GetMcpServerStates`,
+        {
+          headers: { "Connect-Protocol-Version": "1" },
+          body: HttpBody.text("{}", "application/json"),
+        },
+      ).pipe(
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+        Effect.flatMap(HttpClientResponse.schemaBodyJson(AntigravityMcpStates)),
+        Effect.map(({ states = [] }) => {
+          const complete = new Set(
+            states
+              .filter(({ status }) => terminalProfileMcpStatuses.has(status))
+              .map(({ spec }) => spec.serverName),
+          );
+          return names.every((name) => complete.has(name));
+        }),
+        // Connection refused, HTTP 5xx (e.g. 503), and truncated/invalid JSON are transient.
+        Effect.orElseSucceed(() => false),
+      );
+    });
+
+    const outcome = yield* checkOnce.pipe(
+      Effect.repeat({
+        schedule: Schedule.spaced(options?.pollInterval ?? "250 millis"),
+        while: (ready) => !ready,
+      }),
+      Effect.timeoutOption(options?.timeout ?? "10 seconds"),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+      Effect.provide(FetchHttpClient.layer),
+    );
+    return Option.isSome(outcome) && outcome.value ? "ready" : "timed_out";
+  },
+);

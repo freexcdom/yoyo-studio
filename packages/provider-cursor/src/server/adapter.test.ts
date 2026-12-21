@@ -38,6 +38,7 @@ import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { buildComputeModeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
@@ -4022,6 +4023,92 @@ const runCursorTaskTurn = Effect.fnUntraced(function* (
   assert.isDefined(childThreadId);
   return { events, childThreadId };
 });
+
+it.effect("strips injected computeMode blocks when reading Cursor native snapshots", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const workspace = yield* fileSystem.makeTempDirectoryScoped({
+      prefix: "cursor-compute-mode-strip-",
+    });
+    const instanceId = ProviderInstanceId.make("cursor");
+    const threadId = ThreadId.make("cursor-compute-mode-strip-thread");
+    const modelSelection = { instanceId, model: "composer-2.5" };
+    const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      cwd: workspace,
+    });
+    const injected = buildComputeModeInstructions("codex_only");
+    const adapter = yield* makeCursorAdapterV2({
+      instanceId,
+      environment: { HOME: workspace },
+    }).pipe(
+      Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+        assertComplete: Effect.void,
+        open: () =>
+          Effect.succeed({
+            agentId: "native-cursor-cm",
+            listMessages: Effect.succeed([
+              {
+                uuid: "cursor-u-1",
+                agent_id: "native-cursor-cm",
+                type: "user" as const,
+                message: {
+                  role: "user" as const,
+                  content: [{ type: "text" as const, text: `修一下流程卡\n\n${injected}` }],
+                },
+              },
+              {
+                uuid: "cursor-u-2",
+                agent_id: "native-cursor-cm",
+                type: "user" as const,
+                message: {
+                  role: "user" as const,
+                  content: [{ type: "text" as const, text: injected }],
+                },
+              },
+              {
+                uuid: "cursor-a-1",
+                agent_id: "native-cursor-cm",
+                type: "assistant" as const,
+                message: {
+                  role: "assistant" as const,
+                  content: [{ type: "text" as const, text: "已修复。" }],
+                },
+              },
+            ]),
+            close: Effect.void,
+            send: () => Effect.die("unused"),
+          }),
+      }),
+      Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+    );
+    const session = yield* adapter.openSession({
+      threadId,
+      providerSessionId: ProviderSessionId.make("cursor-cm-session"),
+      modelSelection,
+      runtimePolicy,
+    });
+    const providerThread = yield* session.ensureThread({
+      threadId,
+      modelSelection,
+      runtimePolicy,
+    });
+    const snapshot = yield* session.readThreadSnapshot({ providerThread });
+    assert.deepEqual(
+      snapshot.messages.map((message) => ({ role: message.role, text: message.text })),
+      [
+        { role: "user", text: "修一下流程卡" },
+        { role: "assistant", text: "已修复。" },
+      ],
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+    ),
+  ),
+);
 
 const scopedProcessEnv = (values: Record<string, string>) =>
   Effect.acquireRelease(

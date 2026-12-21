@@ -1,5 +1,6 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's File.Info has no ctime, which the cache fingerprint needs.
+// @effect-diagnostics nodeBuiltinImport:off -- Effect's File.Info has no ctime, and SQLite immutable URI needs pathToFileURL.
 import * as NodeFSP from "node:fs/promises";
+import * as NodeURL from "node:url";
 import { pipe } from "effect/Function";
 
 import type { UsageRecord } from "@t3tools/provider-core/server/usage";
@@ -7,6 +8,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -126,13 +128,14 @@ const MODEL_IDS: Record<number, string> = {
   1417: "gemini-4-argon",
   1418: "gemini-4-argon",
   1419: "gemini-4-argon",
+  1532: "gemini-4-neon",
   1537: "gemini-pro-orchestrator-neon",
 };
 
 // Effort and routing variants share the base model's price.
 export const antigravityRateModel = (model: string) => {
   const base = model.replace(
-    /-(?:extra-low|low|medium|high|tiered|control|thinking|agent|orchestrator)$/,
+    /(?:-(?:extra-low|low|medium|high|tiered|control|thinking|agent|orchestrator))+$/,
     "",
   );
   return /^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/.test(model)
@@ -178,7 +181,18 @@ function isConcreteModel(model: string): boolean {
 
 function rememberModel(models: Map<number, string | null>, id: number, model: string | null) {
   const previous = models.get(id);
-  models.set(id, previous === undefined || previous === model ? model : null);
+  if (previous === undefined || previous === model) {
+    models.set(id, model);
+    return;
+  }
+  if (previous !== null && model !== null) {
+    const previousBase = antigravityRateModel(previous);
+    if (previousBase === antigravityRateModel(model)) {
+      models.set(id, previousBase);
+      return;
+    }
+  }
+  models.set(id, null);
 }
 
 interface Metadata {
@@ -254,7 +268,7 @@ const readDatabase = Effect.fn("readDatabase")(function* (
       try: evaluate,
       catch: (cause) => new AntigravityDatabaseDecodeError({ path, cause }),
     });
-  yield* sql.unsafe("PRAGMA busy_timeout = 100");
+  yield* sql.unsafe("PRAGMA busy_timeout = 1000");
   return yield* Effect.gen(function* () {
     const tables = new Set(
       (yield* sql.unsafe<{ readonly name: unknown }>(
@@ -418,6 +432,11 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
   conversationsDirectories: string | readonly string[],
   sinceMs: number,
   cache?: Map<string, CachedDatabase>,
+  statFile: (file: string) => Promise<{
+    readonly size: number;
+    readonly mtimeMs: number;
+    readonly ctimeMs: number;
+  }> = NodeFSP.stat,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
@@ -501,20 +520,46 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     visited.add(canonical);
     const fingerprintOf = (file: string) =>
       Effect.tryPromise({
-        try: () => NodeFSP.stat(file),
+        try: () => statFile(file),
         catch: (cause) => new AntigravityDatabaseDecodeError({ path: file, cause }),
       }).pipe(
         Effect.map((stat) => ({ stat, part: `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` })),
       );
-    const { stat, part } = yield* fingerprintOf(path);
-    const wal = yield* fingerprintOf(`${path}-wal`).pipe(Effect.option);
-    const fingerprint = `${part}/${wal._tag === "Some" ? wal.value.part : "-"}`;
+    const readPairFingerprint = Effect.fnUntraced(function* () {
+      const main = yield* fingerprintOf(path);
+      const wal = yield* fingerprintOf(`${path}-wal`).pipe(Effect.option);
+      // A 0-byte WAL holds no commits (e.g. left by a read-only open), so match a missing one.
+      const walPart = wal._tag === "Some" && wal.value.stat.size > 0 ? wal.value.part : "-";
+      return {
+        stat: main.stat,
+        wal,
+        fingerprint: `${main.part}/${walPart}`,
+      };
+    });
+    const before = yield* readPairFingerprint();
+    const shm = yield* fingerprintOf(`${path}-shm`).pipe(Effect.option);
     const cached = cache?.get(canonical);
-    if (cached?.fingerprint === fingerprint) return cached.data;
-    const data = yield* readDatabase(path, pathService.basename(path, ".db"), stat.mtimeMs).pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: path, readonly: true })),
-    );
-    cache?.set(canonical, { fingerprint, data });
+    if (cached?.fingerprint === before.fingerprint) return cached.data;
+    // Closed WAL databases with no sidecar files can open immutably so SQLite never creates 0-byte -wal/-shm files on disk.
+    const filename =
+      before.wal._tag === "None" && shm._tag === "None"
+        ? `${NodeURL.pathToFileURL(path).href}?mode=ro&immutable=1`
+        : path;
+    const data = yield* readDatabase(
+      path,
+      pathService.basename(path, ".db"),
+      before.stat.mtimeMs,
+    ).pipe(Effect.provide(NodeSqliteClient.layer({ filename, readonly: true })));
+    const after = yield* readPairFingerprint().pipe(Effect.option);
+    if (Option.isSome(after) && after.value.fingerprint === before.fingerprint) {
+      cache?.set(canonical, {
+        fingerprint: before.fingerprint,
+        data,
+      });
+    } else {
+      // Mid-read WAL/DB mutation invalidates the snapshot; never stamp old rows with a newer fingerprint.
+      cache?.delete(canonical);
+    }
     return data;
   });
   const walk = Effect.fn("antigravityUsageReader.walk")(function* (

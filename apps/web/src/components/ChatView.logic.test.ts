@@ -1,3 +1,5 @@
+import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
+import { applyReplyStyleInstruction } from "@t3tools/shared/replyStyle";
 import { rewindToMessage } from "./chat/chatViewSend";
 import * as session from "../state/session";
 import {
@@ -21,6 +23,7 @@ import {
 } from "./ChatView.logic";
 import {
   isThreadEnvironmentLocked,
+  formatOutgoingPrompt,
   recallCheckoutIsRepo,
   rememberCheckoutIsRepo,
   resolveThreadErrorBanner,
@@ -1750,5 +1753,37 @@ describe("resolveThreadErrorBanner", () => {
     },
   ])("$name", ({ input, expected }) => {
     expect(resolveThreadErrorBanner(input)).toEqual(expected);
+  });
+});
+
+describe("formatOutgoingPrompt with replyStyleMode", () => {
+  it("preserves user-pasted canonical reply-style envelopes across standard, plain, and boss modes", () => {
+    const literalCanonical = applyReplyStyleInstruction("hello", "plain");
+
+    const standardSent = formatOutgoingPrompt({
+      provider: ProviderDriverKind.make("codex"),
+      model: "gpt-6.2-sol",
+      models: [],
+      effort: null,
+      text: literalCanonical,
+      replyStyleMode: "standard",
+    });
+    expect(resolveUserMessagePresentation({ role: "user", text: standardSent }).text).toBe(
+      literalCanonical,
+    );
+
+    const bossSent = formatOutgoingPrompt({
+      provider: ProviderDriverKind.make("codex"),
+      model: "gpt-6.2-sol",
+      models: [],
+      effort: null,
+      text: literalCanonical,
+      replyStyleMode: "boss",
+    });
+    // The user's pasted plain envelope must NOT be stripped before sending in boss mode.
+    expect(bossSent.startsWith(`${literalCanonical}\n\n<t3_reply_style mode="boss">`)).toBe(true);
+    expect(resolveUserMessagePresentation({ role: "user", text: bossSent }).text).toBe(
+      literalCanonical,
+    );
   });
 });

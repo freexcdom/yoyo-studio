@@ -187,7 +187,12 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
   }
   if (selected.includes("legacy")) {
     // Only pre-0.1.0 servers use this file; removal refuses while they hold it open.
-    yield* maintenance.removeLegacyDatabase(databasePath);
+    yield* maintenance.removeLegacyDatabase(
+      databasePath,
+      status.legacyDatabaseTarget === undefined
+        ? undefined
+        : { expectedLegacyTarget: status.legacyDatabaseTarget },
+    );
     yield* Console.log("\nDeleted the database from before 0.1.0.");
   }
 });

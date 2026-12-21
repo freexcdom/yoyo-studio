@@ -267,3 +267,127 @@ it.each(["cancelled", "expired"] as const)(
     expect(getPreparingComposerImages(keys[3]!).map(({ id }) => id)).toEqual(["stay"]);
   },
 );
+
+it("restores selected options and attachment drafts when a resolved request is reopened", () => {
+  const revoke = vi.spyOn(URL, "revokeObjectURL");
+  const store = useComposerDraftStore.getState();
+  const reopenedId = RuntimeRequestId.make("reopened-request");
+  const draftKey = userInputDraftKey(environmentId, threadId, reopenedId);
+  const questionDraft = questionAttachmentDraftId(environmentId, threadId, reopenedId, "q1");
+  const photo = {
+    type: "image" as const,
+    id: "reopen-photo",
+    name: "screen.png",
+    mimeType: "image/png",
+    sizeBytes: 5,
+    previewUrl: "blob:reopen-photo",
+    file: new File(["image"], "screen.png", { type: "image/png" }),
+  };
+  const savedPhoto = {
+    id: "reopen-photo",
+    name: "screen.png",
+    mimeType: "image/png",
+    sizeBytes: 5,
+    dataUrl: "data:image/png;base64,aW1hZ2U=",
+  };
+  store.addImages(questionDraft, [photo]);
+  void store.syncPersistedAttachments(questionDraft, [savedPhoto]);
+  usePendingUserInputAnswers.setState({
+    [draftKey]: {
+      q1: { selectedOptionValues: ["Docker/Compose"] },
+    },
+  });
+
+  const announce = makeThreadRequestsResolvedAnnouncer(environmentId, threadId);
+  announce([{ id: reopenedId, status: "pending" }]);
+  announce([{ id: reopenedId, status: "resolved" }]);
+
+  expect(usePendingUserInputAnswers.getState()[draftKey]).toBeUndefined();
+  expect(store.getComposerDraft(questionDraft)).toBeNull();
+  expect(release).not.toHaveBeenCalledWith([photo]);
+  expect(revoke).not.toHaveBeenCalledWith(photo.previewUrl);
+
+  announce([{ id: reopenedId, status: "pending" }]);
+
+  expect(usePendingUserInputAnswers.getState()[draftKey]).toEqual({
+    q1: { selectedOptionValues: ["Docker/Compose"] },
+  });
+  expect(store.getComposerDraft(questionDraft)).toMatchObject({
+    images: [expect.objectContaining({ id: "reopen-photo", previewUrl: "blob:reopen-photo" })],
+    persistedAttachments: [savedPhoto],
+  });
+
+  // Also works across a fresh detail subscription (resubscribe after navigating away)
+  // and releases stashed attachments immediately if a resolved request is subsequently cancelled.
+  const resubscribedId = RuntimeRequestId.make("resubscribed-request");
+  const resubKey = userInputDraftKey(environmentId, threadId, resubscribedId);
+  const resubDraft = questionAttachmentDraftId(environmentId, threadId, resubscribedId, "q1");
+  const resubPhoto = {
+    type: "image" as const,
+    id: "resub-photo",
+    name: "resub.png",
+    mimeType: "image/png",
+    sizeBytes: 5,
+    previewUrl: "blob:resub-photo",
+    file: new File(["image"], "resub.png", { type: "image/png" }),
+  };
+  store.addImages(resubDraft, [resubPhoto]);
+  usePendingUserInputAnswers.setState({
+    [resubKey]: { q1: { selectedOptionValues: ["Docker/Compose"] } },
+  });
+  const firstSubscription = makeThreadRequestsResolvedAnnouncer(environmentId, threadId);
+  firstSubscription([{ id: resubscribedId, status: "pending" }]);
+  firstSubscription([{ id: resubscribedId, status: "resolved" }]);
+  expect(usePendingUserInputAnswers.getState()[resubKey]).toBeUndefined();
+  expect(store.getComposerDraft(resubDraft)).toBeNull();
+
+  const secondSubscription = makeThreadRequestsResolvedAnnouncer(environmentId, threadId);
+  secondSubscription([{ id: resubscribedId, status: "pending" }]);
+  expect(usePendingUserInputAnswers.getState()[resubKey]).toEqual({
+    q1: { selectedOptionValues: ["Docker/Compose"] },
+  });
+  expect(store.getComposerDraft(resubDraft)?.images).toEqual([
+    expect.objectContaining({ id: "resub-photo" }),
+  ]);
+
+  // pending -> resolved -> cancelled releases stashed attachments immediately.
+  secondSubscription([{ id: resubscribedId, status: "resolved" }]);
+  expect(release).not.toHaveBeenCalledWith([resubPhoto]);
+  secondSubscription([{ id: resubscribedId, status: "cancelled" }]);
+  expect(release).toHaveBeenCalledWith([resubPhoto]);
+  expect(revoke).toHaveBeenCalledWith(resubPhoto.previewUrl);
+
+  // If the first subscription closed while pending and the new subscription's very first
+  // snapshot already shows `resolved`, drafts are still stashed and restored on reopen.
+  const missedResolvedId = RuntimeRequestId.make("missed-resolved-request");
+  const missedKey = userInputDraftKey(environmentId, threadId, missedResolvedId);
+  const missedDraft = questionAttachmentDraftId(environmentId, threadId, missedResolvedId, "q1");
+  const missedPhoto = {
+    type: "image" as const,
+    id: "missed-photo",
+    name: "missed.png",
+    mimeType: "image/png",
+    sizeBytes: 5,
+    previewUrl: "blob:missed-photo",
+    file: new File(["image"], "missed.png", { type: "image/png" }),
+  };
+  store.addImages(missedDraft, [missedPhoto]);
+  usePendingUserInputAnswers.setState({
+    [missedKey]: { q1: { selectedOptionValues: ["Docker/Compose"] } },
+  });
+  const freshSubscription = makeThreadRequestsResolvedAnnouncer(environmentId, threadId);
+  freshSubscription([{ id: missedResolvedId, status: "resolved" }]);
+  expect(usePendingUserInputAnswers.getState()[missedKey]).toBeUndefined();
+  expect(store.getComposerDraft(missedDraft)).toBeNull();
+  expect(release).not.toHaveBeenCalledWith([missedPhoto]);
+  expect(revoke).not.toHaveBeenCalledWith(missedPhoto.previewUrl);
+
+  freshSubscription([{ id: missedResolvedId, status: "pending" }]);
+  expect(usePendingUserInputAnswers.getState()[missedKey]).toEqual({
+    q1: { selectedOptionValues: ["Docker/Compose"] },
+  });
+  expect(store.getComposerDraft(missedDraft)?.images).toEqual([
+    expect.objectContaining({ id: "missed-photo" }),
+  ]);
+  revoke.mockRestore();
+});

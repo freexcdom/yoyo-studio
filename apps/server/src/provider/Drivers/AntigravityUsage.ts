@@ -1,4 +1,8 @@
-import { type AntigravitySettings, UsageReadError } from "@t3tools/contracts";
+import {
+  type AntigravitySettings,
+  type ProviderInstanceId,
+  UsageReadError,
+} from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type {
@@ -27,6 +31,12 @@ export class AntigravityUsage extends Context.Service<
     readonly scan: (input: {
       readonly instances: ReadonlyArray<ProviderUsageInstance<AntigravitySettings>>;
       readonly windowStartMs: number;
+      /**
+       * When true, reads populate an isolated copy-on-write staging cache and attach `commitCache`
+       * to the returned scans so callers merge into the shared DB cache only after re-validating
+       * `usageAccess`.
+       */
+      readonly deferCacheCommit?: boolean;
     }) => Effect.Effect<ReadonlyArray<ProviderUsageScan>, UsageReadError>;
   }
 >()("t3/provider/Drivers/AntigravityUsage") {}
@@ -62,29 +72,32 @@ const make = Effect.gen(function* () {
     return [...canonical];
   });
 
+  const profileDirectory = (instanceId: ProviderInstanceId) =>
+    resolveAntigravityInstanceDirectories(host.paths.stateDir, instanceId).pipe(
+      Effect.map((directories) => directories.profile),
+      Effect.provideService(Digest.Digest, digest),
+      Effect.provideService(Path.Path, path),
+      Effect.mapError(
+        (cause) =>
+          new UsageReadError({
+            reason: "scanFailed",
+            detail: "Antigravity profile directory could not be resolved.",
+            cause,
+          }),
+      ),
+    );
+
   const scan: AntigravityUsage["Service"]["scan"] = Effect.fn("AntigravityUsage.scan")(function* ({
     instances,
     windowStartMs,
+    deferCacheCommit = false,
   }) {
+    // Strict allowlist: scan only the authorized instances' own data roots and T3-managed profiles.
+    if (instances.length === 0) return [];
     const roots: Array<string> = [];
     for (const instance of instances) roots.push(...(yield* dataRoots(instance.environment)));
     for (const { instanceId } of instances) {
-      const directories = yield* resolveAntigravityInstanceDirectories(
-        host.paths.stateDir,
-        instanceId,
-      ).pipe(
-        Effect.provideService(Digest.Digest, digest),
-        Effect.provideService(Path.Path, path),
-        Effect.mapError(
-          (cause) =>
-            new UsageReadError({
-              reason: "scanFailed",
-              detail: "Antigravity profile directory could not be resolved.",
-              cause,
-            }),
-        ),
-      );
-      roots.push(path.join(directories.profile, "antigravity-acp"));
+      roots.push(path.join(yield* profileDirectory(instanceId), "antigravity-acp"));
     }
     const conversationDirs = new Set<string>();
     for (const root of roots) {
@@ -97,10 +110,37 @@ const make = Effect.gen(function* () {
         : resolvedRoot;
       conversationDirs.add(yield* fileSystem.realPath(dir).pipe(Effect.orElseSucceed(() => dir)));
     }
-    const result = yield* readAntigravityUsage([...conversationDirs], windowStartMs, cache).pipe(
+    // Stage reads into a copy-on-write map so mid-scan revocation never mutates the shared cache.
+    const stagedCache = new Map(cache);
+    const result = yield* readAntigravityUsage(
+      [...conversationDirs],
+      windowStartMs,
+      stagedCache,
+    ).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );
+    const dirsList = [...conversationDirs];
+    const isUnderScannedDirs = (filePath: string) =>
+      dirsList.some((dir) => filePath === dir || filePath.startsWith(`${dir}${path.sep}`));
+    let committed = false;
+    const commitCache = () => {
+      if (committed) return;
+      committed = true;
+      for (const [key, entry] of stagedCache) {
+        if (isUnderScannedDirs(key)) {
+          cache.set(key, entry);
+        }
+      }
+      for (const key of cache.keys()) {
+        if (isUnderScannedDirs(key) && !stagedCache.has(key)) {
+          cache.delete(key);
+        }
+      }
+    };
+    if (!deferCacheCommit) {
+      commitCache();
+    }
     const scanned: ProviderUsageScan[] = [];
     for (const dir of conversationDirs) {
       const exists = yield* fileSystem
@@ -114,6 +154,7 @@ const make = Effect.gen(function* () {
         files: !exists && !failed ? null : result.files.filter((file) => file.root === dir),
         status: failed ? "partial" : "ok",
         ...(failed ? { message: "Some Antigravity history could not be read." } : {}),
+        ...(deferCacheCommit ? { commitCache } : {}),
       });
     }
     return scanned;
@@ -129,5 +170,7 @@ export const antigravityUsageReader: ProviderUsageReader<AntigravitySettings, An
   provider: "antigravity",
   rateModel: antigravityRateModel,
   scan: ({ instances, windowStartMs }) =>
-    AntigravityUsage.pipe(Effect.flatMap((usage) => usage.scan({ instances, windowStartMs }))),
+    AntigravityUsage.pipe(
+      Effect.flatMap((usage) => usage.scan({ instances, windowStartMs, deferCacheCommit: true })),
+    ),
 };

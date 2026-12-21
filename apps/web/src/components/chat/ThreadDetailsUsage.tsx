@@ -1,9 +1,12 @@
-import type {
-  ProviderInstanceId,
-  ServerProvider,
-  ServerProviderUsageLimits,
-  ServerProviderUsageWindow,
-  UsageLimitSourceSnapshots,
+import {
+  AuthProvidersManageScope,
+  type EnvironmentId,
+  type ProviderInstanceId,
+  type ServerProvider,
+  type ServerProviderCreditBalance,
+  type ServerProviderUsageLimits,
+  type ServerProviderUsageWindow,
+  type UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
 import {
   type LimitPace,
@@ -15,18 +18,27 @@ import {
 import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
 import { msg, useGT, useLocale, useMessages } from "gt-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { useEnvironmentScope } from "../../state/session";
 import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
+import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { UsageAccessDialog } from "../usage/UsageAccessDialog";
+import { useUsageCreditValue } from "../usage/UsageCredits";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
-import { nextPoolReset, poolSources, resolveThreadDetailsLimits } from "./ThreadDetailsUsage.logic";
+import {
+  nextPoolReset,
+  poolSources,
+  resolveThreadDetailsCredits,
+  resolveThreadDetailsLimits,
+} from "./ThreadDetailsUsage.logic";
 
 const PACE_LABEL: Record<LimitPace, string> = {
   ahead: msg("Ahead of pace"),
@@ -52,16 +64,18 @@ function limitTone(left: number): UsageTone {
 
 /** The selected provider's limit windows. Each row reads as room left and opens the usage page. */
 export function ThreadDetailsUsage({
+  environmentId,
   providerInstanceId,
   model,
   providers,
   sources,
-}: Omit<ThreadDetailsUsageInput, "contextWindow">) {
+}: Omit<ThreadDetailsUsageInput, "contextWindow"> & { readonly environmentId: EnvironmentId }) {
   const gt = useGT();
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
   const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
-  if (!resolved) return null;
+  const creditAccounts = resolveThreadDetailsCredits(providerInstanceId, providers);
+  if (!resolved && creditAccounts.length === 0) return null;
 
   return (
     <ThreadDetailsSection
@@ -70,13 +84,46 @@ export function ThreadDetailsUsage({
       showHeading={false}
     >
       <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
-        {resolved.kind === "pool" ? (
+        {resolved?.kind === "pool" ? (
           resolved.windows.map((window) => <PoolRow key={window.id} window={window} now={now} />)
-        ) : (
-          <InstanceRows limits={resolved.limits} now={now} />
-        )}
+        ) : resolved?.kind === "instance" ? (
+          resolved.limits.needsUsageAccess && providerInstanceId !== null ? (
+            <UsageAccessRow
+              environmentId={environmentId}
+              instanceId={providerInstanceId}
+              providers={providers}
+            />
+          ) : (
+            <InstanceRows limits={resolved.limits} now={now} />
+          )
+        ) : null}
+        {creditAccounts.map(({ instanceId, credits, own }) => (
+          <CreditsRow key={instanceId} credits={credits} own={own} />
+        ))}
       </div>
     </ThreadDetailsSection>
+  );
+}
+
+function CreditsRow({
+  credits,
+  own,
+}: {
+  readonly credits: ServerProviderCreditBalance | undefined;
+  readonly own: boolean;
+}) {
+  const gt = useGT();
+  const value = useUsageCreditValue(credits);
+  if (value === null) return null;
+  return (
+    <UsageRow
+      label={own ? gt("Remaining credits") : gt("ChatGPT credits")}
+      fill={null}
+      tone={null}
+      value={value}
+      tooltip={<span className="text-foreground">{value}</span>}
+      opensUsage
+    />
   );
 }
 
@@ -105,6 +152,54 @@ function InstanceRows({
   return limits.windows.map((window) => <LimitRow key={window.id} window={window} now={now} />);
 }
 
+/** Limits that need T3 to read the agent's sign-in, which the user has not allowed yet. */
+function UsageAccessRow({
+  environmentId,
+  instanceId,
+  providers,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly instanceId: ProviderInstanceId;
+  readonly providers: readonly ServerProvider[];
+}) {
+  const gt = useGT();
+  const [open, setOpen] = useState(false);
+  const canAnswer = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const provider = providers.find((entry) => entry.instanceId === instanceId);
+  if (provider === undefined) return null;
+  return (
+    <>
+      <div className="col-span-3 grid h-6 grid-cols-subgrid items-center px-2.5">
+        <span className="text-muted-foreground">
+          {gt("Limits", { $context: "usage limits row label" })}
+        </span>
+        <span className="col-span-2 text-end">
+          {canAnswer ? (
+            <Button size="micro" variant="outline" onClick={() => setOpen(true)}>
+              {gt("Set up", { $context: "allow reading an agent's usage limits" })}
+            </Button>
+          ) : (
+            <span className="text-muted-foreground">{gt("Unavailable")}</span>
+          )}
+        </span>
+      </div>
+      {open ? (
+        <UsageAccessDialog
+          prompts={[
+            {
+              environmentId,
+              environmentLabel: "",
+              instanceId,
+              driver: provider.driver,
+            },
+          ]}
+          onOpenChange={setOpen}
+        />
+      ) : null}
+    </>
+  );
+}
+
 /** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
 export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
   const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
@@ -112,6 +207,8 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
     maxTokens !== null && usage.usedPercentage !== null
       ? Math.round(Math.max(0, Math.min(100, usage.usedPercentage)))
       : null;
+  const remainingTokens = maxTokens !== null ? Math.max(0, maxTokens - usage.usedTokens) : null;
+  const remainingPct = used !== null ? Math.max(0, 100 - used) : null;
   const threshold = usage.autoCompactThreshold ?? null;
   const tick =
     maxTokens !== null && threshold !== null && threshold > 0 && threshold < maxTokens
@@ -156,6 +253,14 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
                   {gt("{used} of {max} tokens", {
                     used: usage.usedTokens.toLocaleString(locale),
                     max: maxTokens.toLocaleString(locale),
+                  })}
+                </span>
+              ) : null}
+              {remainingTokens !== null && remainingPct !== null ? (
+                <span className="text-muted-foreground">
+                  {gt("{remaining} tokens remaining ({percent}%)", {
+                    remaining: remainingTokens.toLocaleString(locale),
+                    percent: remainingPct,
                   })}
                 </span>
               ) : null}
@@ -324,17 +429,22 @@ function UsageRow({
           {label}
         </span>
         {fill !== null ? (
-          <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20">
+          <span
+            data-usage-bar=""
+            data-usage-tone={tone ?? "normal"}
+            className="relative h-1.5 rounded-full bg-muted-foreground/20 ring-1 ring-inset ring-border/50 dark:bg-muted-foreground/25"
+          >
             {fill > 0 ? (
               <span
+                data-usage-fill=""
                 className={cn(
-                  "absolute inset-y-0 left-0 rounded-full",
+                  "absolute inset-y-0 left-0 rounded-full transition-[width,background-color] duration-200 ease-out motion-reduce:transition-none",
                   tone === "error"
                     ? "bg-error"
                     : tone === "warning"
                       ? "bg-warning"
                       : muted
-                        ? "bg-muted-foreground"
+                        ? "bg-primary/75"
                         : "bg-foreground/80",
                 )}
                 style={{ width: `max(${fill}%, 6px)` }}
@@ -343,8 +453,9 @@ function UsageRow({
             {tick !== null ? (
               <span
                 aria-hidden
-                className="absolute -top-[3px] h-[9px] w-px -translate-x-1/2 bg-foreground/75"
-                style={{ left: `clamp(0.5px, ${tick}%, calc(100% - 0.5px))` }}
+                data-usage-tick=""
+                className="absolute -top-0.5 h-2.5 w-0.5 -translate-x-1/2 rounded-full bg-foreground/85 ring-1 ring-background/80"
+                style={{ left: `clamp(1px, ${tick}%, calc(100% - 1px))` }}
               />
             ) : null}
           </span>

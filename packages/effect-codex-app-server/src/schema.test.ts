@@ -286,3 +286,41 @@ it("accepts Codex model-request hook runs", () => {
     assert.equal(isHookCompletedNotification(notification), true);
   }
 });
+
+it("accepts clientUserMessageId on turn/start and turn/steer and clientId on userMessage items", () => {
+  const isTurnStart = Schema.is(CodexSchema.V2TurnStartParams);
+  const isTurnSteer = Schema.is(CodexSchema.V2TurnSteerParams);
+  const isItemStarted = Schema.is(CodexSchema.V2ItemStartedNotification);
+
+  assert.equal(
+    isTurnStart({
+      threadId: "thread-1",
+      clientUserMessageId: "message-replacement",
+      input: [{ type: "text", text: "replace", text_elements: [] }],
+    }),
+    true,
+  );
+  assert.equal(
+    isTurnSteer({
+      threadId: "thread-1",
+      expectedTurnId: "turn-1",
+      clientUserMessageId: "message-steer-1",
+      input: [{ type: "text", text: "steer", text_elements: [] }],
+    }),
+    true,
+  );
+  assert.equal(
+    isItemStarted({
+      threadId: "thread-1",
+      turnId: "turn-1",
+      startedAtMs: 1,
+      item: {
+        type: "userMessage",
+        id: "item-1",
+        clientId: "message-steer-1",
+        content: [{ type: "text", text: "steer", text_elements: [] }],
+      },
+    }),
+    true,
+  );
+});

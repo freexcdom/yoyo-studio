@@ -6,7 +6,9 @@ import {
   DesktopPreviewArtifactInputSchema,
   DesktopPreviewConfigInputSchema,
   DesktopPreviewFindInPageInputSchema,
+  DesktopPreviewFrameCaptureSchema,
   DesktopPreviewNavigateInputSchema,
+  DesktopPreviewReadArtifactInputSchema,
   DesktopPreviewRecordingArtifactSchema,
   DesktopPreviewRecordingSaveInputSchema,
   DesktopPreviewRegisterWebviewInputSchema,
@@ -49,6 +51,12 @@ import { PREVIEW_WEBVIEW_PREFERENCES } from "../../preview/WebviewPreferences.ts
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 
+const makePreviewIpcMethod: typeof DesktopIpc.makeIpcMethod = (method) =>
+  DesktopIpc.makeIpcMethod({
+    ...method,
+    senderScope: "main-window",
+  });
+
 export const installPreviewEventForwarding = Effect.fn(
   "desktop.ipc.preview.installEventForwarding",
 )(function* () {
@@ -75,7 +83,7 @@ export const installPreviewEventForwarding = Effect.fn(
   );
 });
 
-const setForwardedShortcuts = DesktopIpc.makeIpcMethod({
+const setForwardedShortcuts = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_SET_FORWARDED_SHORTCUTS_CHANNEL,
   payload: Schema.Array(PreviewForwardedShortcut).check(Schema.isMaxLength(MAX_KEYBINDINGS_COUNT)),
   result: Schema.Void,
@@ -85,7 +93,7 @@ const setForwardedShortcuts = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const createTab = DesktopIpc.makeIpcMethod({
+const createTab = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_CREATE_TAB_CHANNEL,
   payload: DesktopPreviewCreateTabInputSchema,
   result: Schema.Void,
@@ -100,7 +108,7 @@ const createTab = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const closeTab = DesktopIpc.makeIpcMethod({
+const closeTab = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_CLOSE_TAB_CHANNEL,
   payload: DesktopPreviewTabInputSchema,
   result: Schema.Void,
@@ -110,7 +118,7 @@ const closeTab = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const registerWebview = DesktopIpc.makeIpcMethod({
+const registerWebview = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_REGISTER_WEBVIEW_CHANNEL,
   payload: DesktopPreviewRegisterWebviewInputSchema,
   result: Schema.Void,
@@ -120,7 +128,7 @@ const registerWebview = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const navigate = DesktopIpc.makeIpcMethod({
+const navigate = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_NAVIGATE_CHANNEL,
   payload: DesktopPreviewNavigateInputSchema,
   result: Schema.Void,
@@ -130,7 +138,7 @@ const navigate = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const findInPage = DesktopIpc.makeIpcMethod({
+const findInPage = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_FIND_IN_PAGE_CHANNEL,
   payload: DesktopPreviewFindInPageInputSchema,
   result: Schema.Void,
@@ -153,7 +161,7 @@ const tabMethod = (
     tabId: string,
   ) => Effect.Effect<void, PreviewManager.PreviewManagerError>,
 ) =>
-  DesktopIpc.makeIpcMethod({
+  makePreviewIpcMethod({
     channel,
     payload: DesktopPreviewTabInputSchema,
     result: Schema.Void,
@@ -208,7 +216,7 @@ const stopFindInPage = tabMethod(
   "desktop.ipc.preview.stopFindInPage",
   (manager, tabId) => manager.stopFindInPage(tabId),
 );
-const setZoomFactor = DesktopIpc.makeIpcMethod({
+const setZoomFactor = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_SET_ZOOM_FACTOR_CHANNEL,
   payload: DesktopPreviewSetZoomFactorInputSchema,
   result: Schema.Void,
@@ -217,7 +225,7 @@ const setZoomFactor = DesktopIpc.makeIpcMethod({
     yield* manager.setZoomFactor(tabId, zoomFactor);
   }),
 });
-const setColorScheme = DesktopIpc.makeIpcMethod({
+const setColorScheme = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_SET_COLOR_SCHEME_CHANNEL,
   payload: DesktopPreviewSetColorSchemeInputSchema,
   result: Schema.Void,
@@ -226,7 +234,7 @@ const setColorScheme = DesktopIpc.makeIpcMethod({
     yield* manager.setColorScheme(tabId, colorScheme);
   }),
 });
-const setAudioMuted = DesktopIpc.makeIpcMethod({
+const setAudioMuted = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_SET_AUDIO_MUTED_CHANNEL,
   payload: DesktopPreviewSetAudioMutedInputSchema,
   result: Schema.Void,
@@ -235,7 +243,7 @@ const setAudioMuted = DesktopIpc.makeIpcMethod({
     yield* manager.setAudioMuted(tabId, audioMuted);
   }),
 });
-const setShown = DesktopIpc.makeIpcMethod({
+const setShown = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_SET_SHOWN_CHANNEL,
   payload: DesktopPreviewSetShownInputSchema,
   result: Schema.Void,
@@ -244,7 +252,7 @@ const setShown = DesktopIpc.makeIpcMethod({
     yield* manager.setShown(tabId, shown);
   }),
 });
-const setCaptureDrawn = DesktopIpc.makeIpcMethod({
+const setCaptureDrawn = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_SET_CAPTURE_DRAWN_CHANNEL,
   payload: DesktopPreviewSetCaptureDrawnInputSchema,
   result: Schema.Void,
@@ -263,7 +271,7 @@ const cancelPickElement = tabMethod(
   "desktop.ipc.preview.cancelPickElement",
   (manager, tabId) => manager.cancelPickElement(tabId),
 );
-export const startRecording = DesktopIpc.makeIpcMethod({
+export const startRecording = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_RECORDING_START_CHANNEL,
   payload: DesktopPreviewTabInputSchema,
   // Void encodes any value as undefined, so the tagged failure must be tried first.
@@ -299,7 +307,7 @@ const closePictureInPicture = tabMethod(
   (manager, tabId) => manager.closePictureInPicture(tabId),
 );
 
-const clearCookies = DesktopIpc.makeIpcMethod({
+const clearCookies = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_CLEAR_COOKIES_CHANNEL,
   payload: DesktopPreviewClearDataInputSchema,
   result: Schema.Void,
@@ -309,7 +317,7 @@ const clearCookies = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const clearCache = DesktopIpc.makeIpcMethod({
+const clearCache = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_CLEAR_CACHE_CHANNEL,
   payload: DesktopPreviewClearDataInputSchema,
   result: Schema.Void,
@@ -352,7 +360,7 @@ const resolveClearPartitions = Effect.fn("desktop.ipc.preview.resolveClearPartit
   return [yield* manager.getBrowserPartition(scope, persistent, namespace)];
 });
 
-const getPreviewConfig = DesktopIpc.makeIpcMethod({
+const getPreviewConfig = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_GET_CONFIG_CHANNEL,
   payload: DesktopPreviewConfigInputSchema,
   result: DesktopPreviewWebviewConfigSchema,
@@ -376,7 +384,7 @@ const getPreviewConfig = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const resolveTunnelAccess = DesktopIpc.makeIpcMethod({
+const resolveTunnelAccess = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_TUNNEL_ACCESS_RESOLVE_CHANNEL,
   payload: DesktopPreviewTunnelAccessResolutionInputSchema,
   result: Schema.Void,
@@ -386,7 +394,7 @@ const resolveTunnelAccess = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const forwardPort = DesktopIpc.makeIpcMethod({
+const forwardPort = makePreviewIpcMethod({
   channel: IpcChannels.PORT_FORWARD_START_CHANNEL,
   payload: DesktopPortForwardInputSchema,
   result: DesktopPortForwardSchema,
@@ -396,7 +404,7 @@ const forwardPort = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const stopPortForward = DesktopIpc.makeIpcMethod({
+const stopPortForward = makePreviewIpcMethod({
   channel: IpcChannels.PORT_FORWARD_STOP_CHANNEL,
   payload: DesktopPortForwardInputSchema,
   result: Schema.Void,
@@ -406,7 +414,7 @@ const stopPortForward = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const listPortForwards = DesktopIpc.makeIpcMethod({
+const listPortForwards = makePreviewIpcMethod({
   channel: IpcChannels.PORT_FORWARD_LIST_CHANNEL,
   payload: Schema.Void,
   result: Schema.Array(DesktopPortForwardSchema),
@@ -416,7 +424,7 @@ const listPortForwards = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const sharesLoopback = DesktopIpc.makeIpcMethod({
+const sharesLoopback = makePreviewIpcMethod({
   channel: IpcChannels.PORT_FORWARD_SHARES_LOOPBACK_CHANNEL,
   payload: DesktopSharesLoopbackInputSchema,
   result: Schema.Boolean,
@@ -426,7 +434,7 @@ const sharesLoopback = DesktopIpc.makeIpcMethod({
   }),
 });
 
-export const listBrowserImportSources = DesktopIpc.makeIpcMethod({
+export const listBrowserImportSources = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_IMPORT_SOURCES_CHANNEL,
   payload: Schema.Void,
   result: Schema.Array(BrowserImportSource),
@@ -436,7 +444,7 @@ export const listBrowserImportSources = DesktopIpc.makeIpcMethod({
   }),
 });
 
-export const importBrowserCookies = DesktopIpc.makeIpcMethod({
+export const importBrowserCookies = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_IMPORT_COOKIES_CHANNEL,
   payload: DesktopPreviewImportCookiesInputSchema,
   result: BrowserImportResult,
@@ -458,7 +466,7 @@ export const importBrowserCookies = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const setAnnotationTheme = DesktopIpc.makeIpcMethod({
+const setAnnotationTheme = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_SET_ANNOTATION_THEME_CHANNEL,
   payload: DesktopPreviewAnnotationThemeInputSchema,
   result: Schema.Void,
@@ -468,7 +476,7 @@ const setAnnotationTheme = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const pickElement = DesktopIpc.makeIpcMethod({
+const pickElement = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_PICK_ELEMENT_CHANNEL,
   payload: DesktopPreviewPickElementInputSchema,
   result: Schema.NullOr(PreviewAnnotationSubmissionResultSchema),
@@ -478,7 +486,7 @@ const pickElement = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const updateAnnotationVoice = DesktopIpc.makeIpcMethod({
+const updateAnnotationVoice = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_ANNOTATION_VOICE_STATE_CHANNEL,
   payload: DesktopPreviewAnnotationVoiceStateSchema,
   result: Schema.Void,
@@ -488,7 +496,7 @@ const updateAnnotationVoice = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const setAnnotationSendEnabled = DesktopIpc.makeIpcMethod({
+const setAnnotationSendEnabled = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_SET_ANNOTATION_SEND_ENABLED_CHANNEL,
   payload: DesktopPreviewAnnotationSendEnabledInputSchema,
   result: Schema.Void,
@@ -501,7 +509,7 @@ const setAnnotationSendEnabled = DesktopIpc.makeIpcMethod({
   }),
 });
 
-export const captureScreenshot = DesktopIpc.makeIpcMethod({
+export const captureScreenshot = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_CAPTURE_SCREENSHOT_CHANNEL,
   payload: DesktopPreviewTabInputSchema,
   result: Schema.Union([DesktopPreviewScreenshotArtifactSchema, PreviewCaptureFailure]),
@@ -513,7 +521,21 @@ export const captureScreenshot = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const revealArtifact = DesktopIpc.makeIpcMethod({
+export const captureFrame = makePreviewIpcMethod({
+  channel: IpcChannels.PREVIEW_CAPTURE_FRAME_CHANNEL,
+  payload: DesktopPreviewTabInputSchema,
+  result: Schema.Union([DesktopPreviewFrameCaptureSchema, PreviewCaptureFailure]),
+  handler: Effect.fn("desktop.ipc.preview.captureFrame")(function* ({ tabId }) {
+    const manager = yield* PreviewManager.PreviewManager;
+    return yield* manager
+      .captureFrame(tabId)
+      .pipe(
+        Effect.catch((error) => Effect.succeed(normalizeCaptureFailure(error, "capture-page"))),
+      );
+  }),
+});
+
+const revealArtifact = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_REVEAL_ARTIFACT_CHANNEL,
   payload: DesktopPreviewArtifactInputSchema,
   result: Schema.Void,
@@ -523,7 +545,7 @@ const revealArtifact = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const copyArtifactToClipboard = DesktopIpc.makeIpcMethod({
+const copyArtifactToClipboard = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_COPY_ARTIFACT_CHANNEL,
   payload: DesktopPreviewArtifactInputSchema,
   result: Schema.Void,
@@ -533,7 +555,17 @@ const copyArtifactToClipboard = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const saveRecording = DesktopIpc.makeIpcMethod({
+const readArtifact = makePreviewIpcMethod({
+  channel: IpcChannels.PREVIEW_READ_ARTIFACT_CHANNEL,
+  payload: DesktopPreviewReadArtifactInputSchema,
+  result: Schema.Uint8Array,
+  handler: Effect.fn("desktop.ipc.preview.readArtifact")(function* ({ artifactId, maxBytes }) {
+    const manager = yield* PreviewManager.PreviewManager;
+    return yield* manager.readArtifact(artifactId, maxBytes);
+  }),
+});
+
+const saveRecording = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_RECORDING_SAVE_CHANNEL,
   payload: DesktopPreviewRecordingSaveInputSchema,
   result: DesktopPreviewRecordingArtifactSchema,
@@ -579,8 +611,10 @@ export const methods = [
   pickElement,
   cancelPickElement,
   captureScreenshot,
+  captureFrame,
   revealArtifact,
   copyArtifactToClipboard,
+  readArtifact,
   openPictureInPicture,
   closePictureInPicture,
   startRecording,

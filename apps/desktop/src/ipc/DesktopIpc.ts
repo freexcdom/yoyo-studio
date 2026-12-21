@@ -16,7 +16,12 @@ export interface DesktopIpcSyncEvent extends DesktopIpcInvokeEvent {
   returnValue: unknown;
 }
 
-export type DesktopIpcSenderGuard = (event: DesktopIpcInvokeEvent) => Effect.Effect<boolean>;
+export type DesktopIpcSenderScope = "trusted-app-window" | "main-window";
+
+export type DesktopIpcSenderGuard = (
+  event: DesktopIpcInvokeEvent,
+  scope: DesktopIpcSenderScope,
+) => Effect.Effect<boolean>;
 
 export type DesktopIpcHandleListener = (
   event: DesktopIpcInvokeEvent,
@@ -75,12 +80,14 @@ export type DesktopIpcError = typeof DesktopIpcError.Type;
 
 export interface DesktopIpcMethod<E, R> {
   readonly channel: string;
+  readonly senderScope?: DesktopIpcSenderScope;
   readonly handler: (raw: unknown, event?: DesktopIpcInvokeEvent) => Effect.Effect<unknown, E, R>;
 }
 
 export interface DesktopSyncIpcMethod<E, R> {
   readonly channel: string;
-  readonly handler: () => Effect.Effect<unknown, E, R>;
+  readonly senderScope?: DesktopIpcSenderScope;
+  readonly handler: (event?: DesktopIpcSyncEvent) => Effect.Effect<unknown, E, R>;
 }
 
 export class DesktopIpc extends Context.Service<
@@ -103,11 +110,13 @@ export const make = (
   DesktopIpc.of({
     handle: Effect.fn("desktop.ipc.registerInvoke")(function* <E, R>({
       channel,
+      senderScope,
       handler,
     }: DesktopIpcMethod<E, R>) {
       yield* Effect.annotateCurrentSpan({ channel });
       const context = yield* Effect.context<R>();
       const runPromise = Effect.runPromiseWith(context);
+      const scope = senderScope ?? "trusted-app-window";
 
       yield* Effect.acquireRelease(
         Effect.try({
@@ -117,7 +126,7 @@ export const make = (
               runPromise(
                 Effect.gen(function* () {
                   yield* Effect.annotateCurrentSpan({ channel });
-                  if (!(yield* isTrustedSender(event))) {
+                  if (!(yield* isTrustedSender(event, scope))) {
                     return yield* new DesktopIpcUntrustedSenderError({ channel });
                   }
                   return yield* handler(raw, event);
@@ -139,11 +148,13 @@ export const make = (
 
     handleSync: Effect.fn("desktop.ipc.registerSync")(function* <E, R>({
       channel,
+      senderScope,
       handler,
     }: DesktopSyncIpcMethod<E, R>) {
       yield* Effect.annotateCurrentSpan({ channel });
       const context = yield* Effect.context<R>();
       const runSync = Effect.runSyncWith(context);
+      const scope = senderScope ?? "trusted-app-window";
 
       yield* Effect.acquireRelease(
         Effect.try({
@@ -154,11 +165,11 @@ export const make = (
                 Effect.gen(function* () {
                   yield* Effect.annotateCurrentSpan({ channel });
                   // Throwing here would surface as an uncaught main-process exception.
-                  if (!(yield* isTrustedSender(event))) {
+                  if (!(yield* isTrustedSender(event, scope))) {
                     yield* Effect.logWarning("Rejected sync IPC from an untrusted sender.");
                     return undefined;
                   }
-                  return yield* handler();
+                  return yield* handler(event);
                 }).pipe(
                   Effect.annotateLogs({ channel }),
                   Effect.withSpan("desktop.ipc.invokeSync"),
@@ -184,15 +195,24 @@ export const layer = (ipcMain: DesktopIpcMain) =>
     DesktopIpc,
     Effect.gen(function* () {
       const electronWindow = yield* ElectronWindow.ElectronWindow;
-      return make(ipcMain, (event) =>
-        Effect.map(
-          electronWindow.main,
-          (main) =>
-            Option.isSome(main) &&
-            main.value.webContents.id === event.sender.id &&
-            main.value.webContents.mainFrame === event.senderFrame,
-        ),
-      );
+      return make(ipcMain, (event, scope) => {
+        if (scope === "main-window") {
+          return Effect.map(
+            electronWindow.main,
+            (main) =>
+              Option.isSome(main) &&
+              main.value.webContents.id === event.sender.id &&
+              main.value.webContents.mainFrame === event.senderFrame,
+          );
+        }
+        return Effect.map(electronWindow.trustedAppWindows, (windows) =>
+          windows.some(
+            (window) =>
+              window.webContents.id === event.sender.id &&
+              window.webContents.mainFrame === event.senderFrame,
+          ),
+        );
+      });
     }),
   );
 
@@ -215,6 +235,7 @@ export interface DesktopIpcMethodRegistration<
   ResultEncodingServices = never,
 > {
   readonly channel: string;
+  readonly senderScope?: DesktopIpcSenderScope;
   readonly payload: Schema.Codec<
     Payload,
     EncodedPayload,
@@ -263,6 +284,7 @@ export const makeIpcMethod = <
 
   return {
     channel: method.channel,
+    ...(method.senderScope === undefined ? {} : { senderScope: method.senderScope }),
     handler: (raw, event) =>
       decode(raw).pipe(
         Effect.flatMap((input) => method.handler(input, event)),
@@ -281,13 +303,14 @@ export interface DesktopSyncIpcMethodRegistration<
   ResultEncodingServices = never,
 > {
   readonly channel: string;
+  readonly senderScope?: DesktopIpcSenderScope;
   readonly result: Schema.Codec<
     Result,
     EncodedResult,
     ResultDecodingServices,
     ResultEncodingServices
   >;
-  readonly handler: () => Effect.Effect<Result, E, R>;
+  readonly handler: (event?: DesktopIpcSyncEvent) => Effect.Effect<Result, E, R>;
 }
 
 export const makeSyncIpcMethod = <
@@ -311,9 +334,10 @@ export const makeSyncIpcMethod = <
 
   return {
     channel: method.channel,
-    handler: () =>
+    ...(method.senderScope === undefined ? {} : { senderScope: method.senderScope }),
+    handler: (event) =>
       method
-        .handler()
+        .handler(event)
         .pipe(
           Effect.flatMap(encode),
           Effect.withSpan("desktop.ipc.method", { attributes: { channel: method.channel } }),

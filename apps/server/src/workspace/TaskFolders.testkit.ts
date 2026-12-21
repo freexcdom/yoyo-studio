@@ -2,6 +2,7 @@ import {
   type OrchestrationV2ThreadShell,
   ProjectId,
   type ProjectTrackedFolder,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -25,6 +26,23 @@ export interface TaskFoldersTestState {
   workspaceRoot: string;
   trackedFolders: ReadonlyArray<ProjectTrackedFolder>;
   thread: { worktreePath: string | null; branch: string | null } | null;
+  /** Folders of other registered projects. */
+  otherProjectRoots?: ReadonlyArray<string>;
+  /** Worktree paths held by surviving active or archived threads. */
+  otherThreadWorktrees?: ReadonlyArray<{
+    readonly threadId?: ThreadId;
+    readonly worktreePath: string;
+  }>;
+  /** Optional hook invoked right before `getThreadWorktreePaths` answers. */
+  onReadThreadWorktrees?: (() => void) | undefined;
+  /** Optional hook invoked right after `git.removeWorktree` succeeds for a checkout. */
+  onAfterRemoveWorktree?:
+    | ((input: {
+        readonly cwd: string;
+        readonly path: string;
+        readonly force?: boolean | undefined;
+      }) => Effect.Effect<void>)
+    | undefined;
 }
 
 /**
@@ -41,7 +59,10 @@ export const layerTaskFoldersWithGit = (state: TaskFoldersTestState) => {
           .pipe(Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : null)));
       return Layer.mock(GitWorkflowService.GitWorkflowService)({
         createWorktree: git.createWorktree,
-        removeWorktree: git.removeWorktree,
+        removeWorktree: (input) =>
+          git
+            .removeWorktree(input)
+            .pipe(Effect.tap(() => state.onAfterRemoveWorktree?.(input) ?? Effect.void)),
         deleteLocalBranch: git.deleteLocalBranch,
         listLocalBranchNames: git.listLocalBranchNames,
         pruneWorktrees: git.pruneWorktrees,
@@ -80,12 +101,39 @@ export const layerTaskFoldersWithGit = (state: TaskFoldersTestState) => {
       Layer.mergeAll(
         Layer.mock(ProjectStore.ProjectStoreV2)({
           get: () => Effect.succeedSome(project()),
+          listShells: () =>
+            Effect.sync(() =>
+              [state.workspaceRoot, ...(state.otherProjectRoots ?? [])].map((workspaceRoot) => ({
+                ...project(),
+                id: taskFoldersTestProjectId,
+                title: workspaceRoot.split(/[\\/]/).at(-1)!,
+                workspaceRoot,
+              })),
+            ),
           findActiveByWorkspaceRoot: (workspaceRoot) =>
             Effect.succeed(
               workspaceRoot === state.workspaceRoot ? Option.some(project()) : Option.none(),
             ),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getThreadWorktreePaths: () =>
+            Effect.sync(() => {
+              state.onReadThreadWorktrees?.();
+              return [
+                ...(state.thread?.worktreePath
+                  ? [
+                      {
+                        threadId: ThreadId.make("thread:task-folders-active"),
+                        worktreePath: state.thread.worktreePath,
+                      },
+                    ]
+                  : []),
+                ...(state.otherThreadWorktrees ?? []).map((entry, index) => ({
+                  threadId: entry.threadId ?? ThreadId.make(`thread:other:${index}`),
+                  worktreePath: entry.worktreePath,
+                })),
+              ];
+            }),
           getThreadShell: () =>
             Effect.succeed(
               state.thread === null

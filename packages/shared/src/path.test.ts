@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  isSameOrInsideProjectPath,
   isWslSharePath,
   workspaceRelativeFilePath,
   newProjectFolderName,
@@ -37,6 +38,16 @@ describe("path helpers", () => {
     expect(normalizeProjectPathForComparison("C:")).toBe(normalizeProjectPathForComparison("C:\\"));
     expect(normalizeProjectPathForComparison("C:")).toBe(normalizeProjectPathForComparison("C:/"));
     expect(normalizeProjectPathForDispatch("C:\\repo\\")).toBe("C:\\repo");
+  });
+
+  it("normalizes mixed-slash UNC and non-ASCII Windows paths for containment checks", () => {
+    expect(normalizeProjectPathForComparison("//SERVER/Share/")).toBe("//server/share");
+    expect(normalizeProjectPathForComparison("\\\\server\\share\\")).toBe("//server/share");
+    expect(isSameOrInsideProjectPath("//server/share", "\\\\SERVER\\Share\\sub")).toBe(true);
+    expect(isSameOrInsideProjectPath("\\\\server\\share", "//server/share/sub")).toBe(true);
+    expect(isSameOrInsideProjectPath("//server/share", "\\\\server\\share-2")).toBe(false);
+    expect(isSameOrInsideProjectPath("C:/RÉPO/Étage", "c:/Répo/étage/Sub")).toBe(true);
+    expect(isSameOrInsideProjectPath("C:/RÉPO/Étage", "c:/Répo/étage-2")).toBe(false);
   });
 
   it("names a new project's folder from any typed name", () => {

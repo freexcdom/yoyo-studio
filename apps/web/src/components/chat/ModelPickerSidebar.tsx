@@ -4,6 +4,8 @@ import { memo, useLayoutEffect, useRef, useState } from "react";
 import { msg, T, useMessages } from "gt-react";
 import { StarIcon } from "lucide-react";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { ModelPickerSidebarQuotaDot, ModelPickerSidebarQuotaTooltip } from "./ModelQuotaBadge";
+import type { ModelQuotaBadge } from "~/lib/modelQuotaBadge";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { cn } from "~/lib/utils";
 import type { MessageResolver } from "../../i18n/messages";
@@ -56,6 +58,8 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
   disabledInstanceIds?: ReadonlySet<ProviderInstanceId>;
   selectableUnavailableInstanceIds?: ReadonlySet<ProviderInstanceId>;
   getDisabledInstanceTooltip?: (entry: ProviderInstanceEntry) => string;
+  quotaSummaryByInstanceId?: ReadonlyMap<ProviderInstanceId, ModelQuotaBadge>;
+  quotaNow?: number;
 }) {
   const m = useMessages();
   const handleSelect = (instanceId: ProviderInstanceId | "favorites") => {
@@ -152,6 +156,10 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
             const isSelected = props.selectedInstanceId === entry.instanceId;
             const isHovered = hoveredInstanceId === entry.instanceId;
             const showInstanceBadge = shouldShowInstanceBadge(entry, props.instanceEntries);
+            const quotaSummary =
+              !isUnavailable && !isContextDisabled
+                ? (props.quotaSummaryByInstanceId?.get(entry.instanceId) ?? null)
+                : null;
 
             const tooltip = isUnavailable
               ? describeUnavailableInstance(entry, m)
@@ -199,6 +207,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
                   }
                   {...(entry.accentColor ? { badgeClassName: "h-3 min-w-3 px-0.5 text-5xs" } : {})}
                 />
+                {quotaSummary ? <ModelPickerSidebarQuotaDot badge={quotaSummary} /> : null}
               </Toolbar.Button>
             );
 
@@ -221,7 +230,15 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
                     sideOffset={PICKER_TOOLTIP_SIDE_OFFSET}
                     align="center"
                   >
-                    {tooltip}
+                    {quotaSummary ? (
+                      <ModelPickerSidebarQuotaTooltip
+                        providerLabel={entry.displayName}
+                        badge={quotaSummary}
+                        {...(props.quotaNow !== undefined ? { now: props.quotaNow } : {})}
+                      />
+                    ) : (
+                      tooltip
+                    )}
                   </TooltipPopup>
                 </Tooltip>
               </div>

@@ -6,8 +6,79 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 
 import { watchDirectoryPath } from "./watchDirectoryReplacements.ts";
+
+const parentWatches = vi.hoisted(
+  () => new Map<string, ((event: string, filename: string | null) => void) | undefined>(),
+);
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  const watch = (...args: Parameters<typeof actual.watch>) => {
+    const [path, listener] = args;
+    if (typeof path !== "string" || !parentWatches.has(path)) return actual.watch(...args);
+    parentWatches.set(path, listener as (event: string, filename: string | null) => void);
+    return { on: () => undefined, close: () => undefined };
+  };
+  return { ...actual, watch };
+});
+
+it.effect("remounts on directory identity changes and parent events without a filename", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-directory-replacement-" });
+    const entry = path.join(parent, "home");
+    const mounts = yield* Queue.unbounded<void>();
+    yield* Effect.acquireRelease(
+      Effect.sync(() => parentWatches.set(parent, undefined)),
+      () => Effect.sync(() => parentWatches.delete(parent)),
+    );
+    yield* watchDirectoryPath(
+      entry,
+      Stream.fromEffect(Queue.offer(mounts, undefined)).pipe(
+        Stream.drain,
+        Stream.concat(Stream.never),
+      ),
+      Effect.succeed(false),
+    ).pipe(Stream.runDrain, Effect.forkScoped);
+    yield* Queue.take(mounts);
+    const notify = parentWatches.get(parent);
+    assert.isDefined(notify);
+
+    yield* fs.makeDirectory(entry, { mode: 0o700 });
+    notify("rename", "unrelated");
+    yield* TestClock.adjust("1 millis");
+    assert.equal(yield* Queue.size(mounts), 0);
+    notify("rename", "home");
+    yield* Queue.take(mounts);
+
+    yield* fs.writeFileString(path.join(entry, "models_cache.json"), "{}");
+    notify("change", "home");
+    yield* TestClock.adjust("1 millis");
+    assert.equal(yield* Queue.size(mounts), 0);
+
+    yield* fs.chmod(entry, 0o700);
+    notify("rename", "home");
+    yield* TestClock.adjust("1 millis");
+    assert.equal(yield* Queue.size(mounts), 0);
+
+    notify("change", null);
+    yield* Queue.take(mounts);
+
+    yield* fs.rename(entry, path.join(parent, "previous"));
+    yield* fs.makeDirectory(entry);
+    notify("change", "home");
+    yield* Queue.take(mounts);
+
+    yield* fs.rename(entry, path.join(parent, "removed"));
+    notify("rename", "home");
+    yield* Queue.take(mounts);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.live.skipIf(!symlinksSupported)(
   "backs off stopped watches for an unchanged linked directory",

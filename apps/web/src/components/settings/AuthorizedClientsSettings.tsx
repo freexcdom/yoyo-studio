@@ -25,6 +25,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 
+import { useBroadcastModeEnabled } from "../../hooks/useBroadcastMode";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { cn } from "../../lib/utils";
 import { formatElapsedDurationLabel, formatExpiresInLabel } from "../../timestampFormat";
@@ -35,7 +36,8 @@ import {
   selectQrEndpointOption,
   togglePairingScopeSelection,
 } from "./ConnectionsSettings.logic";
-import { useNowSecond } from "../../hooks/useNowSecond";
+import { useDeadlinePassed } from "../../hooks/useDeadline";
+import { useVisibleSecond } from "../../hooks/useNowSecond";
 import { Input } from "../ui/input";
 import { Checkbox } from "../ui/checkbox";
 import {
@@ -161,8 +163,9 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
 }: PairingLinkListRowProps) {
   const gt = useGT();
   const m = useMessages();
-  const nowMs = useNowSecond();
   const expiresAtMs = new Date(pairingLink.expiresAt).getTime();
+  const expired = useDeadlinePassed(expiresAtMs);
+  const [nowMs, observeLink] = useVisibleSecond(!expired);
   const [isRevealDialogOpen, setIsRevealDialogOpen] = useState(false);
   const [isQrPanelOpen, setIsQrPanelOpen] = useState(defaultShareOpen);
   const [qrEndpointId, setQrEndpointId] = useState<string | null>(null);
@@ -269,12 +272,12 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
   );
   const qrPairingUrl = selectedQrOption?.url ?? shareablePairingUrl;
   const canRenderQrForSelection = selectedQrOption?.qrShareable ?? true;
-  if (expiresAtMs <= nowMs) {
+  if (expired) {
     return null;
   }
 
   return (
-    <div className={ITEM_ROW_CLASSNAME}>
+    <div ref={observeLink} className={ITEM_ROW_CLASSNAME}>
       <div className={ITEM_ROW_INNER_CLASSNAME}>
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex min-h-5 items-center gap-1.5">
@@ -284,7 +287,9 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
               })}
               dotClassName="bg-warning"
             />
-            <h3 className="text-sm font-medium text-foreground">{primaryLabel}</h3>
+            <h3 data-broadcast-private className="text-sm font-medium text-foreground">
+              {primaryLabel}
+            </h3>
           </div>
           <p className="text-xs text-muted-foreground">
             <Tooltip>
@@ -365,6 +370,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
               </DialogHeader>
               <DialogPanel>
                 <Textarea
+                  data-broadcast-field
                   readOnly
                   value={revealValue}
                   rows={isRevealValueUrl ? 4 : 3}
@@ -456,12 +462,17 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
               <Tooltip>
                 <TooltipTrigger
                   render={
-                    <code className="min-w-0 flex-1 truncate font-mono text-2xs text-muted-foreground">
+                    <code
+                      data-broadcast-private
+                      className="min-w-0 flex-1 truncate font-mono text-2xs text-muted-foreground"
+                    >
                       {qrPairingUrl}
                     </code>
                   }
                 />
-                <TooltipPopup side="top">{qrPairingUrl}</TooltipPopup>
+                <TooltipPopup data-broadcast-private side="top">
+                  {qrPairingUrl}
+                </TooltipPopup>
               </Tooltip>
               <Button
                 size="xs"
@@ -517,9 +528,9 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
 }: ConnectedClientListRowProps) {
   const gt = useGT();
   const m = useMessages();
-  const nowMs = useNowSecond();
   const isLive = clientSession.current || clientSession.connected;
   const lastConnectedAt = clientSession.lastConnectedAt;
+  const [nowMs, observeClient] = useVisibleSecond(isLive && lastConnectedAt != null);
   const statusTooltip = isLive
     ? lastConnectedAt
       ? gt("Connected for {duration}", {
@@ -543,9 +554,9 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
       clientSession.subject);
 
   return (
-    <div className={ITEM_ROW_CLASSNAME}>
+    <div ref={observeClient} className={ITEM_ROW_CLASSNAME}>
       <div className={ITEM_ROW_INNER_CLASSNAME}>
-        <div className="min-w-0 flex-1 space-y-1">
+        <div data-broadcast-private className="min-w-0 flex-1 space-y-1">
           <div className="flex min-h-5 items-center gap-1.5">
             <ConnectionStatusDot
               tooltipText={statusTooltip}
@@ -729,6 +740,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
                 <T>Client label (optional)</T>
               </span>
               <Input
+                data-broadcast-field
                 value={pairingLabel}
                 onChange={(event) => setPairingLabel(event.target.value)}
                 placeholder={gt("e.g. Living room iPad")}
@@ -882,6 +894,8 @@ export const PairingClientsList = memo(function PairingClientsList({
   onRevokeClientSession,
   canRevoke,
 }: PairingClientsListProps) {
+  const broadcasting = useBroadcastModeEnabled();
+  const canRevokeRow = canRevoke && !broadcasting;
   return (
     <>
       {pairingLinks.map((pairingLink) => (
@@ -896,7 +910,7 @@ export const PairingClientsList = memo(function PairingClientsList({
           defaultEndpointKey={defaultEndpointKey}
           revokingPairingLinkId={revokingPairingLinkId}
           onRevoke={onRevokePairingLink}
-          canRevoke={canRevoke}
+          canRevoke={canRevokeRow}
         />
       ))}
 
@@ -906,7 +920,7 @@ export const PairingClientsList = memo(function PairingClientsList({
           clientSession={clientSession}
           revokingClientSessionId={revokingClientSessionId}
           onRevokeSession={onRevokeClientSession}
-          canRevoke={canRevoke}
+          canRevoke={canRevokeRow}
         />
       ))}
 

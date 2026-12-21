@@ -47,6 +47,14 @@ const SETTINGS_SEARCH_TERMS = {
     msg("zen", { $context: "settings search keyword" }),
     msg("final answers only", { $context: "settings search keyword" }),
   ],
+  SettingsThreadRows: [
+    msg("thread list", { $context: "settings search keyword" }),
+    msg("layout", { $context: "settings search keyword" }),
+    msg("branch", { $context: "settings search keyword" }),
+    msg("project name", { $context: "settings search keyword" }),
+    msg("environment", { $context: "settings search keyword" }),
+    msg("row height", { $context: "settings search keyword" }),
+  ],
   SettingsNavigation: [
     msg("tabs", { $context: "settings search keyword" }),
     msg("tab order", { $context: "settings search keyword" }),
@@ -112,6 +120,9 @@ const SETTINGS_SEARCH_TERMS = {
     msg("snooze", { $context: "settings search keyword" }),
     msg("usage limits", { $context: "settings search keyword" }),
     msg("auto-resume", { $context: "settings search keyword" }),
+    msg("auto-lighten", { $context: "settings search keyword" }),
+    msg("long threads", { $context: "settings search keyword" }),
+    msg("fresh context", { $context: "settings search keyword" }),
     msg("thread behavior", { $context: "settings search keyword" }),
   ],
   SettingsFollowUp: [

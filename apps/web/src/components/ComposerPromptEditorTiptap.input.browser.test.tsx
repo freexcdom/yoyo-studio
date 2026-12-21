@@ -474,6 +474,66 @@ describe("an IME composition over a selection with a chip", () => {
   });
 });
 
+it.each([false, true])(
+  "isolates the next draft from native IME cancellation (cleared ProseMirror composition: %s)",
+  async (clearViewComposition) => {
+    const editorRef = createRef<ComposerPromptEditorHandle>();
+    const nextDraftChange = vi.fn();
+    const viewOf = (draftKey: "a" | "b") => (
+      <ComposerPromptEditor
+        draftKey={draftKey}
+        editorRef={editorRef}
+        value={draftKey === "a" ? "Draft A" : "Draft Azhong"}
+        cursor={draftKey === "a" ? 7 : 3}
+        contextRecords={new Map()}
+        skills={[]}
+        disabled={false}
+        placeholder=""
+        onChange={draftKey === "a" ? () => {} : nextDraftChange}
+        onPaste={() => {}}
+      />
+    );
+    await using screen = await render(viewOf("a"));
+    const editor = editorIn(screen.container);
+    await act(() => editor.view.focus());
+    const session = cdp();
+    await session.send("Input.imeSetComposition", {
+      text: "zhong",
+      selectionStart: 5,
+      selectionEnd: 5,
+    });
+    await vi.waitFor(() => expect(editor.view.dom.textContent).toBe("Draft Azhong"));
+    if (clearViewComposition) {
+      await act(() =>
+        editor.view.updateState(editor.state.apply(editor.state.tr.setStoredMarks([]))),
+      );
+      expect(editor.view.composing).toBe(false);
+    }
+
+    await screen.rerender(viewOf("b"));
+    await act(async () => {
+      await session.send("Input.imeSetComposition", {
+        text: "",
+        selectionStart: 0,
+        selectionEnd: 0,
+      });
+    });
+    const current = editorIn(screen.container);
+    expect(current).toBe(editor);
+    expect(editorRef.current?.readSnapshot()).toMatchObject({
+      value: "Draft Azhong",
+      cursor: 3,
+      expandedCursor: 3,
+    });
+    expect(undoDepth(current.state)).toBe(0);
+    expect(nextDraftChange).not.toHaveBeenCalled();
+    expect(current.view.hasFocus()).toBe(true);
+    await userEvent.keyboard("X");
+    expect(serializeEditorDoc(current.state.doc).value).toBe("DraXft Azhong");
+    expect(undoDepth(current.state)).toBe(1);
+  },
+);
+
 it.each([
   { at: "inside bold", selection: 5, composed: "**bo漢ld** after", bold: ["bo漢ld"] },
   {
@@ -1058,7 +1118,7 @@ describe("composer context undo lifetime", () => {
         draftKey: targetKey,
         editorRef,
         value: draft.value,
-        cursor: 0,
+        cursor: targetKey === "b" ? Math.min(2, draft.value.length) : 0,
         contextRecords: new Map(
           draft.files.map((entry) => [
             fileContextReference(entry).contextId,
@@ -1154,18 +1214,32 @@ describe("composer context undo lifetime", () => {
     "releases deleted payloads and prevents undo into the previous draft when switching to %j",
     async (destinationValue) => {
       await using composer = await mountComposer(destinationValue);
+      const originalEditor = composer.editor();
       await composer.deleteDraft();
       expect(composer.draft()).toEqual({ value: "", files: [] });
       const retained = composer.retained();
       expect(retained.files.get(fileContextReference(file).contextId)?.file).toBe(file.file);
 
+      originalEditor.view.focus();
+      originalEditor.view.dom.dispatchEvent(new CompositionEvent("compositionstart"));
+      expect(originalEditor.view.composing).toBe(true);
       await composer.show("b");
+      expect(composer.editor()).toBe(originalEditor);
+      expect(originalEditor.view.hasFocus()).toBe(true);
+      expect(originalEditor.view.composing).toBe(false);
+      expect(originalEditor.state.selection.from).toBe(1 + Math.min(2, destinationValue.length));
       expect(retained.files.size).toBe(0);
-      await composer.undo();
+      const undo = isMacPlatform(navigator.platform) ? "{Meta>}z{/Meta}" : "{Control>}z{/Control}";
+      await userEvent.keyboard(undo);
       expect(serializeEditorDoc(composer.editor().state.doc).value).toBe(destinationValue);
       expect(composer.draft()).toEqual({ value: destinationValue, files: [] });
+      await userEvent.keyboard("X");
+      expect(composer.draft().value).toContain("X");
+      await userEvent.keyboard(undo);
+      expect(composer.draft().value).toBe(destinationValue);
 
       await composer.show("a");
+      expect(composer.editor()).toBe(originalEditor);
       await composer.undo();
       expect(serializeEditorDoc(composer.editor().state.doc).value).toBe("");
       expect(composer.draft()).toEqual({ value: "", files: [] });

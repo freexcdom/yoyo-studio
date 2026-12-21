@@ -101,18 +101,44 @@ export function applyServerConfigProjection(
     case "snapshot": {
       // Wire snapshots never contain published themes. Keep the previous set
       // until the server sends its authoritative theme event.
-      const carriedThemes = Option.isSome(current)
-        ? current.value.config.environmentThemes
-        : undefined;
-      const carriedSources = Option.isSome(current)
-        ? current.value.config.usageLimitSources
-        : undefined;
+      const previousConfig = Option.getOrUndefined(current)?.config;
+      const carriedThemes = previousConfig?.environmentThemes;
+      const carriedSources = previousConfig?.usageLimitSources;
+      const sameBoot =
+        previousConfig !== undefined &&
+        (event.config.usageAccessRevocationBootId === undefined ||
+          previousConfig.usageAccessRevocationBootId === undefined ||
+          event.config.usageAccessRevocationBootId === previousConfig.usageAccessRevocationBootId);
+      const snapshotSettingsAreOlder =
+        sameBoot &&
+        ((event.config.settingsRevision !== undefined &&
+          previousConfig.settingsRevision !== undefined &&
+          event.config.settingsRevision < previousConfig.settingsRevision) ||
+          (event.config.usageAccessRevocationGeneration !== undefined &&
+            previousConfig.usageAccessRevocationGeneration !== undefined &&
+            event.config.usageAccessRevocationGeneration <
+              previousConfig.usageAccessRevocationGeneration));
       const config: ServerConfig = {
         ...event.config,
-        providers: withHeldProviderCatalogs(
-          Option.getOrUndefined(current)?.config.providers,
-          event.config.providers,
-        ),
+        ...(snapshotSettingsAreOlder
+          ? {
+              settings: previousConfig.settings,
+              ...(previousConfig.settingsRevision === undefined
+                ? {}
+                : { settingsRevision: previousConfig.settingsRevision }),
+              ...(previousConfig.usageAccessRevocationGeneration === undefined
+                ? {}
+                : {
+                    usageAccessRevocationGeneration: previousConfig.usageAccessRevocationGeneration,
+                  }),
+              ...(previousConfig.usageAccessRevocationBootId === undefined
+                ? {}
+                : {
+                    usageAccessRevocationBootId: previousConfig.usageAccessRevocationBootId,
+                  }),
+            }
+          : {}),
+        providers: withHeldProviderCatalogs(previousConfig?.providers, event.config.providers),
         ...(carriedThemes === undefined ? {} : { environmentThemes: carriedThemes }),
         ...(carriedSources === undefined ? {} : { usageLimitSources: carriedSources }),
       };
@@ -152,12 +178,53 @@ export function applyServerConfigProjection(
       });
     case "settingsUpdated":
       return Option.map(current, (projection) => {
+        const currentRevBootId = projection.config.usageAccessRevocationBootId;
+        const currentRevGen = projection.config.usageAccessRevocationGeneration;
+        const currentSettingsRevision = projection.config.settingsRevision;
+        const incomingRevBootId = event.payload.usageAccessRevocationBootId;
+        const incomingRevGen = event.payload.usageAccessRevocationGeneration;
+        const incomingSettingsRevision = event.payload.settingsRevision;
+        const sameBoot =
+          incomingRevBootId === undefined ||
+          currentRevBootId === undefined ||
+          incomingRevBootId === currentRevBootId;
+        if (
+          sameBoot &&
+          ((incomingSettingsRevision !== undefined &&
+            currentSettingsRevision !== undefined &&
+            incomingSettingsRevision <= currentSettingsRevision) ||
+            (incomingSettingsRevision === undefined &&
+              incomingRevGen !== undefined &&
+              currentRevGen !== undefined &&
+              incomingRevGen < currentRevGen))
+        ) {
+          return projection;
+        }
         const settings = reuseUnchanged(projection.config.settings, event.payload.settings);
+        const nextRevBootId = incomingRevBootId ?? currentRevBootId;
+        const nextRevGen = incomingRevGen ?? currentRevGen;
+        const nextSettingsRevision = incomingSettingsRevision ?? currentSettingsRevision;
+        const revChanged =
+          nextRevBootId !== currentRevBootId ||
+          nextRevGen !== currentRevGen ||
+          nextSettingsRevision !== currentSettingsRevision;
         return {
           config:
-            settings === projection.config.settings
+            settings === projection.config.settings && !revChanged
               ? projection.config
-              : { ...projection.config, settings },
+              : {
+                  ...projection.config,
+                  settings,
+                  ...(nextRevBootId === undefined
+                    ? {}
+                    : { usageAccessRevocationBootId: nextRevBootId }),
+                  ...(nextRevGen === undefined
+                    ? {}
+                    : { usageAccessRevocationGeneration: nextRevGen }),
+                  ...(nextSettingsRevision === undefined
+                    ? {}
+                    : { settingsRevision: nextSettingsRevision }),
+                },
           latestEvent: event,
           source: "live",
         };

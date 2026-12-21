@@ -37,4 +37,11 @@ export const vcsBranchRevalidation = createVcsStatusRevalidationAtomFamily({
   refreshStatus: vcsEnvironment.refreshBranch,
   subscribeWake: subscribeDocumentReturn,
   wakeDebounceMs: 250,
+  wakeFallback: {
+    intervalMs: 150,
+    shouldRefresh: (registry, { environmentId, cwd }) => {
+      const branch = registry.get(vcsEnvironment.branch({ environmentId, input: { cwd } }));
+      return AsyncResult.getOrElse(branch, () => null)?.headWatchActive !== true;
+    },
+  },
 });

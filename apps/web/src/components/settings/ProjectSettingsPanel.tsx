@@ -690,6 +690,34 @@ function ProjectDetail({
               />
             </>
           ) : null}
+          {environmentById.get(filePickerProject.environmentId)?.serverConfig?.environment
+            .capabilities.agentSkillsPanel === true ? (
+            <SettingsRow
+              title={gt("Skills")}
+              description={gt(
+                "Manage project skills and per-project visibility overrides to prevent context pollution.",
+              )}
+              control={
+                <Button
+                  size="sm"
+                  variant="outline"
+                  type="button"
+                  data-testid="project-manage-skills-button"
+                  onClick={() =>
+                    void navigate({
+                      to: "/settings/skills",
+                      search: {
+                        environmentId: filePickerProject.environmentId,
+                        projectId: filePickerProject.id,
+                      },
+                    })
+                  }
+                >
+                  <T>Manage project skills</T>
+                </Button>
+              }
+            />
+          ) : null}
         </SettingsSection>
         <ProjectDefaultsSettings category="project" />
         <ProjectActionsSettings />

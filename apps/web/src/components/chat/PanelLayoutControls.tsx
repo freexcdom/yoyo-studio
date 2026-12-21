@@ -1,4 +1,5 @@
 import {
+  LayersIcon,
   PanelBottomIcon,
   PanelRightIcon,
   SquareMenuIcon,
@@ -23,6 +24,10 @@ export interface PanelLayoutControlsProps {
   showThreadPanelControl?: boolean;
   showTerminalControl?: boolean;
   showRightPanelControl?: boolean;
+  showArtifactWallControl?: boolean;
+  artifactWallOpen?: boolean;
+  artifactWallCount?: number;
+  onToggleArtifactWall?: () => void;
   terminalAvailable: boolean;
   terminalOpen: boolean;
   terminalShortcutLabel: string | null;
@@ -43,6 +48,10 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   showThreadPanelControl = true,
   showTerminalControl = true,
   showRightPanelControl = true,
+  showArtifactWallControl = true,
+  artifactWallOpen = false,
+  artifactWallCount = 0,
+  onToggleArtifactWall,
   terminalAvailable,
   terminalOpen,
   terminalShortcutLabel,
@@ -93,6 +102,36 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       className="flex h-full shrink-0 items-center gap-1 [-webkit-app-region:no-drag]"
       data-panel-layout-controls
     >
+      {showArtifactWallControl && onToggleArtifactWall ? (
+        <Tooltip>
+          <TooltipTrigger render={<span className="flex shrink-0" />}>
+            <Toggle
+              className="relative shrink-0 [-webkit-app-region:no-drag]"
+              pressed={artifactWallOpen}
+              onPressedChange={onToggleArtifactWall}
+              data-testid="thread-artifacts-toggle"
+              aria-label={gt("Toggle artifact wall")}
+              variant="ghost"
+              size="sm"
+            >
+              <LayersIcon className="size-4" />
+              {artifactWallCount > 0 ? (
+                <span
+                  aria-hidden
+                  className="font-mono text-3xs font-medium text-muted-foreground tabular-nums"
+                >
+                  {artifactWallCount}
+                </span>
+              ) : null}
+            </Toggle>
+          </TooltipTrigger>
+          <TooltipPopup side="bottom">
+            {artifactWallCount > 0
+              ? gt("Artifact wall ({count})", { count: artifactWallCount })
+              : gt("Artifact wall")}
+          </TooltipPopup>
+        </Tooltip>
+      ) : null}
       {showThreadPanelControl ? threadPanelControl : null}
       {showTerminalControl ? (
         <Tooltip>
@@ -192,7 +231,12 @@ export function ThreadPanelHeaderControl(props: PanelLayoutControlsProps) {
       )}
       data-workspace-titlebar-controls
     >
-      <PanelLayoutControls {...props} showTerminalControl={false} showRightPanelControl={false} />
+      <PanelLayoutControls
+        {...props}
+        showArtifactWallControl={false}
+        showTerminalControl={false}
+        showRightPanelControl={false}
+      />
     </div>
   );
 }

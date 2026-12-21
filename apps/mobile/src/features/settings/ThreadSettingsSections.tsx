@@ -2,6 +2,7 @@ import { T, useGT, msg, useMessages } from "gt-react-native";
 import { Button } from "../../components/ui/Button";
 import {
   type AgentFeedbackMode,
+  AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS,
   AuthSettingsWriteScope,
   isManagedSettingPath,
   type ServerSettingsPatch,
@@ -111,6 +112,8 @@ export function AutoSettleSettingsRows(props: {
     patch: Partial<AutoSettleSettings> & {
       autoResumeLimitedThreads?: boolean;
       snoozeLimitedThreads?: boolean;
+      autoLightenLongThreads?: boolean;
+      autoLightenItemThreshold?: number;
     },
   ) => props.write(patch);
 
@@ -132,6 +135,17 @@ export function AutoSettleSettingsRows(props: {
   const disabledFor = (...keys: string[]) =>
     disabled || managedSettingReason(displayTargets, keys) !== undefined;
   const afterDays = referenceSettings.sidebarAutoSettleAfterDays;
+  const autoLightenEnabled = uniformMobileSetting(displayTargets, "autoLightenLongThreads");
+  const autoLightenThreshold = uniformMobileSetting(displayTargets, "autoLightenItemThreshold");
+  const autoLightenThresholdOptions =
+    autoLightenThreshold !== null &&
+    !AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS.includes(
+      autoLightenThreshold as (typeof AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS)[number],
+    )
+      ? [...AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS, autoLightenThreshold].sort(
+          (left, right) => left - right,
+        )
+      : AUTO_LIGHTEN_ITEM_THRESHOLD_OPTIONS;
 
   return (
     <View className="gap-6">
@@ -157,6 +171,37 @@ export function AutoSettleSettingsRows(props: {
             disabled={disabledFor("snoozeLimitedThreads")}
             onValueChange={(value) => writeToAll({ snoozeLimitedThreads: value })}
           />
+        </SettingsSection>
+      ) : null}
+      {!projectSelected ? (
+        <SettingsSection title={gt("Long threads")}>
+          <SettingsSwitchRow
+            icon="bolt.circle"
+            label={gt("Auto-lighten long threads")}
+            subtitle={gt(
+              "After a long thread finishes and stays idle for 60 seconds, save a 1-page handoff summary and restart it with a fresh context.",
+            )}
+            value={autoLightenEnabled}
+            disabled={disabledFor("autoLightenLongThreads")}
+            onValueChange={(value) => writeToAll({ autoLightenLongThreads: value })}
+          />
+          {autoLightenEnabled !== false
+            ? autoLightenThresholdOptions.map((option) => (
+                <SettingsChoiceRow
+                  key={option}
+                  label={gt("{count} items", { count: option.toLocaleString() })}
+                  description={
+                    option === DEFAULT_SERVER_SETTINGS.autoLightenItemThreshold
+                      ? gt("Default threshold before auto-lighten runs once idle.")
+                      : gt("Active items before auto-lighten runs once idle.")
+                  }
+                  selected={autoLightenThreshold === option}
+                  separated
+                  disabled={disabledFor("autoLightenItemThreshold")}
+                  onPress={() => writeToAll({ autoLightenItemThreshold: option })}
+                />
+              ))
+            : null}
         </SettingsSection>
       ) : null}
       <SettingsSection title={gt("Auto-settle")}>

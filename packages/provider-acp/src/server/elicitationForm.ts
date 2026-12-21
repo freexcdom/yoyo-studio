@@ -1,6 +1,7 @@
-import type {
-  OrchestrationV2UserInputQuestion,
-  ProviderUserInputAnswers,
+import {
+  isNotedUserInputAnswer,
+  type OrchestrationV2UserInputQuestion,
+  type ProviderUserInputAnswers,
 } from "@t3tools/contracts";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
@@ -234,6 +235,7 @@ export function parseElicitationForm(
       (allowOther && kind === "choice")
         ? {}
         : { allowCustomAnswer: false }),
+      ...(kind === "choice" && !companions.has(id) ? { allowOptionNote: false } : {}),
       ...(kind === "multiChoice" ? { multiSelect: true } : {}),
       ...(kind === "text" && !required.has(id) ? { required: false } : {}),
     });
@@ -245,8 +247,38 @@ export function parseElicitationForm(
       for (const [id, field] of fields) {
         if (folded.has(id)) continue;
         const answer = Object.hasOwn(answers, id) ? answers[id] : undefined;
-        const typed = answer === undefined ? undefined : typedAnswer(field, answer);
         const companionId = companions.get(id);
+        if (isNotedUserInputAnswer(answer)) {
+          const note = answer.optionNote.trim();
+          if (field.kind === "choice") {
+            const selectedValue =
+              answer.selectedOptionValues.length === 1 ? answer.selectedOptionValues[0] : undefined;
+            if (selectedValue !== undefined && field.values.has(selectedValue)) {
+              if (companionId !== undefined) {
+                entries.push([id, selectedValue]);
+                if (note.length > 0) entries.push([companionId, note]);
+                continue;
+              }
+              if (note.length === 0) {
+                entries.push([id, selectedValue]);
+                continue;
+              }
+              if (allowOther) {
+                entries.push([id, `${selectedValue}\n\n${note}`]);
+                continue;
+              }
+            }
+          } else if (field.kind === "multiChoice" && note.length === 0) {
+            const typed = typedAnswer(field, answer.selectedOptionValues);
+            if (typed !== undefined) {
+              entries.push([id, typed]);
+              continue;
+            }
+          }
+          if (required.has(id)) return undefined;
+          continue;
+        }
+        const typed = answer === undefined ? undefined : typedAnswer(field, answer);
         if (typed !== undefined) entries.push([id, typed]);
         else if (
           allowOther &&

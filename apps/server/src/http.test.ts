@@ -23,7 +23,7 @@ import {
   injectMcpAppThemeBootstrap,
   MCP_APP_MAX_HTML_BYTES,
 } from "@t3tools/shared/mcpApp";
-import { ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts";
+import { ORCHESTRATION_PROTOCOL_HEADER, SPEECH_SYNTHESIS_AUDIO_PATH } from "@t3tools/contracts";
 import { FILE_PREVIEW_SCROLL_SCRIPT } from "@t3tools/shared/htmlRender";
 
 import * as ServerConfig from "./config.ts";
@@ -271,6 +271,174 @@ describe("untraced requests", () => {
       expect(requestSpans.map((span) => span.parent._tag)).toEqual(["None", "None"]);
       expect(new Set(requestSpans.map((span) => span.traceId)).size).toBe(2);
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "excludes speech synthesis audio and OpenRouter OAuth callback routes from HTTP tracing so query secrets never leak into spans",
+    () =>
+      Effect.gen(function* () {
+        const recordedSpans: Array<Tracer.NativeSpan> = [];
+        const layerTracer = Layer.succeed(
+          Tracer.Tracer,
+          Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              recordedSpans.push(span);
+              return span;
+            },
+          }),
+        );
+        const layerRoutes = Layer.effectDiscard(
+          Effect.gen(function* () {
+            const router = yield* HttpRouter.HttpRouter;
+            yield* router.add("GET", SPEECH_SYNTHESIS_AUDIO_PATH, HttpServerResponse.empty());
+            yield* router.add(
+              "GET",
+              "/api/voice/cloud/openrouter/callback",
+              HttpServerResponse.empty(),
+            );
+            yield* router.add("GET", "/api/environment", HttpServerResponse.empty());
+          }),
+        );
+        const services = yield* Layer.build(
+          HttpRouter.serve(layerRoutes, { disableListenLog: true, disableLogger: true }).pipe(
+            ServerHttp.withUntracedRequests,
+            ServerHttp.withRootRequestSpans,
+            Layer.provideMerge(NodeHttpServer.layerTest),
+          ),
+        ).pipe(Effect.provide(layerTracer));
+        const client = Context.get(services, HttpClient.HttpClient);
+
+        const audioToken = "secret-audio-token-9911";
+        const oauthCode = "secret-oauth-code-7733";
+        const oauthState = "secret-oauth-state-5522";
+        const nonCanonicalAudioToken = "secret-audio-token-noncanonical-4411";
+        const nonCanonicalOauthCode = "secret-oauth-code-noncanonical-6622";
+        const nonCanonicalOauthState = "secret-oauth-state-noncanonical-8833";
+        const mixedCaseAudioToken = "secret-audio-token-mixedcase-3311";
+        const mixedCaseOauthCode = "secret-oauth-code-mixedcase-5544";
+        const mixedCaseOauthState = "secret-oauth-state-mixedcase-7766";
+
+        const audioResponse = yield* client
+          .execute(HttpClientRequest.get(`${SPEECH_SYNTHESIS_AUDIO_PATH}?token=${audioToken}`))
+          .pipe(
+            Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+            Effect.withTracerEnabled(false),
+          );
+        expect(audioResponse.status).toBe(204);
+
+        const callbackResponse = yield* client
+          .execute(
+            HttpClientRequest.get(
+              `/api/voice/cloud/openrouter/callback?code=${oauthCode}&state=${oauthState}`,
+            ),
+          )
+          .pipe(
+            Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+            Effect.withTracerEnabled(false),
+          );
+        expect(callbackResponse.status).toBe(204);
+
+        // Non-canonical equivalent paths (repeated slashes + trailing slashes) must also be untraced.
+        const nonCanonicalAudioResponse = yield* client
+          .execute(
+            HttpClientRequest.get(`//api//voice/synthesis/audio/?token=${nonCanonicalAudioToken}`),
+          )
+          .pipe(
+            Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+            Effect.withTracerEnabled(false),
+          );
+        expect([204, 404]).toContain(nonCanonicalAudioResponse.status);
+
+        const nonCanonicalCallbackResponse = yield* client
+          .execute(
+            HttpClientRequest.get(
+              `//api/voice//cloud/openrouter/callback//?code=${nonCanonicalOauthCode}&state=${nonCanonicalOauthState}`,
+            ),
+          )
+          .pipe(
+            Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+            Effect.withTracerEnabled(false),
+          );
+        expect([204, 404]).toContain(nonCanonicalCallbackResponse.status);
+
+        // Case-insensitive equivalent paths (FindMyWay default) must also be untraced.
+        const mixedCaseAudioResponse = yield* client
+          .execute(
+            HttpClientRequest.get(`/API/Voice/Synthesis/Audio/?token=${mixedCaseAudioToken}`),
+          )
+          .pipe(
+            Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+            Effect.withTracerEnabled(false),
+          );
+        expect([204, 404]).toContain(mixedCaseAudioResponse.status);
+
+        const mixedCaseCallbackResponse = yield* client
+          .execute(
+            HttpClientRequest.get(
+              `/API/VOICE/CLOUD/OPENROUTER/CALLBACK/?code=${mixedCaseOauthCode}&state=${mixedCaseOauthState}`,
+            ),
+          )
+          .pipe(
+            Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+            Effect.withTracerEnabled(false),
+          );
+        expect([204, 404]).toContain(mixedCaseCallbackResponse.status);
+
+        // Percent-encoded equivalent paths (FindMyWay decodeStaticPath) must also be untraced.
+        const encodedAudioToken = "secret-audio-token-encoded-2211";
+        const encodedOauthCode = "secret-oauth-code-encoded-4433";
+        const encodedOauthState = "secret-oauth-state-encoded-6655";
+        const encodedAudioResponse = yield* client
+          .execute(HttpClientRequest.get(`/api/%76oice/synthesis/audio?token=${encodedAudioToken}`))
+          .pipe(
+            Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+            Effect.withTracerEnabled(false),
+          );
+        expect([204, 404]).toContain(encodedAudioResponse.status);
+
+        const encodedCallbackResponse = yield* client
+          .execute(
+            HttpClientRequest.get(
+              `/api/voice/cloud/%6fpenrouter/callback?code=${encodedOauthCode}&state=${encodedOauthState}`,
+            ),
+          )
+          .pipe(
+            Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+            Effect.withTracerEnabled(false),
+          );
+        expect([204, 404]).toContain(encodedCallbackResponse.status);
+
+        // Control request confirms server tracing is active for non-excluded routes.
+        const controlResponse = yield* client
+          .execute(HttpClientRequest.get("/api/environment"))
+          .pipe(
+            Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+            Effect.withTracerEnabled(false),
+          );
+        expect(controlResponse.status).toBe(204);
+
+        const serverSpans = recordedSpans.filter((span) => span.kind === "server");
+        expect(serverSpans).toHaveLength(1);
+        const serializedSpans = JSON.stringify(
+          recordedSpans.map((span) => ({
+            name: span.name,
+            attributes: Object.fromEntries(span.attributes.entries()),
+          })),
+        );
+        expect(serializedSpans).not.toContain(audioToken);
+        expect(serializedSpans).not.toContain(oauthCode);
+        expect(serializedSpans).not.toContain(oauthState);
+        expect(serializedSpans).not.toContain(nonCanonicalAudioToken);
+        expect(serializedSpans).not.toContain(nonCanonicalOauthCode);
+        expect(serializedSpans).not.toContain(nonCanonicalOauthState);
+        expect(serializedSpans).not.toContain(mixedCaseAudioToken);
+        expect(serializedSpans).not.toContain(mixedCaseOauthCode);
+        expect(serializedSpans).not.toContain(mixedCaseOauthState);
+        expect(serializedSpans).not.toContain(encodedAudioToken);
+        expect(serializedSpans).not.toContain(encodedOauthCode);
+        expect(serializedSpans).not.toContain(encodedOauthState);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
 

@@ -21,14 +21,24 @@ inserts a new line. This applies to the web and desktop composer at desktop widt
 `mod+Enter` to do the opposite for one message, even when the send shortcut
 requires a modifier. `mod+Alt+Enter` sends, keeps that thread running in the
 background, and opens a fresh new-thread composer. In a new thread, `mod+Enter`
-does the same. Change these shortcuts in **Settings → Keybindings** under
+does the same. In an existing idle thread, `mod+Enter` sends and opens the next
+thread in the list (add `Shift` if your send shortcut already requires
+`mod+Enter`). Change these shortcuts in **Settings → Keybindings** under
 **Composer: Opposite Queue or Steer Action**, **Composer: Start in Background**,
-or **Composer: Send and Start New Thread**. These bindings take priority over the
-send shortcut. Click the send button to use the configured follow-up behavior.
+**Composer: Send and Start New Thread**, or **Composer: Send and Go to Next
+Thread**. These bindings take priority over the send shortcut. Click the send
+button to use the configured follow-up behavior.
 
-When a thread has queued messages, `mod+Shift+Enter` sends the first one as a steer
-while a turn is running, or as a new turn when the thread is stopped. Change it under
-**Queue: Send First Queued Message** in Keybindings.
+When a thread has queued messages, `Ctrl+Enter` sends the first one immediately
+outside the terminal and other text inputs (including while typing in the
+composer on macOS, or when the composer is empty on Windows and Linux).
+`mod+Shift+Enter` also works outside the terminal, and while typing in the
+composer unless your send shortcut requires a modifier and the composer has a
+draft (in that case `mod+Shift+Enter` sends the current draft instead—click
+**Send now** on the queued message, move focus out of the composer first, or use
+`Ctrl+Enter` on macOS). Both steer if a turn is running, or start a new turn
+when the thread is stopped. Change them under **Queue: Send First Queued
+Message** in Keybindings.
 
 Use `mod+shift+m` to choose a model and `mod+shift+h` to choose a host.
 To step a new thread to the next machine instead of opening the menu, bind
@@ -38,10 +48,11 @@ workspace, and `mod+shift+g` for the Git branch. The workspace menu includes the
 current checkout, a new worktree, and the previous worktree when available.
 Use `mod+shift+l` to reuse the previous worktree directly.
 
-To change effort one step without opening the picker, bind
-**Composer: Increase Effort** and **Composer: Decrease Effort** in Keybindings.
-Both are unbound by default. Increase wraps from the highest level to the
-lowest, and decrease wraps from the lowest level to the highest.
+Press `Ctrl+Shift+,` to decrease reasoning effort or `Ctrl+Shift+.` to
+increase it without opening the picker. Use Control on macOS too. Change the
+shortcuts under **Composer: Increase Effort** and **Composer: Decrease Effort**.
+Increasing from the highest level wraps to the lowest. Decreasing from the
+lowest level wraps to the highest.
 
 In the model picker, press Left in an empty search field or Shift+Tab to reach
 the provider list. Use Up/Down to move and Enter to choose. Right returns to
@@ -128,7 +139,7 @@ Join modifiers and a key with `+`, such as `mod+shift+d` or `ctrl+l`.
 
 Available context keys are `terminalFocus`, `terminalOpen`, `previewFocus`,
 `previewOpen`, `rightPanelOpen`, `modelPickerOpen`, `usagePageOpen`, `composerFocus`,
-`draftThreadRoute`, `turnRunning`, `composerEmpty`, `editableFocus`, `isWeb`, and `isDesktop`.
+`draftThreadRoute`, `turnRunning`, `composerEmpty`, `editableFocus`, `isMac`, `isWeb`, and `isDesktop`.
 In a thread, `rightPanelOpen` is true while its right panel is open; the default
 `mod+t` uses it to open the panel's new-tab menu.
 `draftThreadRoute` is true on a draft thread, including a restored draft, until it is first sent.
@@ -194,6 +205,13 @@ through the pages you have visited, like a browser's back and forward buttons.
 `chat.newLocal` skips that chooser. Both use your
 [new-thread defaults](./thread-sidebar.md#start-a-thread). `chat.newWithoutProject`
 (`mod+alt+n`) starts a thread [without a project](./thread-sidebar.md#start-without-a-project).
+
+`thread.recent.next` (`Ctrl+Tab`) and `thread.recent.previous` (`Ctrl+Shift+Tab`)
+switch between recently used threads in this window. Tap to return to the
+previous thread. Hold Ctrl to see the list, press Tab to move, and release Ctrl
+to open the selection. Press Escape to cancel. These defaults apply in the
+desktop app. Choose a different Ctrl shortcut on web because browsers reserve
+`Ctrl+Tab`. A binding without Ctrl switches immediately.
 
 ## Reserved shortcuts
 

@@ -1,6 +1,8 @@
 import { MspError, type ProcessExit, type SendUserTurnOptions } from "@muse-code/sdk";
 import {
+  isNotedUserInputAnswer,
   MUSE_DEFAULT_MODEL,
+  NotedUserInputAnswer,
   ProviderDriverKind,
   type ModelSelection,
   type OrchestrationV2AppThread,
@@ -287,7 +289,11 @@ const INFORMATIONAL_NOTIFICATIONS = new Set([
 const TOOLS_WITH_NATIVE_ROWS = new Set(["write_todos", "request_user_input", "workflow"]);
 // Reminder children and other runtime items can start while the model is still retrying.
 const MODEL_OUTPUT_KINDS = new Set(["agentMessage", "reasoning", "toolCall"]);
-const responseAnswerSchema = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
+const responseAnswerSchema = Schema.Union([
+  Schema.String,
+  Schema.Array(Schema.String),
+  NotedUserInputAnswer,
+]);
 
 export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
   options: MuseAdapterV2Options,
@@ -2194,6 +2200,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                     type: "text",
                     text: buildRuntimeInstructions({
                       agentFeedback: hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
+                      ...(turnInput.computeMode === undefined
+                        ? {}
+                        : { computeMode: turnInput.computeMode }),
                       harness: "Muse Code",
                       model: session.model ?? undefined,
                       reasoningEffort: effort,
@@ -2433,11 +2442,23 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               const answers = [];
               for (const question of questionRequest.questions) {
                 const raw = yield* decode(responseAnswerSchema, args.answers?.[question.id]);
-                const values = typeof raw === "string" ? [raw] : [...new Set(raw)];
-                const selected = values.filter((value) =>
-                  question.options.some((option) => option.label === value),
-                );
-                const freeText = values.filter((value) => !selected.includes(value)).join("\n");
+                let selected: string[];
+                let freeText: string;
+                if (isNotedUserInputAnswer(raw)) {
+                  const unique = [...new Set(raw.selectedOptionValues)];
+                  selected = unique.filter((value) =>
+                    question.options.some((option) => option.label === value),
+                  );
+                  const unmatched = unique.filter((value) => !selected.includes(value));
+                  const note = raw.optionNote.trim();
+                  freeText = [...unmatched, ...(note ? [note] : [])].join("\n");
+                } else {
+                  const values = typeof raw === "string" ? [raw] : [...new Set(raw)];
+                  selected = values.filter((value) =>
+                    question.options.some((option) => option.label === value),
+                  );
+                  freeText = values.filter((value) => !selected.includes(value)).join("\n");
+                }
                 if (freeText.length > 500 || (!freeText && !selected.length))
                   return yield* protocolError(
                     "Muse needs a nonempty answer with at most 500 custom characters",

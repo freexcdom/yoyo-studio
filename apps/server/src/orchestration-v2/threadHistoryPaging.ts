@@ -119,11 +119,10 @@ export function projectedRowBoundedSnapshotEncodedBytes(
   row: OrchestrationV2ProjectedTurnItem,
   threadId: ThreadId | string,
 ): number {
-  const rowBytes = projectedRowEncodedBytes(row);
-  if (row.visibility === "local" || String(row.sourceThreadId) === String(threadId)) {
-    return rowBytes + bytesOfJson(row.item);
-  }
-  return rowBytes;
+  const itemBytes = bytesOfJson(row.item);
+  const envelopeBytes = bytesOfJson({ ...row, item: null }) - 4;
+  const copies = row.visibility === "local" || row.sourceThreadId === threadId ? 2 : 1;
+  return envelopeBytes + copies * itemBytes;
 }
 
 function renumberPositions<Row extends HistoryRow>(items: ReadonlyArray<Row>): Row[] {

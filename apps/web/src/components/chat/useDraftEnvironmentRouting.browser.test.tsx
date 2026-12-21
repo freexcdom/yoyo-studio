@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { PrimaryConnectionTarget } from "@t3tools/client-runtime/connection";
+import { pastedSecretReference } from "@t3tools/client-runtime/secret-request";
 import * as Option from "effect/Option";
 import type { EnvironmentPresentation } from "../../state/environments";
 import type { ServerProvider } from "@t3tools/contracts";
@@ -24,6 +25,7 @@ import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { useDraftEnvironmentRouting } from "./useDraftEnvironmentRouting";
 import { appAtomRegistry, AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 import { draftFanoutSelectionsAtom } from "./chatViewSend";
+import { appendPendingKeys, hasPendingKeys, usePendingKeys } from "./pendingKeys";
 
 const resources = vi.hoisted(() => ({
   projects: [] as EnvironmentProject[],
@@ -144,6 +146,7 @@ function Harness(props: HarnessProps) {
 function RoutingProbe({ input, onPrepared }: HarnessProps) {
   const routing = useDraftEnvironmentRouting(input);
   const draft = useComposerDraftStore((state) => state.getDraftSession(input.draftId!));
+  const [, updatePendingKeys] = usePendingKeys(input.draftId!, input.draftId!);
   const selections = useAtomValue(
     draftFanoutSelectionsAtom(
       scopedThreadKey(scopeThreadRef(draft!.environmentId, draft!.threadId)),
@@ -154,6 +157,15 @@ function RoutingProbe({ input, onPrepared }: HarnessProps) {
       <output>
         {selections?.map((selection) => selection.model).join(", ") ?? "single model"}
       </output>
+      <button
+        onClick={() =>
+          updatePendingKeys((keys) =>
+            appendPendingKeys(keys, [{ name: "TEST_API_KEY", value: "fixture", text: "fixture" }]),
+          )
+        }
+      >
+        Add pending key
+      </button>
       {input.logicalProjectEnvironments.map(({ environmentId }) => (
         <button
           key={environmentId}
@@ -198,8 +210,11 @@ it("refreshes a stored automatic choice before sending an unsent draft", async (
     <Harness input={{ ...input, draftThread: store.getDraftSession(draftId) }} />,
   );
   await expect.element(screen.getByText(a)).toBeInTheDocument();
+  await screen.getByRole("button", { name: "Add pending key" }).click();
+  expect(hasPendingKeys(draftId)).toBe(true);
   await screen.getByRole("button", { name: "Send" }).click();
   await expect.element(screen.getByText(b)).toBeInTheDocument();
+  expect(hasPendingKeys(draftId)).toBe(false);
   expect(resources.refreshSelection).toHaveBeenCalledWith([a, b]);
   expect(store.getDraftSession(draftId)).toMatchObject({
     loadBalancedEnvironmentId: b,
@@ -291,7 +306,7 @@ function fanoutSetup() {
   return { ...routing, selectionsOn, models };
 }
 
-it("keeps the selected models when the draft switches machine by hand", async () => {
+it("keeps the selected models and clears pending keys when switching machine by hand", async () => {
   const { a, b, draftId, input, store, selectionsOn, models } = fanoutSetup();
   await using screen = await render(
     <Harness
@@ -299,8 +314,11 @@ it("keeps the selected models when the draft switches machine by hand", async ()
     />,
   );
   await expect.element(screen.getByText("gpt-6.1-sol, gpt-6.1-luna")).toBeInTheDocument();
+  await screen.getByRole("button", { name: "Add pending key" }).click();
+  expect(hasPendingKeys(draftId)).toBe(true);
   await screen.getByRole("button", { name: `Switch to ${b}` }).click();
   await expect.element(screen.getByText(b)).toBeInTheDocument();
+  expect(hasPendingKeys(draftId)).toBe(false);
   await expect.element(screen.getByText("gpt-6.1-sol, gpt-6.1-luna")).toBeInTheDocument();
   expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
 
@@ -311,16 +329,65 @@ it("keeps the selected models when the draft switches machine by hand", async ()
   await expect.element(screen.getByText("gpt-6.1-sol", { exact: true })).toBeInTheDocument();
 });
 
-it("keeps the selected models when automatic routing picks another machine", async () => {
+it("keeps the selected models and clears pending keys when automatic routing picks another machine", async () => {
   const { b, draftId, input, store } = fanoutSetup();
   store.setDraftThreadContext(draftId, { environmentSelection: "auto" });
-  resources.pickedEnvironmentId = b;
   await using screen = await render(
     <Harness input={{ ...input, draftThread: store.getDraftSession(draftId) }} />,
   );
+  await screen.getByRole("button", { name: "Add pending key" }).click();
+  expect(hasPendingKeys(draftId)).toBe(true);
+  resources.pickedEnvironmentId = b;
+  await screen.rerender(
+    <Harness input={{ ...input, draftThread: store.getDraftSession(draftId) }} />,
+  );
   await expect.element(screen.getByText(b)).toBeInTheDocument();
+  expect(hasPendingKeys(draftId)).toBe(false);
   await expect.element(screen.getByText("gpt-6.1-sol, gpt-6.1-luna")).toBeInTheDocument();
 });
+
+it.each(["context update", "project mapping"] as const)(
+  "%s clears pending keys only after a successful cross-environment move",
+  async (mutation) => {
+    const { a, b, draftId, input, store } = setup();
+    await using screen = await render(
+      <Harness input={{ ...input, automaticEnvironment: false }} />,
+    );
+    await screen.getByRole("button", { name: "Add pending key" }).click();
+    const projectId = ProjectId.make("other-project");
+    const move = (environmentId: EnvironmentId) => {
+      const projectRef = scopeProjectRef(environmentId, projectId);
+      if (mutation === "context update") {
+        store.setDraftThreadContext(draftId, { projectRef });
+      } else {
+        store.setProjectDraftThreadId(projectRef, draftId);
+      }
+    };
+
+    await act(() => move(a));
+    expect(store.getDraftSession(draftId)).toMatchObject({ environmentId: a, projectId });
+    expect(hasPendingKeys(draftId)).toBe(true);
+
+    const saved = pastedSecretReference(
+      "SAVED_API_KEY",
+      "/fixtures/secrets/files/0123456789abcdef0123456789abcdef",
+    );
+    await act(() => {
+      store.setPrompt(draftId, saved);
+      move(b);
+    });
+    expect(store.getDraftSession(draftId)?.environmentId).toBe(a);
+    expect(store.getComposerDraft(draftId)?.prompt).toBe(saved);
+    expect(hasPendingKeys(draftId)).toBe(true);
+
+    await act(() => {
+      store.setPrompt(draftId, "");
+      move(b);
+    });
+    expect(store.getDraftSession(draftId)?.environmentId).toBe(b);
+    expect(hasPendingKeys(draftId)).toBe(false);
+  },
+);
 
 it.each([
   { name: "takes the destination default", explicit: false, remoteDefault: true, model: "luna" },

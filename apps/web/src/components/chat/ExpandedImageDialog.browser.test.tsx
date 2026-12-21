@@ -10,6 +10,8 @@ import { ExpandedImageDialog } from "./ExpandedImageDialog";
 const PIXEL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
+const GIF_PIXEL = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
 const snapShotSource: SnapShotSource = {
   kind: "snap-shot",
   capturedAt: "2026-01-01T00:00:00.000Z",
@@ -190,5 +192,151 @@ describe("ExpandedImageDialog", () => {
     expect(image.getBoundingClientRect().width).toBeGreaterThan(zoomedWidth);
     expect(pointerFraction().x).toBeCloseTo(anchor.x, 2);
     expect(pointerFraction().y).toBeCloseTo(anchor.y, 2);
+  });
+
+  it("draws in place: the image, its caption and the controls stay put", async () => {
+    const file = new File([await (await fetch(PIXEL)).blob()], "shot.png", { type: "image/png" });
+    const save = vi.fn(async () => null);
+    const onClose = vi.fn();
+    await using screen = await render(
+      <ExpandedImageDialog
+        preview={{
+          images: [
+            {
+              src: PIXEL,
+              name: "shot.png",
+              mimeType: "image/png",
+              edit: { file, name: "shot.png", mimeType: "image/png", save },
+            },
+            { src: PIXEL, name: "other.png" },
+          ],
+          index: 0,
+        }}
+        onClose={onClose}
+      />,
+      // The dialog renders no links and reads no route.
+      { router: false },
+    );
+    const image = screen.getByRole("img", { name: "shot.png", exact: true });
+    const caption = screen.getByText("shot.png (1/2)");
+    await expect.element(image).toBeVisible();
+    const rects = () =>
+      [image, caption].map((locator) => locator.element().getBoundingClientRect().toJSON());
+    const before = rects();
+
+    await userEvent.click(screen.getByRole("button", { name: "Draw on image" }));
+    await expect.element(screen.getByRole("button", { name: "Done" })).toHaveFocus();
+    expect(rects()).toEqual(before);
+    await expect
+      .element(screen.getByRole("button", { name: "Draw on image" }))
+      .toHaveAttribute("aria-pressed", "true");
+    await expect.element(screen.getByRole("button", { name: "Next media" })).toBeEnabled();
+
+    // The close button cancels the drawing and keeps the preview open.
+    await userEvent.click(screen.getByRole("button", { name: "Cancel drawing" }));
+    await expect.element(screen.getByRole("button", { name: "Done" })).not.toBeInTheDocument();
+    expect(rects()).toEqual(before);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("updates preview, download filename and MIME type, and re-edit metadata after flattening a GIF to PNG", async () => {
+    using urls = new DisposableStack();
+    const gifFile = new File([await (await fetch(GIF_PIXEL)).blob()], "draft.gif", {
+      type: "image/gif",
+    });
+    const savedFiles: File[] = [];
+    const save = vi.fn(async (nextFile: File) => {
+      savedFiles.push(nextFile);
+      const url = URL.createObjectURL(nextFile);
+      urls.defer(() => URL.revokeObjectURL(url));
+      return { src: url, file: nextFile };
+    });
+
+    await using screen = await render(
+      <ExpandedImageDialog
+        preview={{
+          images: [
+            {
+              src: GIF_PIXEL,
+              name: "draft.gif",
+              mimeType: "image/gif",
+              edit: { file: gifFile, name: "draft.gif", mimeType: "image/gif", save },
+            },
+          ],
+          index: 0,
+        }}
+        onClose={() => {}}
+      />,
+      // The dialog renders no links and reads no route.
+      { router: false },
+    );
+
+    const drawStrokeAndSave = async (surfaceLabel: string) => {
+      await userEvent.click(screen.getByRole("button", { name: "Draw on image" }));
+      const surface = screen.getByLabelText(surfaceLabel).element();
+      const bounds = surface.getBoundingClientRect();
+      const x = bounds.left + bounds.width / 2;
+      const y = bounds.top + bounds.height / 2;
+      surface.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          button: 0,
+          pointerId: 1,
+          clientX: x,
+          clientY: y,
+        }),
+      );
+      surface.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          button: 0,
+          pointerId: 1,
+          clientX: x + 1,
+          clientY: y + 1,
+        }),
+      );
+      surface.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          button: 0,
+          pointerId: 1,
+          clientX: x + 1,
+          clientY: y + 1,
+        }),
+      );
+      await userEvent.click(screen.getByRole("button", { name: "Done" }));
+      await expect.element(screen.getByRole("button", { name: "Done" })).not.toBeInTheDocument();
+    };
+
+    await expect.element(screen.getByRole("img", { name: "draft.gif", exact: true })).toBeVisible();
+    await drawStrokeAndSave("Draw on draft.gif");
+
+    expect(savedFiles).toHaveLength(1);
+    expect(savedFiles[0]).toMatchObject({ name: "draft.png", type: "image/png" });
+    const updatedImage = screen.getByRole("img", { name: "draft.png", exact: true });
+    await expect.element(updatedImage).toBeVisible();
+    await expect.element(screen.getByText("draft.png")).toBeVisible();
+
+    // Without closing the preview, saving via MediaActions must download as draft.png (image/png).
+    let downloaded: { download: string; href: string } | null = null;
+    using _clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      downloaded = { download: this.download, href: this.href };
+    });
+    updatedImage
+      .element()
+      .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    await userEvent.click(page.getByRole("menuitem", { name: "Save image" }));
+    await vi.waitFor(() => expect(downloaded).not.toBeNull());
+    expect(downloaded!.download).toBe("draft.png");
+    const downloadedBlob = await (await fetch(downloaded!.href)).blob();
+    expect(downloadedBlob.type).toBe("image/png");
+
+    // A second edit in the same open preview must also read the updated draft.png metadata.
+    await drawStrokeAndSave("Draw on draft.png");
+    expect(savedFiles).toHaveLength(2);
+    expect(savedFiles[1]).toMatchObject({ name: "draft.png", type: "image/png" });
   });
 });

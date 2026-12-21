@@ -1,5 +1,5 @@
 import {
-  RelayClientTracer,
+  activeRelayClientTracer,
   withLocalTracing,
   withRelayClientTracing,
 } from "@t3tools/shared/relayTracing";
@@ -20,7 +20,7 @@ export const traceAuthenticatedRelayRequest = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
   authentication: { readonly startTime: bigint; readonly endTime: bigint },
 ): Effect.Effect<A, E, R | HttpServerRequest.HttpServerRequest> =>
-  Effect.all([RelayClientTracer, HttpServerRequest.HttpServerRequest]).pipe(
+  Effect.all([activeRelayClientTracer, HttpServerRequest.HttpServerRequest]).pipe(
     Effect.flatMap(([tracer, request]): Effect.Effect<A, E, R> => {
       if (Option.isNone(tracer)) return effect;
       const parent = HttpTraceContext.fromHeaders(request.headers);

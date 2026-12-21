@@ -1,14 +1,22 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { BearerConnectionTarget } from "@t3tools/client-runtime/connection";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
+import type { SecretRequestItem } from "@t3tools/client-runtime/secret-request";
 import {
   EnvironmentId,
   IssueTrackerKind,
   ORCHESTRATION_V2_WS_METHODS,
   RunId,
   ThreadId,
+  TurnItemId,
   WS_METHODS,
   type IssueDetail,
   type IssueRef,
+  type SecretStorePastedInput,
   type ThreadIssueLink,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
@@ -19,6 +27,8 @@ import {
 import type * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
+import * as Redacted from "effect/Redacted";
 import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
@@ -26,7 +36,8 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
-import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import { hasPendingKeys } from "~/components/chat/pendingKeys";
+import { DraftId, readComposerDraftPrompt, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import stylesheet from "~/index.css?inline";
@@ -52,7 +63,7 @@ import {
   threadWithQuestion,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
-import { act, fakeTimers, render } from "../../test/render";
+import { act, fakeTimers, render, stubGlobal } from "../../test/render";
 
 const PNG = Uint8Array.from(
   atob(
@@ -132,6 +143,176 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   ...(await original()),
   trackRpcRequestSent: () => {},
 }));
+
+function pasteText(target: Element, text: string) {
+  const clipboardData = new DataTransfer();
+  clipboardData.setData("text/plain", text);
+  return act(() =>
+    target.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+    ),
+  );
+}
+
+it("reviews pasted keys, drops a removed key and saves only file references to the draft", async () => {
+  const thread = threadWithHistory("pasted-api-keys", 1);
+  const first = `sk-or-v1-${"a".repeat(64)}`;
+  const second = `sk-or-v1-${"b".repeat(64)}`;
+  const removed = `sk-or-v1-${"c".repeat(64)}`;
+  const storeKey = vi.fn((input: SecretStorePastedInput) => {
+    const value = Redacted.value(input.value);
+    return Effect.succeed({
+      file: `/state/secrets/files/${(value === first ? "a" : "b").repeat(32)}`,
+    });
+  });
+  using _environment = installFakeEnvironment([thread], {
+    acceptCommands: true,
+    pastedSecretFiles: true,
+  });
+  using _rpc = answerRpc(WS_METHODS.secretsStorePasted, storeKey);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot brings its router.
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toBeVisible();
+  await pasteText(
+    editor.element(),
+    `Use these services\nFIRST_KEY=${first}\nSECOND_KEY=${second}\nREMOVE_KEY=${removed}`,
+  );
+  await expect.element(page.getByRole("button", { name: "Secure all (3)" })).toBeEnabled();
+  const target = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  expect(readComposerDraftPrompt(target)).toBe("Use these services\n");
+  expect(hasPendingKeys(scopedThreadKey(target))).toBe(true);
+  window.dispatchEvent(new Event("beforeunload"));
+  expect(Object.values(localStorage).join()).not.toContain("sk-or-v1-");
+
+  await page.getByRole("button", { name: "REMOVE_KEY", exact: true }).click();
+  await page.getByRole("button", { name: "Paste as is", exact: true }).click();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect
+    .element(page.getByRole("button", { name: "REMOVE_KEY", exact: true }))
+    .not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Secure all (2)" }).click();
+  await expect
+    .element(page.getByRole("button", { name: "Secure all (2)" }))
+    .not.toBeInTheDocument();
+  expect(storeKey.mock.calls.map(([input]) => Redacted.value(input.value))).toEqual([
+    first,
+    second,
+  ]);
+  await expect.element(editor.getByText("FIRST_KEY", { exact: true })).toBeVisible();
+  await expect.element(editor.getByText("SECOND_KEY", { exact: true })).toBeVisible();
+  const prompt = readComposerDraftPrompt(target);
+  expect(prompt).toContain(`/state/secrets/files/${"a".repeat(32)}`);
+  expect(prompt).toContain(`/state/secrets/files/${"b".repeat(32)}`);
+  expect(prompt).not.toContain("sk-or-v1-");
+  expect(hasPendingKeys(scopedThreadKey(target))).toBe(false);
+  window.dispatchEvent(new Event("beforeunload"));
+  expect(Object.values(localStorage).join()).not.toContain("sk-or-v1-");
+  expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(false);
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => {
+    const command = dispatchedCommands().find((command) => command.type === "message.dispatch");
+    expect(command).toBeDefined();
+    const payload = JSON.stringify(command);
+    expect(payload).toContain(`/state/secrets/files/${"a".repeat(32)}`);
+    expect(payload).not.toContain("sk-or-v1-");
+  });
+  await expect.element(editor.getByText("FIRST_KEY", { exact: true })).not.toBeInTheDocument();
+  await expect.element(page.getByText("FIRST_KEY", { exact: true })).toBeVisible();
+});
+
+it("fills a pending secret request on paste without saving or editing the composer", async () => {
+  const thread = threadWithHistory("pasted-api-key-request", 1);
+  const at = DateTime.makeUnsafe("2026-11-27T01:00:00.000Z");
+  const request: SecretRequestItem = {
+    type: "secret_request",
+    id: TurnItemId.make("pasted-api-key-request-card"),
+    threadId: thread.id,
+    runId: thread.runs[0]!.id,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 2,
+    status: "completed",
+    title: null,
+    startedAt: at,
+    completedAt: at,
+    updatedAt: at,
+    label: "Service credential",
+    reason: "The agent needs a key.",
+    placeholder: "Enter the service key",
+    delivery: "file",
+    secretStatus: "pending",
+  };
+  using _environment = installFakeEnvironment([{ ...thread, items: [...thread.items, request] }], {
+    pastedSecretFiles: true,
+  });
+  const save = vi.fn(() => Effect.void);
+  using _rpc = answerRpc(WS_METHODS.secretsAnswerRequest, save);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot brings its router.
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const editor = page.getByTestId("composer-editor");
+  const field = page.getByPlaceholder("Enter the service key");
+  await expect.element(field).toBeVisible();
+  const key = `sk-or-v1-${"d".repeat(64)}`;
+  await pasteText(editor.element(), key);
+  await expect.element(field).toHaveValue(key);
+  await expect.element(field).toHaveAttribute("type", "password");
+  expect(document.activeElement).toBe(field.element());
+  expect(readComposerDraftPrompt(scopeThreadRef(ENVIRONMENT_ID, thread.id))).toBe("");
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("toggles screen sharing privacy from Labs", async () => {
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  using _environment = installFakeEnvironment([threadWithHistory("broadcast-labs", 1)]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(createMemoryHistory({ initialEntries: ["/settings/labs"] }));
+  await router.load();
+  // AppRoot brings its router.
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const toggle = page.getByRole("switch", { name: "Broadcast mode" });
+  await expect.element(toggle).toBeVisible();
+  await expect.element(toggle).not.toBeChecked();
+  const privateLabel = document.createElement("span");
+  privateLabel.setAttribute("data-broadcast-private", "");
+  privateLabel.textContent = "Private connection name";
+  document.body.append(privateLabel);
+  using _label = { [Symbol.dispose]: () => privateLabel.remove() };
+
+  await toggle.click();
+  await expect.element(toggle).toBeChecked();
+  expect(getComputedStyle(privateLabel).visibility).toBe("hidden");
+  await toggle.click();
+  await expect.element(toggle).not.toBeChecked();
+  expect(getComputedStyle(privateLabel).visibility).toBe("visible");
+});
 
 it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
   const style = document.createElement("style");
@@ -1081,4 +1262,214 @@ it("/side sends the draft's attachments and context, and keeps them when it does
       "/side what is this?",
     ]),
   );
+});
+
+it("pastes oversized local files as path chips in full access and keeps the limit error otherwise", async () => {
+  const thread = threadWithHistory("oversized-local-paste", 1);
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByRole("textbox", { name: `Message ${thread.title}`, exact: true });
+  await userEvent.click(editor);
+  await insertText("extract this OLD please");
+  await userEvent.keyboard(
+    "{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{Shift>}{ArrowLeft}{ArrowLeft}{ArrowLeft}{/Shift}",
+  );
+
+  const archive = new File(["x"], "Fight Night Round 3 (USA).7z", {
+    type: "application/x-7z-compressed",
+  });
+  Object.defineProperty(archive, "size", { value: 51 * 1024 * 1024 });
+  const dispatchFilePaste = (files: File[]) => {
+    const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", {
+      value: {
+        types: ["Files", "text/plain"],
+        files,
+        items: files.map((file) => ({
+          kind: "file",
+          type: file.type,
+          getAsFile: () => file,
+          webkitGetAsEntry: () => ({ isDirectory: false }),
+        })),
+        getData: (format: string) =>
+          format === "text/plain" ? files.map((file) => file.name).join("\n") : "",
+      },
+    });
+    editor.element().dispatchEvent(event);
+  };
+
+  {
+    using _bridge = stubGlobal("desktopBridge", {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => [],
+      getPathForFile: (file: File) => `/tmp/${file.name}`,
+      getWindowZoomFactor: () => 1,
+    });
+    await act(() => {
+      dispatchFilePaste([archive]);
+    });
+  }
+
+  await expect
+    .element(page.getByRole("button", { name: "Preview /tmp/Fight Night Round 3 (USA).7z" }))
+    .toBeVisible();
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        text: "extract this [Fight Night Round 3 (USA).7z](/tmp/Fight%20Night%20Round%203%20%28USA%29.7z) please",
+      }),
+    ),
+  );
+
+  // Mixed ordinary-file + oversized local paste mid-prompt keeps both chips together at the caret.
+  const threadRef = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  await userEvent.click(editor);
+  await insertText("check this please");
+  await userEvent.keyboard("{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}");
+  const note = new File(["hello"], "note.txt", { type: "text/plain" });
+  {
+    using _bridge = stubGlobal("desktopBridge", {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => [],
+      getPathForFile: (file: File) => `/tmp/${file.name}`,
+      getWindowZoomFactor: () => 1,
+    });
+    await act(() => {
+      dispatchFilePaste([note, archive]);
+    });
+  }
+  await vi.waitFor(() =>
+    expect(readComposerDraftPrompt(threadRef)).toMatch(
+      /^check this \[note\.txt\]\(t3-context:\/\/v1\/file\/[^)]+\) \[Fight Night Round 3 \(USA\)\.7z\]\(\/tmp\/Fight%20Night%20Round%203%20%28USA%29\.7z\) please$/,
+    ),
+  );
+  await act(() => {
+    useComposerDraftStore.getState().clearComposerContent(threadRef);
+  });
+
+  // On a WSL local backend, Windows paths convert before insertion.
+  {
+    const toLocalBackendPath = vi.fn(async (_backendId: string, windowsPath: string) =>
+      windowsPath.replace(/^C:\\Users\\test\\/, "/mnt/c/Users/test/").replaceAll("\\", "/"),
+    );
+    using _bridge = stubGlobal("desktopBridge", {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => [{ id: "primary", runningDistro: "Ubuntu" }],
+      getPathForFile: (file: File) => `C:\\Users\\test\\${file.name}`,
+      toLocalBackendPath,
+      getWindowZoomFactor: () => 1,
+    });
+    await act(() => {
+      dispatchFilePaste([archive]);
+    });
+    expect(toLocalBackendPath).toHaveBeenCalledWith(
+      "primary",
+      "C:\\Users\\test\\Fight Night Round 3 (USA).7z",
+    );
+    await expect
+      .element(
+        page.getByRole("button", {
+          name: "Preview /mnt/c/Users/test/Fight Night Round 3 (USA).7z",
+        }),
+      )
+      .toBeVisible();
+  }
+
+  // Outside full access, the same local file still hits the attachment size limit error.
+  await act(() => {
+    useComposerDraftStore.getState().clearComposerContent(threadRef);
+    useComposerDraftStore.getState().setRuntimeMode(threadRef, "approval-required");
+  });
+  {
+    using _bridge = stubGlobal("desktopBridge", {
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBootstraps: () => [],
+      getPathForFile: (file: File) => `/tmp/${file.name}`,
+      getWindowZoomFactor: () => 1,
+    });
+    await act(() => {
+      dispatchFilePaste([archive]);
+    });
+  }
+  await expect.element(page.getByText(/exceeds the .* attachment limit\./)).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Preview /tmp/Fight Night Round 3 (USA).7z" }))
+    .not.toBeInTheDocument();
+});
+
+it("refuses oversized local-path fallback on an unverified saved loopback connection", async () => {
+  const thread = threadWithHistory("oversized-unverified-loopback", 1);
+  using _environment = installFakeEnvironment([thread], {
+    acceptCommands: true,
+    connectionTarget: new BearerConnectionTarget({
+      environmentId: ENVIRONMENT_ID,
+      label: "Loopback tunnel",
+      connectionId: "saved-loopback-tunnel",
+    }),
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    router: false,
+  });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByRole("textbox", { name: `Message ${thread.title}`, exact: true });
+  await userEvent.click(editor);
+
+  const archive = new File(["x"], "TunnelArchive.7z", {
+    type: "application/x-7z-compressed",
+  });
+  Object.defineProperty(archive, "size", { value: 51 * 1024 * 1024 });
+  const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "clipboardData", {
+    value: {
+      types: ["Files", "text/plain"],
+      files: [archive],
+      items: [
+        {
+          kind: "file",
+          type: archive.type,
+          getAsFile: () => archive,
+          webkitGetAsEntry: () => ({ isDirectory: false }),
+        },
+      ],
+      getData: (format: string) => (format === "text/plain" ? archive.name : ""),
+    },
+  });
+  {
+    using _bridge = stubGlobal("desktopBridge", {
+      getLocalEnvironmentEnabled: () => false,
+      getLocalEnvironmentBootstraps: () => [],
+      getPathForFile: (file: File) => `/tmp/${file.name}`,
+      getWindowZoomFactor: () => 1,
+    });
+    await act(() => {
+      editor.element().dispatchEvent(event);
+    });
+  }
+
+  await expect.element(page.getByText(/exceeds the .* attachment limit\./)).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Preview /tmp/TunnelArchive.7z" }))
+    .not.toBeInTheDocument();
 });

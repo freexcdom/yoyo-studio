@@ -6,11 +6,17 @@ import {
   pickableProjectGroups,
 } from "@t3tools/client-runtime/state/project-grouping";
 import {
+  buildScopedProjectIdToLogicalKeyMap,
   buildSidebarProjectPickerEntries,
   buildSidebarProjectSnapshots,
   resolveSidebarProjectScopeKey,
   getSidebarProjectSettingsKey,
 } from "./sidebarProjectGrouping";
+import {
+  deriveSidebarDepartmentFilterModel,
+  SIDEBAR_DEPARTMENT_FILTER_ALL,
+} from "./components/sidebar/sidebarDepartmentFilter.logic";
+import type { ProjectDepartment } from "./state/departments/storage";
 import type { Project } from "./types";
 
 const primaryEnvironmentId = EnvironmentId.make("env-primary");
@@ -340,5 +346,120 @@ describe("environment grouping", () => {
       preferredProjectRef: { environmentId: current.environmentId, projectId: current.id },
     });
     expect(entries.map((entry) => entry.group.displayName)).toEqual(["current", "pinned", "other"]);
+  });
+
+  it("maps cross-environment scratch projects to the merged sidebar scratch key while preserving ordinary repository keys", () => {
+    const localScratch = makeProject({
+      id: ProjectId.make("local-scratch"),
+      environmentId: primaryEnvironmentId,
+      title: "No project",
+      workspaceRoot: "/local/scratch",
+      isScratch: true,
+    });
+    const remoteScratch = makeProject({
+      id: ProjectId.make("remote-scratch"),
+      environmentId: remoteEnvironmentId,
+      title: "No project",
+      workspaceRoot: "/remote/scratch",
+      isScratch: true,
+    });
+    const localRepo = makeProject({
+      id: ProjectId.make("local-repo"),
+      environmentId: primaryEnvironmentId,
+      title: "shared-repo",
+      workspaceRoot: "/local/shared-repo",
+      repositoryIdentity,
+    });
+    const remoteRepo = makeProject({
+      id: ProjectId.make("remote-repo"),
+      environmentId: remoteEnvironmentId,
+      title: "shared-repo",
+      workspaceRoot: "/remote/shared-repo",
+      repositoryIdentity,
+    });
+    const projects = [localScratch, remoteScratch, localRepo, remoteRepo];
+
+    for (const mode of ["repository", "separate"] as const) {
+      const settings = { ...defaultGroupingSettings, sidebarProjectGroupingMode: mode };
+      const sidebarGroups = buildSidebarProjectSnapshots({
+        projects,
+        groupScratchProjects: true,
+        settings,
+        primaryEnvironmentId,
+        resolveEnvironmentLabel: (envId) => (envId === remoteEnvironmentId ? "remote" : "local"),
+      });
+      const keyMap = buildScopedProjectIdToLogicalKeyMap({
+        projects,
+        settings,
+        primaryEnvironmentId,
+        groupScratchProjects: true,
+      });
+
+      const scratchGroup = sidebarGroups.find((group) => group.isScratch)!;
+      expect(scratchGroup.projectKey).toBe("\0no-project");
+      expect(keyMap.get(`${localScratch.environmentId}:${localScratch.id}`)).toBe(
+        scratchGroup.projectKey,
+      );
+      expect(keyMap.get(`${remoteScratch.environmentId}:${remoteScratch.id}`)).toBe(
+        scratchGroup.projectKey,
+      );
+
+      // A department created via RoomsPage's resolved key for the remote scratch workspace
+      // must be visible in Sidebar's department filter bar for the merged scratch project.
+      const remoteScratchDeptKey = keyMap.get(
+        `${remoteScratch.environmentId}:${remoteScratch.id}`,
+      )!;
+      const dept: ProjectDepartment = {
+        id: "dept-scratch-ops",
+        projectKey: remoteScratchDeptKey,
+        name: "Scratch Ops",
+        icon: "code",
+        color: "blue",
+        roomId: null,
+        threadKeys: [],
+        collapsed: false,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      };
+      const filterModel = deriveSidebarDepartmentFilterModel({
+        scopedProjectGroups: [scratchGroup],
+        departments: [dept],
+        threads: [],
+        delegatedUnderParent: new Set(),
+        requestedFilter: SIDEBAR_DEPARTMENT_FILTER_ALL,
+        existingRoomIds: new Set(),
+        localLastVisitedAtById: {},
+        hiddenThreadKeys: new Set(),
+        muteAgentTriggeredCompletions: false,
+      });
+      expect(filterModel.visible).toBe(true);
+      expect(filterModel.departments.map((chip) => chip.department.id)).toEqual([
+        "dept-scratch-ops",
+      ]);
+
+      // Ordinary cross-environment repositories stay aligned with Sidebar snapshots in every mode.
+      const localRepoGroup = sidebarGroups.find((group) =>
+        group.memberProjectRefs.some(
+          (ref) => ref.environmentId === localRepo.environmentId && ref.projectId === localRepo.id,
+        ),
+      )!;
+      const remoteRepoGroup = sidebarGroups.find((group) =>
+        group.memberProjectRefs.some(
+          (ref) =>
+            ref.environmentId === remoteRepo.environmentId && ref.projectId === remoteRepo.id,
+        ),
+      )!;
+      expect(keyMap.get(`${localRepo.environmentId}:${localRepo.id}`)).toBe(
+        localRepoGroup.projectKey,
+      );
+      expect(keyMap.get(`${remoteRepo.environmentId}:${remoteRepo.id}`)).toBe(
+        remoteRepoGroup.projectKey,
+      );
+      if (mode === "repository") {
+        expect(localRepoGroup.projectKey).toBe(remoteRepoGroup.projectKey);
+      } else {
+        expect(localRepoGroup.projectKey).not.toBe(remoteRepoGroup.projectKey);
+      }
+    }
   });
 });

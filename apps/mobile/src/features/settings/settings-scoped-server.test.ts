@@ -21,7 +21,7 @@ const firstProject = "first-project" as ProjectId;
 const secondProject = "second-project" as ProjectId;
 
 describe("mobile usage-limit settings across environments", () => {
-  it.each(["autoResumeLimitedThreads", "snoozeLimitedThreads"] as const)(
+  it.each(["autoResumeLimitedThreads", "snoozeLimitedThreads", "autoLightenLongThreads"] as const)(
     "shows %s as mixed and can enable it everywhere without changing other settings",
     (key) => {
       const targets = resolveMobileSettingsTargets(
@@ -54,6 +54,26 @@ describe("mobile usage-limit settings across environments", () => {
       expect(uniformMobileSetting([], key)).toBeNull();
     },
   );
+
+  it("tracks autoLightenItemThreshold across environments and refuses project-scoped overrides", () => {
+    const targets = resolveMobileSettingsTargets(
+      [
+        environment(firstId, { ...DEFAULT_SERVER_SETTINGS, autoLightenItemThreshold: 3_000 }),
+        environment(secondId, { ...DEFAULT_SERVER_SETTINGS, autoLightenItemThreshold: 5_000 }),
+      ],
+      null,
+    );
+    expect(uniformMobileSetting(targets, "autoLightenItemThreshold")).toBeNull();
+    expect(
+      planMobileScopedSettingsPatch(targets, false, { autoLightenItemThreshold: 5_000 }),
+    ).toEqual([
+      { environmentId: firstId, patch: { autoLightenItemThreshold: 5_000 } },
+      { environmentId: secondId, patch: { autoLightenItemThreshold: 5_000 } },
+    ]);
+    expect(
+      planMobileScopedSettingsPatch(targets, true, { autoLightenItemThreshold: 5_000 }),
+    ).toEqual([]);
+  });
 });
 
 function environment(environmentId: EnvironmentId, settings: ServerSettings): SettingsTarget {

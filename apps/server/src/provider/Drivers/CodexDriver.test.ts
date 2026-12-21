@@ -7,8 +7,21 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
+  EnvironmentId,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  collectCodexCreditAccounts,
+  collectLimitAccounts,
+  collectProviderUsageLimits,
+} from "@t3tools/shared/usageLimits";
+import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -25,6 +38,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { vi } from "vite-plus/test";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../../config.ts";
@@ -39,10 +53,12 @@ import {
   resolveLatestProviderVersion,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import { codexAppServerArgs } from "../codexLaunchArgs.ts";
+import { readSnapshotRetentionKey } from "@t3tools/provider-core/server/driver";
 import { CodexDriver } from "./CodexDriver.ts";
 import * as CodexAdapterV2 from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProviderCredentialStore from "../ProviderCredentialStore.ts";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
@@ -62,6 +78,7 @@ const layerDeps = ServerConfig.layerTest(process.cwd(), {
   Layer.provideMerge(
     Layer.mock(CodexInstallation.CodexInstallation)({
       managedDirectory: "unused-managed-installation",
+      compatibility: () => Effect.undefined,
     }),
   ),
   Layer.provideMerge(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
@@ -107,6 +124,190 @@ const noSpawn = ChildProcessSpawner.make(() =>
   Effect.die("Disabled Codex must not spawn a process"),
 );
 const encodeCredentials = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const encodeJsonRpcFrame = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeJsonRpcFrame = Schema.decodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      id: Schema.optionalKey(Schema.Number),
+      method: Schema.String,
+    }),
+  ),
+);
+
+// Deliver watch signals from a clock timer so they reach the debounce during the adjust.
+const fromTimer = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(Effect.delay("1 millis"), Effect.forkChild);
+
+const parentWatches = vi.hoisted(
+  () => new Map<string, ((event: string, filename: string | null) => void) | undefined>(),
+);
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  const watch = (...args: Parameters<typeof actual.watch>) => {
+    const [path, listener] = args;
+    if (typeof path !== "string" || !parentWatches.has(path)) return actual.watch(...args);
+    parentWatches.set(path, listener as (event: string, filename: string | null) => void);
+    return { on: () => undefined, close: () => undefined };
+  };
+  return { ...actual, watch };
+});
+
+const codexWatchSpawner = (fs: FileSystem.FileSystem, codexHome: string, authPath: string) =>
+  ChildProcessSpawner.make((command) =>
+    Effect.gen(function* () {
+      if (!ChildProcess.isStandardCommand(command) || !command.args.includes("app-server")) {
+        return yield* PlatformError.badArgument({
+          module: "ChildProcessSpawner",
+          method: "spawn",
+          description: "The watch fixture only serves app-server requests",
+        });
+      }
+      const output = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+      const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+      return ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(902_000_002),
+        exitCode: Deferred.await(exited),
+        isRunning: Deferred.isDone(exited).pipe(Effect.map((done) => !done)),
+        kill: () =>
+          Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)).pipe(
+            Effect.andThen(Queue.end(output)),
+            Effect.asVoid,
+          ),
+        unref: Effect.succeed(Effect.void),
+        stdin: Sink.forEach((chunk: string | Uint8Array) =>
+          Effect.forEach(
+            (typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk))
+              .split("\n")
+              .filter(Boolean),
+            (line) =>
+              Effect.gen(function* () {
+                const { id, method } = decodeJsonRpcFrame(line);
+                if (id === undefined) return;
+                let result: unknown;
+                switch (method) {
+                  case "initialize":
+                    result = {
+                      codexHome,
+                      platformFamily: "windows",
+                      platformOs: "windows",
+                      userAgent: "codex/0.171.0",
+                    };
+                    break;
+                  case "account/read":
+                    result = {
+                      account: (yield* fs.exists(authPath)) ? { type: "apiKey" } : null,
+                      requiresOpenaiAuth: true,
+                    };
+                    break;
+                  case "skills/list":
+                    result = { data: [] };
+                    break;
+                  case "config/read":
+                    result = { config: {}, origins: {} };
+                    break;
+                  case "model/list":
+                    result = { data: [], nextCursor: null };
+                    break;
+                  default:
+                    return yield* Effect.die(`Unexpected Codex watch fixture request: ${method}`);
+                }
+                yield* Queue.offer(
+                  output,
+                  new TextEncoder().encode(`${encodeJsonRpcFrame({ id, result })}\n`),
+                );
+              }),
+            { discard: true },
+          ),
+        ),
+        stdout: Stream.fromQueue(output),
+        stderr: Stream.empty,
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+      });
+    }),
+  );
+
+const makeCodexWatchFixture = Effect.fn("CodexDriver.test.makeCodexWatchFixture")(function* (
+  initiallySignedIn: boolean,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const host = yield* ProviderHost.ProviderHost;
+  const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-home-watch-" });
+  const codexHome = NodePath.join(parent, "home");
+  const authPath = NodePath.join(codexHome, "auth.json");
+  const signIn = fs.writeFileString(authPath, '{"OPENAI_API_KEY":"fixture-key"}');
+  if (initiallySignedIn) {
+    yield* fs.makeDirectory(codexHome);
+    yield* signIn;
+  }
+  yield* Effect.acquireRelease(
+    Effect.sync(() => parentWatches.set(parent, undefined)),
+    () => Effect.sync(() => parentWatches.delete(parent)),
+  );
+
+  const homeChecks = yield* Queue.unbounded<boolean>();
+  const watchAttempts = yield* Queue.unbounded<{
+    readonly events: Queue.Queue<FileSystem.WatchEvent>;
+    readonly ready: Deferred.Deferred<void>;
+  } | null>();
+  const serverReady = yield* Deferred.make<void>();
+  const instance = yield* CodexDriver.create({
+    instanceId: ProviderInstanceId.make("codex-home-watch"),
+    displayName: "Codex home watch",
+    enabled: true,
+    environment: [],
+    config: { ...CodexDriver.defaultConfig(), homePath: codexHome },
+  }).pipe(
+    Effect.provideService(FileSystem.FileSystem, {
+      ...fs,
+      exists: (path) =>
+        path === codexHome
+          ? fs.exists(path).pipe(Effect.tap((exists) => Queue.offer(homeChecks, exists)))
+          : fs.exists(path),
+      watch: (path, options) =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            expect(path).toBe(codexHome);
+            if (!(yield* fs.exists(path))) {
+              yield* Queue.offer(watchAttempts, null);
+              return Stream.fail(
+                PlatformError.systemError({
+                  _tag: "NotFound",
+                  module: "FileSystem",
+                  method: "watch",
+                  pathOrDescriptor: path,
+                }),
+              );
+            }
+            const events = yield* Queue.unbounded<FileSystem.WatchEvent>();
+            const ready = yield* Deferred.make<void>();
+            yield* Queue.offer(watchAttempts, { events, ready });
+            return Stream.fromEffect(
+              Deferred.await(ready).pipe(Effect.andThen(Effect.sync(() => options?.onReady?.()))),
+            ).pipe(Stream.drain, Stream.concat(Stream.fromQueue(events)));
+          }),
+        ),
+    }),
+    Effect.provideService(
+      ChildProcessSpawner.ChildProcessSpawner,
+      codexWatchSpawner(fs, codexHome, authPath),
+    ),
+    Effect.provideService(ProviderHost.ProviderHost, {
+      ...host,
+      awaitServerReady: Deferred.await(serverReady),
+    }),
+  );
+  const authChanges = yield* instance.snapshot.streamChanges.pipe(
+    Stream.map((snapshot) => snapshot.auth.status),
+    Stream.filter((status) => status !== "unknown"),
+    Stream.changes,
+    Stream.toQueue({ capacity: "unbounded" }),
+  );
+  yield* Deferred.succeed(serverReady, undefined);
+  return { fs, parent, codexHome, signIn, homeChecks, watchAttempts, authChanges, instance };
+});
 
 it.layer(layerTest)("CodexDriver", (it) => {
   const checkManagedAccount = (replacementTiming: "unchanged" | "during-probe") =>
@@ -904,13 +1105,20 @@ it.layer(layerTest)("CodexDriver", (it) => {
     { skip: windowsHost },
   );
 
-  it.effect("probes again when auth.json in the Codex home changes", () =>
+  it.effect("reprobes for auth.json and config.toml changes within the same Codex home", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-auth-watch-" });
+      const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-auth-watch-" });
+      const codexHome = NodePath.join(parent, "home");
+      yield* fs.makeDirectory(codexHome, { mode: 0o700 });
+      yield* Effect.acquireRelease(
+        Effect.sync(() => parentWatches.set(parent, undefined)),
+        () => Effect.sync(() => parentWatches.delete(parent)),
+      );
       const watchedPath = yield* Deferred.make<string>();
       const homeEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
       const probes = yield* Queue.unbounded<void>();
+      let homeWatches = 0;
       yield* CodexDriver.create({
         instanceId: ProviderInstanceId.make("codex-auth-watch"),
         displayName: "Codex auth watch",
@@ -921,9 +1129,15 @@ it.layer(layerTest)("CodexDriver", (it) => {
         // OS watchers can miss events written right after they start, so the test supplies them.
         Effect.provideService(FileSystem.FileSystem, {
           ...fs,
-          watch: (path) =>
+          watch: (path, options) =>
             Stream.unwrap(
-              Deferred.succeed(watchedPath, path).pipe(Effect.as(Stream.fromQueue(homeEvents))),
+              Effect.sync(() => {
+                homeWatches += 1;
+                options?.onReady?.();
+              }).pipe(
+                Effect.andThen(Deferred.succeed(watchedPath, path)),
+                Effect.as(Stream.fromQueue(homeEvents)),
+              ),
             ),
         }),
         Effect.provideService(
@@ -946,11 +1160,707 @@ it.layer(layerTest)("CodexDriver", (it) => {
       );
       expect(yield* Deferred.await(watchedPath)).toBe(codexHome);
       yield* Queue.take(probes);
+      const notifyParent = parentWatches.get(parent);
+      if (!notifyParent) return yield* Effect.die("Expected the Codex home's parent to be watched");
 
-      yield* Queue.offer(homeEvents, { _tag: "Update", path: "auth.json" });
-      yield* TestClock.adjust("250 millis");
+      yield* fs.writeFileString(NodePath.join(codexHome, "models_cache.json"), "{}");
+      yield* fromTimer(Effect.sync(() => notifyParent("change", "home")));
+      yield* TestClock.adjust("2 seconds");
+      expect([homeWatches, yield* Queue.size(probes)]).toEqual([1, 0]);
 
+      yield* fs.chmod(codexHome, 0o700);
+      yield* fromTimer(Effect.sync(() => notifyParent("rename", "home")));
+      yield* TestClock.adjust("2 seconds");
+      expect([homeWatches, yield* Queue.size(probes)]).toEqual([1, 0]);
+
+      yield* fromTimer(Queue.offer(homeEvents, { _tag: "Update", path: "auth.json" }));
+      yield* TestClock.adjust("251 millis");
+      yield* Queue.take(probes);
+
+      yield* fromTimer(Queue.offer(homeEvents, { _tag: "Update", path: "config.toml" }));
+      yield* TestClock.adjust("251 millis");
       yield* Queue.take(probes);
     }),
+  );
+
+  it.effect.each(["parent event", "interval fallback"] as const)(
+    "publishes CLI sign-in after a missing Codex home is created and watched via %s",
+    (trigger) =>
+      Effect.gen(function* () {
+        const { fs, parent, codexHome, signIn, homeChecks, watchAttempts, authChanges, instance } =
+          yield* makeCodexWatchFixture(false);
+        expect(yield* Queue.take(watchAttempts)).toBeNull();
+        expect(yield* Queue.take(authChanges)).toBe("unauthenticated");
+        expect(yield* Queue.take(homeChecks)).toBe(false);
+
+        yield* fs.makeDirectory(codexHome);
+        yield* signIn;
+        if (trigger === "parent event") {
+          const notifyParent = parentWatches.get(parent);
+          if (!notifyParent)
+            return yield* Effect.die("Expected the Codex home's parent to be watched");
+          notifyParent("rename", "home");
+        } else {
+          yield* TestClock.adjust("1 second");
+        }
+        const watch = yield* Queue.take(watchAttempts);
+        expect(watch).not.toBeNull();
+        if (watch === null)
+          return yield* Effect.die("Expected the newly created home to be watched");
+
+        // The CLI wrote auth.json before the watcher could report any child events.
+        yield* TestClock.adjust("250 millis");
+        expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+        yield* fromTimer(Deferred.succeed(watch.ready, undefined));
+        yield* TestClock.adjust("251 millis");
+        expect(yield* Queue.take(authChanges)).toBe("authenticated");
+      }),
+  );
+
+  it.effect("publishes sign-out after home replacement and sign-in from the new watch", () =>
+    Effect.gen(function* () {
+      const { fs, parent, codexHome, signIn, watchAttempts, authChanges, instance } =
+        yield* makeCodexWatchFixture(true);
+      const original = yield* Queue.take(watchAttempts);
+      if (original === null) return yield* Effect.die("Expected the original home to be watched");
+      yield* Deferred.succeed(original.ready, undefined);
+      expect(yield* Queue.take(authChanges)).toBe("authenticated");
+
+      yield* fs.rename(codexHome, NodePath.join(parent, "previous"));
+      yield* fs.makeDirectory(codexHome);
+      const notifyParent = parentWatches.get(parent);
+      if (!notifyParent) return yield* Effect.die("Expected the Codex home's parent to be watched");
+      notifyParent("rename", "home");
+      const replacement = yield* Queue.take(watchAttempts);
+      if (replacement === null)
+        return yield* Effect.die("Expected the replacement home to be watched");
+
+      // The old watch follows the moved directory and sees no change to auth.json.
+      expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("authenticated");
+      yield* fromTimer(Deferred.succeed(replacement.ready, undefined));
+      yield* TestClock.adjust("251 millis");
+      expect(yield* Queue.take(authChanges)).toBe("unauthenticated");
+
+      yield* signIn;
+      yield* fromTimer(Queue.offer(replacement.events, { _tag: "Create", path: "auth.json" }));
+      yield* TestClock.adjust("251 millis");
+      expect(yield* Queue.take(authChanges)).toBe("authenticated");
+    }),
+  );
+
+  it.effect(
+    "orders live credits across sessions, invalidates failed probes, and binds delivery to the launch account",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-auth-retain-" });
+        const authPath = NodePath.join(codexHome, "auth.json");
+        const cachePath = NodePath.join(codexHome, "models_cache.json");
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:00:00.000Z"));
+        yield* fs.writeFileString(authPath, '{"tokens":{"account_id":"acct-1"}}');
+        yield* fs.writeFileString(cachePath, '{"fetched_at":"2026-11-29T13:00:00.000Z"}');
+
+        let shouldFailProbe = false;
+        let shouldFailRateLimits = false;
+        const initialProbeEntered = yield* Deferred.make<void>();
+        const resumeInitialProbe = yield* Deferred.make<void>();
+        let pauseInitialProbe = true;
+        const switchingSessionEntered = yield* Deferred.make<void>();
+        const resumeSwitchingSession = yield* Deferred.make<void>();
+        const recheckingAccount = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
+        let observeAccountRecheck = false;
+        let appServerSpawns = 0;
+        let cacheStampSeq = 0;
+        const outputs: Queue.Queue<Uint8Array, Cause.Done>[] = [];
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (!ChildProcess.isStandardCommand(command) || !command.args.includes("app-server")) {
+              return yield* PlatformError.badArgument({
+                module: "ChildProcessSpawner",
+                method: "spawn",
+                description: "version probe unavailable",
+              });
+            }
+            appServerSpawns += 1;
+            const output = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+            outputs.push(output);
+            const isAccountB = (yield* fs.readFileString(authPath)).includes("acct-2");
+            const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+            const exitWith = (code: number) =>
+              Deferred.succeed(exited, ChildProcessSpawner.ExitCode(code)).pipe(
+                Effect.andThen(Queue.end(output)),
+                Effect.asVoid,
+              );
+            if (shouldFailProbe) {
+              yield* exitWith(1);
+            }
+            const respond = (id: unknown, result: unknown) =>
+              Queue.offer(
+                output,
+                new TextEncoder().encode(`${encodeJsonRpcFrame({ id, result })}\n`),
+              );
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(902_000_000),
+              exitCode: Deferred.await(exited),
+              isRunning: Effect.map(Deferred.isDone(exited), (done) => !done),
+              kill: () => exitWith(0),
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.forEach((chunk: string | Uint8Array) =>
+                Effect.forEach(
+                  (typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk))
+                    .split("\n")
+                    .filter(Boolean),
+                  (line) => {
+                    const frame = decodeJsonRpcFrame(line);
+                    if (frame.id === undefined) return Effect.void;
+                    switch (frame.method) {
+                      case "initialize": {
+                        cacheStampSeq += 1;
+                        return DateTime.now.pipe(
+                          Effect.flatMap((now) =>
+                            fs.writeFileString(
+                              cachePath,
+                              JSON.stringify({
+                                fetched_at: DateTime.formatIso(
+                                  DateTime.add(now, { milliseconds: cacheStampSeq }),
+                                ),
+                              }),
+                            ),
+                          ),
+                          Effect.ignore,
+                          Effect.andThen(
+                            respond(frame.id, {
+                              codexHome,
+                              platformFamily: "windows",
+                              platformOs: "windows",
+                              userAgent: "codex/0.171.0",
+                            }),
+                          ),
+                        );
+                      }
+                      case "account/read": {
+                        const response = respond(frame.id, {
+                          account: { type: "chatgpt", email: "alice@example.com", planType: "pro" },
+                          requiresOpenaiAuth: true,
+                        });
+                        if (!pauseInitialProbe) return response;
+                        pauseInitialProbe = false;
+                        return Deferred.succeed(initialProbeEntered, undefined).pipe(
+                          Effect.andThen(Deferred.await(resumeInitialProbe)),
+                          Effect.andThen(response),
+                        );
+                      }
+                      case "skills/list":
+                        return respond(frame.id, { data: [] });
+                      case "config/read":
+                        return respond(frame.id, { config: {}, origins: {} });
+                      case "account/rateLimits/read":
+                        if (shouldFailRateLimits) {
+                          return Queue.offer(
+                            output,
+                            new TextEncoder().encode(
+                              `${encodeJsonRpcFrame({
+                                id: frame.id,
+                                error: { code: -32603, message: "usage service unavailable" },
+                              })}\n`,
+                            ),
+                          );
+                        }
+                        return respond(frame.id, {
+                          accountId: isAccountB ? "ws-2" : "ws-1",
+                          rateLimits: {
+                            limitId: "codex",
+                            planType: "pro",
+                            primary: null,
+                            secondary: { usedPercent: 100 },
+                            credits: {
+                              hasCredits: true,
+                              unlimited: false,
+                              balance: isAccountB ? "75" : "44281",
+                            },
+                          },
+                          rateLimitsByLimitId: null,
+                          rateLimitResetCredits: null,
+                        });
+                      case "model/list":
+                        return respond(frame.id, {
+                          data: [
+                            {
+                              id: "gpt-6.2-sol",
+                              model: "gpt-6.2-sol",
+                              displayName: "GPT-6.2-Sol",
+                              description: "Sol",
+                              hidden: false,
+                              isDefault: true,
+                              defaultReasoningEffort: "medium",
+                              supportedReasoningEfforts: [],
+                              additionalSpeedTiers: [],
+                              serviceTiers: [],
+                            },
+                          ],
+                          nextCursor: null,
+                        });
+                      default:
+                        return respond(frame.id, {});
+                    }
+                  },
+                  { discard: true },
+                ),
+              ),
+              stdout: Stream.fromQueue(output),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            });
+          }),
+        );
+
+        const homeEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+        const handled = yield* Queue.unbounded<void>();
+        const factoryContext = yield* Layer.build(CodexAdapterV2.layerAppServerClientFactory).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const factory = yield* Effect.service(CodexAdapterV2.CodexAppServerClientFactory).pipe(
+          Effect.provide(factoryContext),
+        );
+        const host = yield* ProviderHost.ProviderHost;
+        let backgroundChecks = 0;
+        const instance = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("codex-auth-retain"),
+          displayName: "Codex auth retain",
+          enabled: true,
+          environment: [],
+          config: { ...CodexDriver.defaultConfig(), homePath: codexHome },
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            watch: () => Stream.fromQueue(homeEvents),
+          }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(CodexAdapterV2.CodexAppServerClientFactory, {
+            open: (input) =>
+              (input.threadId === "codex-account-b"
+                ? Deferred.succeed(switchingSessionEntered, undefined).pipe(
+                    Effect.andThen(Deferred.await(resumeSwitchingSession)),
+                  )
+                : Effect.void
+              ).pipe(
+                Effect.andThen(factory.open(input)),
+                Effect.map((client) => ({
+                  ...client,
+                  request: (method, payload) =>
+                    (observeAccountRecheck && method === "account/read"
+                      ? Effect.fiber.pipe(
+                          Effect.tap((fiber) => Deferred.succeed(recheckingAccount, fiber)),
+                        )
+                      : Effect.void
+                    ).pipe(Effect.andThen(client.request(method, payload))),
+                  handleServerNotification: (method, handler) =>
+                    client.handleServerNotification(method, (payload) =>
+                      method === "account/rateLimits/updated"
+                        ? handler(payload).pipe(Effect.tap(() => Queue.offer(handled, undefined)))
+                        : handler(payload),
+                    ),
+                })),
+              ),
+          }),
+          Effect.provideService(ProviderHost.ProviderHost, {
+            ...host,
+            awaitServerReady: Effect.never,
+            shouldRunBackgroundWork: () =>
+              Effect.sync(() => {
+                backgroundChecks += 1;
+                return true;
+              }),
+          }),
+        );
+
+        const openSession = (name: string) =>
+          instance.orchestrationAdapter
+            .openSession({
+              threadId: ThreadId.make(name),
+              providerSessionId: ProviderSessionId.make(name),
+              modelSelection: { instanceId: instance.instanceId, model: "gpt-6.2-sol" },
+              runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: codexHome,
+              }),
+            })
+            .pipe(Effect.map(() => outputs.at(-1)!));
+        const initialRefresh = yield* instance.snapshot.refresh.pipe(Effect.forkScoped);
+        yield* Deferred.await(initialProbeEntered);
+        const oldSession = yield* openSession("codex-account-a-earlier");
+        yield* Deferred.succeed(resumeInitialProbe, undefined);
+        const initial = yield* Fiber.join(initialRefresh);
+        expect(initial.status).toBe("ready");
+        expect(initial.models.map((model) => model.slug)).toContain("gpt-6.2-sol");
+        expect(initial.usageLimits?.unavailable?.reason).not.toBe("probeFailed");
+        expect(initial.usageLimits?.credits?.balance).toBe("44281");
+        expect(initial.auth.workspaceId).toBe("ws-1");
+        const secondOldSession = yield* openSession("codex-account-a-later");
+        const sendBalance = (output: Queue.Queue<Uint8Array, Cause.Done>, balance: string | null) =>
+          Queue.offer(
+            output,
+            new TextEncoder().encode(
+              `${encodeJsonRpcFrame({
+                method: "account/rateLimits/updated",
+                params: {
+                  rateLimits: {
+                    credits: { hasCredits: balance !== null, unlimited: false, balance },
+                  },
+                },
+              })}\n`,
+            ),
+          );
+        const notifyBalance = (
+          output: Queue.Queue<Uint8Array, Cause.Done>,
+          balance: string | null,
+        ) => sendBalance(output, balance).pipe(Effect.andThen(Queue.take(handled)));
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:00:10.000Z"));
+        yield* notifyBalance(oldSession, "44280");
+        const afterSpend = yield* instance.snapshot.getSnapshot;
+        expect(afterSpend.usageLimits?.credits?.balance).toBe("44280");
+        expect(afterSpend.usageLimits?.windows).toEqual(initial.usageLimits?.windows);
+
+        yield* fs.writeFileString(NodePath.join(codexHome, "config.toml"), "# same account\n");
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:00:11.000Z"));
+        expect((yield* instance.snapshot.refresh).auth.workspaceId).toBe("ws-1");
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:00:12.000Z"));
+        yield* notifyBalance(oldSession, "44279");
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.credits?.balance).toBe("44279");
+
+        yield* fs.writeFileString(authPath, '{\n  "tokens": { "account_id": "acct-1" }\n}\n');
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:00:13.000Z"));
+        expect((yield* instance.snapshot.refresh).auth.workspaceId).toBe("ws-1");
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:00:14.000Z"));
+        yield* notifyBalance(oldSession, "44278");
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.credits?.balance).toBe("44278");
+        yield* fs.writeFileString(
+          authPath,
+          JSON.stringify({
+            tokens: { account_id: "acct-1", access_token: "rotated-test-token" },
+            last_refresh: "2026-11-29T14:00:15.000Z",
+          }),
+        );
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:00:15.000Z"));
+        expect((yield* instance.snapshot.refresh).auth.workspaceId).toBe("ws-1");
+        observeAccountRecheck = true;
+        yield* Queue.offer(
+          oldSession,
+          new TextEncoder().encode(
+            `${encodeJsonRpcFrame({
+              method: "account/updated",
+              params: { authMode: "chatgpt", planType: "pro" },
+            })}\n`,
+          ),
+        );
+        yield* Fiber.await(yield* Deferred.await(recheckingAccount));
+        observeAccountRecheck = false;
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:00:16.000Z"));
+        yield* notifyBalance(oldSession, "44277");
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.credits?.balance).toBe("44277");
+
+        shouldFailRateLimits = true;
+        const unverifiedSession = yield* openSession("codex-account-unverified");
+        shouldFailRateLimits = false;
+        yield* notifyBalance(unverifiedSession, "44276");
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.credits?.balance).toBe("44277");
+
+        const clearedAt = "2026-11-29T14:00:30.000Z";
+        yield* TestClock.setTime(Date.parse(clearedAt));
+        yield* notifyBalance(secondOldSession, null);
+        const cleared = (yield* instance.snapshot.getSnapshot).usageLimits;
+        expect(cleared?.credits).toEqual({
+          hasCredits: false,
+          unlimited: false,
+          checkedAt: clearedAt,
+        });
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:00:20.000Z"));
+        yield* notifyBalance(oldSession, "44279");
+        expect((yield* instance.snapshot.getSnapshot).usageLimits).toBe(cleared);
+
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:00:35.000Z"));
+        yield* notifyBalance(oldSession, "44280");
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.credits?.balance).toBe("44280");
+        const failedAt = "2026-11-29T14:00:40.000Z";
+        yield* TestClock.setTime(Date.parse(failedAt));
+        shouldFailRateLimits = true;
+        const failedUsage = yield* instance.snapshot.refresh;
+        shouldFailRateLimits = false;
+        expect(failedUsage.auth).toMatchObject({ status: "authenticated", workspaceId: "ws-1" });
+        expect(failedUsage.usageLimits?.windows).toEqual(initial.usageLimits?.windows);
+        expect(failedUsage.usageLimits?.creditsUnavailableAt).toBe(failedAt);
+        expect(failedUsage.usageLimits?.credits).toBeUndefined();
+        const olderAlias = { ...initial, instanceId: ProviderInstanceId.make("codex-older-alias") };
+        for (const providers of [
+          [olderAlias, failedUsage],
+          [failedUsage, olderAlias],
+        ]) {
+          const account = collectProviderUsageLimits(
+            failedUsage.instanceId,
+            providers,
+            [],
+            Date.parse(failedAt),
+          );
+          expect(account?.accounts).toHaveLength(1);
+          expect(account?.accounts[0]?.limits.credits).toBeUndefined();
+          const pooled = collectLimitAccounts(
+            new Map([
+              [
+                EnvironmentId.make("codex-test"),
+                {
+                  entry: { target: { label: "Test" } },
+                  serverConfig: { providers },
+                },
+              ],
+            ]),
+          );
+          expect(pooled).toHaveLength(1);
+          expect(pooled[0]?.limits.credits).toBeUndefined();
+          expect(collectCodexCreditAccounts(providers, failedUsage.instanceId)).toEqual([]);
+        }
+
+        const openingB = yield* openSession("codex-account-b").pipe(Effect.forkScoped);
+        yield* Deferred.await(switchingSessionEntered);
+        yield* fs.writeFileString(authPath, '{"tokens":{"account_id":"acct-2"}}');
+        yield* Deferred.succeed(resumeSwitchingSession, undefined);
+        const newSession = yield* Fiber.join(openingB);
+        expect((yield* instance.snapshot.getSnapshot).auth.workspaceId).toBe("ws-1");
+        yield* notifyBalance(newSession, "74");
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.credits).toBeUndefined();
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:03:00.000Z"));
+        const switched = yield* instance.snapshot.refresh;
+        expect(switched.auth.workspaceId).toBe("ws-2");
+        expect(switched.usageLimits?.credits).toMatchObject({
+          balance: "75",
+          checkedAt: "2026-11-29T14:03:00.000Z",
+        });
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:04:00.000Z"));
+        yield* notifyBalance(oldSession, "44279");
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.credits?.balance).toBe("75");
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:02:00.000Z"));
+        yield* notifyBalance(secondOldSession, "44279");
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.credits?.balance).toBe("75");
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:05:00.000Z"));
+        yield* notifyBalance(newSession, "74");
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.credits?.balance).toBe("74");
+
+        yield* fs.writeFileString(authPath, '{"tokens":{"account_id":"acct-1"}}');
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:06:00.000Z"));
+        const restored = yield* instance.snapshot.refresh;
+        expect(restored.auth.workspaceId).toBe("ws-1");
+        expect(restored.usageLimits?.credits?.balance).toBe("44281");
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:07:00.000Z"));
+        yield* notifyBalance(newSession, "73");
+        expect((yield* instance.snapshot.getSnapshot).usageLimits?.credits?.balance).toBe("44281");
+        const initialSpawns = appServerSpawns;
+        expect(initialSpawns).toBeGreaterThan(0);
+        yield* TestClock.adjust(DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL);
+        yield* TestClock.adjust(DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL);
+        expect(backgroundChecks).toBe(0);
+        expect(appServerSpawns).toBe(initialSpawns);
+        const keyBefore = yield* instance.resolveModelRetentionKey!;
+
+        // Transient failure with auth.json unchanged -> keeps gpt-6.2-sol while reporting error.
+        shouldFailProbe = true;
+        const transientFailure = yield* instance.snapshot.refresh;
+        expect(transientFailure.status).toBe("error");
+        expect(transientFailure.models.map((model) => model.slug)).toContain("gpt-6.2-sol");
+        expect(transientFailure.usageLimits?.credits).toBeUndefined();
+        expect(yield* instance.resolveModelRetentionKey!).toBe(keyBefore);
+
+        // Rewrite auth.json (new credentials) and trigger failed probe -> must drop old models and change retention key.
+        yield* fs.writeFileString(authPath, '{"tokens":{"account_id":"acct-3"}}');
+        const keyAfter = yield* instance.resolveModelRetentionKey!;
+        expect(keyAfter).not.toBe(keyBefore);
+        const afterAuthChangeFailure = yield* instance.snapshot.refresh;
+        expect(afterAuthChangeFailure.status).toBe("error");
+        expect(afterAuthChangeFailure.models).toEqual([]);
+        expect(afterAuthChangeFailure.usageLimits?.credits).toBeUndefined();
+      }),
+  );
+
+  it.effect(
+    "discards and retries a mid-probe credential switch (A -> B) and invalidates retention when config.toml endpoint changes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-midprobe-" });
+        const authPath = NodePath.join(codexHome, "auth.json");
+        const configPath = NodePath.join(codexHome, "config.toml");
+        const cachePath = NodePath.join(codexHome, "models_cache.json");
+        yield* TestClock.setTime(Date.parse("2026-11-29T14:00:00.000Z"));
+        yield* fs.writeFileString(authPath, '{"tokens":{"account_id":"acct-A"}}');
+        yield* fs.writeFileString(
+          configPath,
+          'openai_base_url = "https://gateway-a.example.com/v1"\n',
+        );
+        yield* fs.writeFileString(cachePath, '{"fetched_at":"2026-11-29T13:00:00.000Z"}');
+
+        let phase: "switch-mid-probe" | "fail-after-config-change" = "switch-mid-probe";
+        let probeAttempt = 0;
+        let cacheStampSeq = 0;
+        let switchedToB = false;
+
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (!ChildProcess.isStandardCommand(command) || !command.args.includes("app-server")) {
+              return yield* PlatformError.badArgument({
+                module: "ChildProcessSpawner",
+                method: "spawn",
+                description: "version probe unavailable",
+              });
+            }
+            probeAttempt += 1;
+            const currentAttempt = probeAttempt;
+            const output = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+            const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+            const exitWith = (code: number) =>
+              Deferred.succeed(exited, ChildProcessSpawner.ExitCode(code)).pipe(
+                Effect.andThen(Queue.end(output)),
+                Effect.asVoid,
+              );
+            if (phase === "fail-after-config-change") {
+              yield* exitWith(1);
+            }
+            // Capture which credential was active when this probe started.
+            const startedAsB = switchedToB;
+            const respond = (id: unknown, result: unknown) =>
+              Queue.offer(
+                output,
+                new TextEncoder().encode(`${encodeJsonRpcFrame({ id, result })}\n`),
+              );
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(903_000_000 + currentAttempt),
+              exitCode: Deferred.await(exited),
+              isRunning: Effect.map(Deferred.isDone(exited), (done) => !done),
+              kill: () => exitWith(0),
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.forEach((chunk: string | Uint8Array) =>
+                Effect.forEach(
+                  (typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk))
+                    .split("\n")
+                    .filter(Boolean),
+                  (line) => {
+                    const frame = decodeJsonRpcFrame(line);
+                    if (frame.id === undefined) return Effect.void;
+                    switch (frame.method) {
+                      case "initialize": {
+                        cacheStampSeq += 1;
+                        const maybeFlipAuth =
+                          !startedAsB && !switchedToB
+                            ? fs
+                                .writeFileString(authPath, '{"tokens":{"account_id":"acct-B"}}')
+                                .pipe(
+                                  Effect.tap(() => Effect.sync(() => (switchedToB = true))),
+                                  Effect.ignore,
+                                )
+                            : Effect.void;
+                        return maybeFlipAuth.pipe(
+                          Effect.andThen(
+                            fs
+                              .writeFileString(
+                                cachePath,
+                                `{"fetched_at":"2026-11-29T14:00:0${cacheStampSeq}.500Z"}`,
+                              )
+                              .pipe(Effect.ignore),
+                          ),
+                          Effect.andThen(
+                            respond(frame.id, {
+                              codexHome,
+                              platformFamily: "windows",
+                              platformOs: "windows",
+                              userAgent: "codex/0.171.0",
+                            }),
+                          ),
+                        );
+                      }
+                      case "account/read":
+                        return respond(frame.id, {
+                          account: {
+                            type: "chatgpt",
+                            email: startedAsB ? "b@example.com" : "a@example.com",
+                            planType: "pro",
+                          },
+                          requiresOpenaiAuth: true,
+                        });
+                      case "skills/list":
+                        return respond(frame.id, { data: [] });
+                      case "config/read":
+                        return respond(frame.id, {
+                          config: { openai_base_url: "https://gateway-a.example.com/v1" },
+                          origins: {},
+                        });
+                      case "model/list":
+                        return respond(frame.id, {
+                          data: [
+                            {
+                              id: startedAsB ? "model-from-b" : "model-from-a",
+                              model: startedAsB ? "model-from-b" : "model-from-a",
+                              displayName: startedAsB ? "Model B" : "Model A",
+                              description: "Test",
+                              hidden: false,
+                              isDefault: true,
+                              defaultReasoningEffort: "medium",
+                              supportedReasoningEfforts: [],
+                              additionalSpeedTiers: [],
+                              serviceTiers: [],
+                            },
+                          ],
+                          nextCursor: null,
+                        });
+                      default:
+                        return respond(frame.id, {});
+                    }
+                  },
+                  { discard: true },
+                ),
+              ),
+              stdout: Stream.fromQueue(output),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            });
+          }),
+        );
+
+        const homeEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+        const instance = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("codex-midprobe"),
+          displayName: "Codex midprobe",
+          enabled: true,
+          environment: [],
+          config: { ...CodexDriver.defaultConfig(), homePath: codexHome },
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            watch: () => Stream.fromQueue(homeEvents),
+          }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+
+        // Probe #1 starts on A, auth.json switches to B mid-probe -> Driver discards A and retries on B!
+        const result = yield* instance.snapshot.refresh;
+        expect(result.status).toBe("ready");
+        expect(result.auth.email).toBe("b@example.com");
+        expect(result.models.map((model) => model.slug)).toEqual(["model-from-b"]);
+        const keyForBGatewayA = yield* instance.resolveModelRetentionKey!;
+        expect(readSnapshotRetentionKey(result)).toBe(keyForBGatewayA);
+
+        // Now switch ONLY config.toml custom endpoint (auth.json unchanged!) and fail the next probe.
+        yield* fs.writeFileString(
+          configPath,
+          'openai_base_url = "https://gateway-b.example.com/v1"\n',
+        );
+        const keyForBGatewayB = yield* instance.resolveModelRetentionKey!;
+        expect(keyForBGatewayB).not.toBe(keyForBGatewayA);
+        phase = "fail-after-config-change";
+        const afterGatewaySwitch = yield* instance.snapshot.refresh;
+        expect(afterGatewaySwitch.status).toBe("error");
+        expect(afterGatewaySwitch.models).toEqual([]);
+      }),
   );
 });

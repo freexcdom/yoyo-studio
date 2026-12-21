@@ -24,12 +24,15 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpBody, HttpClient, HttpClientRequest, HttpRouter, HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -2131,14 +2134,15 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           providerInstanceId: ProviderInstanceId.make("copilot"),
         },
         client: undefined,
-        capabilities: new Set(["orchestration"]),
+        capabilities: new Set(["orchestration", "preview"]),
         issuedAt: 1,
       });
       const scopes = new Map([
         ["deferringToken", scopeFor("deferringToken")],
         ["otherToken", scopeFor("otherToken")],
+        ["compactToken", scopeFor("compactToken")],
       ]);
-      const tool = (name: string, description: string) =>
+      const tool = <Name extends string>(name: Name, description: string) =>
         Tool.make(name, {
           description,
           success: Schema.Struct({}),
@@ -2149,6 +2153,11 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         tool("delegate_task", "Delegates a task."),
         tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
+        Tool.make("t3_project_list", {
+          description: "Lists projects.",
+          parameters: Schema.Struct({ query: Schema.String }),
+          success: Schema.Struct({ query: Schema.String }),
+        }),
       );
       const reads = McpToolAccess.reads(() => Effect.succeed({}));
       const serverLayer = McpHttpServer.layerMcpTransport(
@@ -2159,6 +2168,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
               delegate_task: reads,
               preview_open: reads,
               schedule_task: reads,
+              t3_project_list: McpToolAccess.reads((input) => Effect.succeed(input)),
             }),
           ),
           McpHttpServer.layerToolSearch,
@@ -2176,12 +2186,12 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         Layer.build,
       );
       const httpClient = yield* HttpClient.HttpClient;
-      const session = (token: string, deferred: boolean) =>
+      const session = (token: string, exposure?: "deferred" | "compact") =>
         Effect.gen(function* () {
           const headers = {
             accept: "application/json, text/event-stream",
             authorization: `Bearer ${token}`,
-            ...(deferred ? { "t3-tool-exposure": "deferred" } : {}),
+            ...(exposure === undefined ? {} : { "t3-tool-exposure": exposure }),
           };
           const initialize = yield* httpClient.post("/mcp", {
             headers,
@@ -2229,10 +2239,12 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           };
         });
 
-      const deferring = yield* session("deferringToken", true);
-      const other = yield* session("otherToken", false);
+      const deferring = yield* session("deferringToken", "deferred");
+      const other = yield* session("otherToken");
+      const compact = yield* session("compactToken", "compact");
       expect(yield* deferring.listed).toEqual(["delegate_task", "tool_search"]);
-      expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
+      const full = ["delegate_task", "preview_open", "schedule_task", "t3_project_list"];
+      expect(yield* other.listed).toEqual(full);
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).structuredContent).toEqual({});
 
@@ -2240,7 +2252,57 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         (yield* deferring.call("tool_search", { query: "browser" })).structuredContent,
       ).toEqual({ tools: [{ name: "preview_open", description: "Opens a browser preview." }] });
       expect(yield* deferring.listed).toEqual(["delegate_task", "preview_open", "tool_search"]);
-      expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
+      expect(yield* other.listed).toEqual(full);
+
+      const compactList = ["delegate_task", "preview_open", "schedule_task", "tool_search"];
+      expect(yield* compact.listed).toEqual(compactList);
+      expect(
+        (yield* compact.call("tool_search", { query: "t3_project_list" })).structuredContent,
+      ).toEqual({
+        tools: [
+          {
+            name: "t3_project_list",
+            description: "Lists projects.",
+            inputSchema: expect.any(Object),
+          },
+        ],
+      });
+      expect(yield* compact.listed).toEqual(compactList);
+      const { address } = yield* HttpServer.HttpServer;
+      if (!NetAddress.isInetAddress(address)) return expect.unreachable("expected test TCP server");
+      const path = yield* Path.Path;
+      const entrypoint = yield* path.fromFileUrl(new URL("../bin.ts", import.meta.url));
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const callFromTerminal = (name: string, args: object) =>
+        spawner
+          .string(
+            ChildProcess.make(
+              process.execPath,
+              [entrypoint, "acp-mcp-call", name, JSON.stringify(args)],
+              {
+                env: {
+                  T3_ACP_MCP_ENDPOINT: `http://127.0.0.1:${address.port}/mcp`,
+                  T3_ACP_MCP_AUTHORIZATION: "Bearer compactToken",
+                  T3_ACP_MCP_TOOL_EXPOSURE: "compact",
+                },
+              },
+            ),
+          )
+          .pipe(Effect.map(decodeJsonText));
+      const found = yield* callFromTerminal("tool_search", { query: "t3_project_list" });
+      expect(found).toMatchObject({
+        structuredContent: {
+          tools: [
+            {
+              name: "t3_project_list",
+              inputSchema: { properties: { query: { type: "string" } }, required: ["query"] },
+            },
+          ],
+        },
+      });
+      expect(yield* callFromTerminal("t3_project_list", { query: "release" })).toMatchObject({
+        structuredContent: { query: "release" },
+      });
     }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
 );

@@ -8,7 +8,15 @@ import {
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
 
-import { hydrateCachedProvider, isCachedProviderCorrelated } from "./providerStatusCache.ts";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Effect from "effect/Effect";
+import {
+  hydrateCachedProvider,
+  isCachedProviderCorrelated,
+  readProviderStatusCacheEntry,
+  writeProviderStatusCache,
+} from "./providerStatusCache.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
@@ -208,4 +216,138 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       fallbackCodex,
     );
   });
+
+  it("rejects cached snapshots when continuation homePath or runtimePaths changed", () => {
+    const fallbackCodex = makeProvider(CODEX_DRIVER, {
+      continuation: { groupKey: "codex:home:/users/test/.codex-new" },
+      runtimePaths: { homePath: "/users/test/.codex-new", shadowHomePath: null },
+      models: [],
+    });
+    const staleHomeCache = makeProvider(CODEX_DRIVER, {
+      continuation: { groupKey: "codex:home:/users/test/.codex-old" },
+      runtimePaths: { homePath: "/users/test/.codex-old", shadowHomePath: null },
+      models: [
+        {
+          slug: "gpt-6.2-sol",
+          name: "GPT-6.2-Sol",
+          isCustom: false,
+          capabilities: emptyCapabilities,
+        },
+      ],
+    });
+    const staleShadowCache = makeProvider(CODEX_DRIVER, {
+      continuation: { groupKey: "codex:home:/users/test/.codex-new" },
+      runtimePaths: {
+        homePath: "/users/test/.codex-new",
+        shadowHomePath: "/state/providers/codex/shadow-a",
+      },
+      models: staleHomeCache.models,
+    });
+
+    assert.strictEqual(
+      isCachedProviderCorrelated({
+        cachedProvider: staleHomeCache,
+        fallbackProvider: fallbackCodex,
+      }),
+      false,
+    );
+    assert.deepStrictEqual(
+      hydrateCachedProvider({
+        cachedProvider: staleHomeCache,
+        fallbackProvider: fallbackCodex,
+      }),
+      fallbackCodex,
+    );
+    assert.strictEqual(
+      isCachedProviderCorrelated({
+        cachedProvider: staleShadowCache,
+        fallbackProvider: fallbackCodex,
+      }),
+      false,
+    );
+  });
+
+  it.effect("binds disk cache hydration to modelRetentionKey across binaryPath changes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-provider-cache-retention-" });
+      const filePath = path.join(dir, "codex.json");
+
+      const cachedCodex = makeProvider(CODEX_DRIVER, {
+        status: "ready",
+        models: [
+          {
+            slug: "gpt-6.2-sol",
+            name: "GPT-6.2-Sol",
+            isCustom: false,
+            capabilities: emptyCapabilities,
+          },
+        ],
+      });
+      const pendingFallback = makeProvider(CODEX_DRIVER, {
+        status: "warning",
+        installed: false,
+        auth: { status: "unknown" },
+        models: [],
+        message: "Pending check",
+      });
+
+      yield* writeProviderStatusCache({
+        filePath,
+        provider: cachedCodex,
+        modelRetentionKey: "local\0/bin/codex-a\0/home/.codex",
+      });
+      const entry = yield* readProviderStatusCacheEntry(filePath);
+      assert.strictEqual(entry?.modelRetentionKey, "local\0/bin/codex-a\0/home/.codex");
+
+      assert.strictEqual(
+        isCachedProviderCorrelated({
+          cachedProvider: entry!.provider,
+          fallbackProvider: pendingFallback,
+          cachedModelRetentionKey: entry!.modelRetentionKey,
+          fallbackModelRetentionKey: "local\0/bin/codex-a\0/home/.codex",
+        }),
+        true,
+      );
+      assert.deepStrictEqual(
+        hydrateCachedProvider({
+          cachedProvider: entry!.provider,
+          fallbackProvider: pendingFallback,
+          cachedModelRetentionKey: entry!.modelRetentionKey,
+          fallbackModelRetentionKey: "local\0/bin/codex-a\0/home/.codex",
+        }).models,
+        cachedCodex.models,
+      );
+
+      assert.strictEqual(
+        isCachedProviderCorrelated({
+          cachedProvider: entry!.provider,
+          fallbackProvider: pendingFallback,
+          cachedModelRetentionKey: entry!.modelRetentionKey,
+          fallbackModelRetentionKey: "local\0/bin/codex-b\0/home/.codex",
+        }),
+        false,
+      );
+      assert.deepStrictEqual(
+        hydrateCachedProvider({
+          cachedProvider: entry!.provider,
+          fallbackProvider: pendingFallback,
+          cachedModelRetentionKey: entry!.modelRetentionKey,
+          fallbackModelRetentionKey: "local\0/bin/codex-b\0/home/.codex",
+        }),
+        pendingFallback,
+      );
+
+      assert.strictEqual(
+        isCachedProviderCorrelated({
+          cachedProvider: cachedCodex,
+          fallbackProvider: pendingFallback,
+          cachedModelRetentionKey: undefined,
+          fallbackModelRetentionKey: "local\0/bin/codex-b\0/home/.codex",
+        }),
+        false,
+      );
+    }),
+  );
 });

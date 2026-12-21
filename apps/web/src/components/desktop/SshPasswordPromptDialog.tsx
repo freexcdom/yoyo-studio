@@ -9,7 +9,7 @@ import { useId, useRef, useState, useSyncExternalStore } from "react";
 import { m } from "../../i18n/messages";
 
 import { useDeadlinePassed } from "../../hooks/useDeadline";
-import { useNowSecond } from "../../hooks/useNowSecond";
+import { useVisibleSecond } from "../../hooks/useNowSecond";
 
 import { Button } from "../ui/button";
 import {
@@ -103,8 +103,8 @@ function ActiveSshPasswordPrompt({
   const formId = useId();
 
   const expiresAtMs = Date.parse(request.expiresAt);
-  const now = useNowSecond();
   const isExpired = useDeadlinePassed(Number.isFinite(expiresAtMs) ? expiresAtMs : null);
+  const [now, observeCountdown] = useVisibleSecond(!isExpired);
   const remainingMs = Number.isFinite(expiresAtMs)
     ? isExpired
       ? 0
@@ -196,6 +196,7 @@ function ActiveSshPasswordPrompt({
                 <p className="text-sm font-medium text-foreground">{request.prompt}</p>
                 {remainingLabel ? (
                   <span
+                    ref={observeCountdown}
                     className={
                       isExpired
                         ? "shrink-0 text-xs font-medium text-destructive"

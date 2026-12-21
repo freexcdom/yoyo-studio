@@ -30,6 +30,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 
 import {
   createAttachmentId,
@@ -49,6 +50,7 @@ import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { boundTurnItemForStorage } from "../orchestration-v2/WireProjection.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ResourceCleanupService from "../orchestration-v2/ResourceCleanupService.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
@@ -457,11 +459,28 @@ const writeItem = (
         Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }>,
         "type" | "status" | "toolName" | "input" | "output"
       >,
+  forStorage = false,
 ) =>
   Effect.gen(function* () {
     const runId = yield* ownerRun;
     const eventSink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
+    const item: OrchestrationV2TurnItem = {
+      id: TurnItemId.make(id),
+      threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      title: null,
+      startedAt: now,
+      completedAt: fields.status === "running" ? null : now,
+      updatedAt: now,
+      ...fields,
+    };
     yield* eventSink.write({
       events: [
         {
@@ -471,22 +490,7 @@ const writeItem = (
           driver: ProviderDriverKind.make("codex"),
           providerInstanceId: instanceId,
           occurredAt: now,
-          payload: {
-            id: TurnItemId.make(id),
-            threadId,
-            runId,
-            nodeId: null,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 1,
-            title: null,
-            startedAt: now,
-            completedAt: fields.status === "running" ? null : now,
-            updatedAt: now,
-            ...fields,
-          },
+          payload: forStorage ? boundTurnItemForStorage(item) : item,
         },
       ],
     });
@@ -561,18 +565,25 @@ it.effect("gives a fork's guest the commands the fork shows from its source thre
       resolveAttachmentRelativePath({ attachmentsDir, relativePath: `${page}.html` })!,
       "<p>Plan</p>",
     );
-    const render = yield* writeItem("item:render", {
-      type: "dynamic_tool",
-      status: "completed",
-      toolName: "mcp__t3-code__html_render",
-      input: {},
-      output: [
-        {
-          type: "text",
-          text: JSON.stringify({ htmlRender: { attachmentId: page, title: "Plan", height: 300 } }),
-        },
-      ],
-    });
+    const reference = { attachmentId: page, title: "Plan", height: 300 };
+    const render = yield* writeItem(
+      "item:render",
+      {
+        type: "dynamic_tool",
+        status: "completed",
+        toolName: "mcp__t3-code__html_render",
+        input: {},
+        output: { payload: "x".repeat(300_000), htmlRender: reference },
+      },
+      true,
+    );
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const stored = yield* projections.getTurnItem({ threadId, itemId: render });
+    assert.deepEqual(
+      stored?.type === "dynamic_tool" ? htmlRenderFromToolItem(stored) : null,
+      reference,
+    );
+    assert.include(yield* projections.getThreadAttachmentIds(threadId), page);
     const eventSink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
     const run = (yield* orchestrator.getThreadRecords(threadId, ["runs"])).runs[0]!;

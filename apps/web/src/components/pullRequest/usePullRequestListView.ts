@@ -2,6 +2,7 @@ import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connect
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { parsePullRequestQuery } from "@t3tools/client-runtime/pull-request-query";
 import {
+  PULL_REQUEST_LIST_PROJECT_LIMIT,
   type EnvironmentId,
   type ProjectId,
   type PullRequestInvolvement,
@@ -13,6 +14,11 @@ import { useEffect, useState } from "react";
 
 import { useAllEnvironmentShellsBootstrapped, useProjects } from "~/state/entities";
 import { useEnvironments } from "~/state/environments";
+import {
+  isForkProject,
+  resolveEffectiveWatchlistProjects,
+  type SourceControlWatchlistState,
+} from "~/state/sourceControlWatchlist";
 import {
   applyPullRequestOverrides,
   findProjectForRepository,
@@ -37,6 +43,7 @@ import {
 import type { PullRequestExpectedHost } from "./PullRequestListFilters";
 import type { PullRequestListPreferences, PullRequestListSort } from "./pullRequestListPreferences";
 import {
+  assignProjectsToEnvironments,
   pullRequestProjectQueries,
   type PullRequestHostAvailability,
 } from "./pullRequestProjectAssignment.logic";
@@ -67,6 +74,7 @@ const UNREACHABLE_PHASES: ReadonlySet<EnvironmentConnectionPhase> = new Set([
 export function usePullRequestScope(
   search: PullRequestsSearch,
   hostAvailability: PullRequestHostAvailability,
+  watchlist?: SourceControlWatchlistState,
 ) {
   const { environments } = useEnvironments();
   const allProjects = useProjects();
@@ -87,9 +95,32 @@ export function usePullRequestScope(
   const environmentKey = pullRequestEnvironmentSetKey(environmentIds);
   const capabilityKnown = environments.some((environment) => environment.serverConfig !== null);
   const pullRequestsSupported = environmentIds.length > 0;
-  const projects = allProjects.filter(
+  const allEnvironmentProjects = allProjects.filter(
     (project) => !project.isScratch && environmentIds.includes(project.environmentId),
   );
+  const remoteWatchableProjects = allEnvironmentProjects.filter(
+    (project) =>
+      project.repositoryIdentity != null && project.repositoryIdentity.provider !== "unknown",
+  );
+  const watchableProjects =
+    remoteWatchableProjects.length > 0 ? remoteWatchableProjects : allEnvironmentProjects;
+  const watchedProjects = watchlist
+    ? resolveEffectiveWatchlistProjects(allEnvironmentProjects, watchlist)
+    : allEnvironmentProjects;
+  const watchlistEmpty =
+    watchlist !== undefined &&
+    watchlist.mode === "watched" &&
+    resolveEffectiveWatchlistProjects(watchableProjects, watchlist).length === 0;
+  const projects =
+    watchlist && !watchlist.includeUpstream
+      ? watchedProjects.filter((project) => !isForkProject(project))
+      : watchedProjects;
+  const upstreamOnlyHidden =
+    !watchlistEmpty &&
+    watchlist !== undefined &&
+    !watchlist.includeUpstream &&
+    watchedProjects.length > 0 &&
+    projects.length === 0;
   const environmentLabels = new Map(
     environments.map((environment) => [environment.environmentId, environment.label] as const),
   );
@@ -109,18 +140,26 @@ export function usePullRequestScope(
   const projectForRepository =
     search.repository === undefined
       ? undefined
-      : findProjectForRepository(projects, {
+      : findProjectForRepository(allEnvironmentProjects, {
           repository: search.repository,
           host: selectedHost,
           selectedEnvironmentId,
           scopedProjectId,
           scopedEnvironmentId,
         });
-  const linkedProjectId = resolveProjectScope(search.selectedProjectId, projects, projectsKnown);
+  const linkedProjectId = resolveProjectScope(
+    search.selectedProjectId,
+    allEnvironmentProjects,
+    projectsKnown,
+  );
   const selectedProject =
     linkedProjectId === undefined && search.repository !== undefined
       ? projectForRepository
-      : findScopedProject(projects, selectedEnvironmentId, linkedProjectId ?? scopedProjectId);
+      : findScopedProject(
+          allEnvironmentProjects,
+          selectedEnvironmentId,
+          linkedProjectId ?? scopedProjectId,
+        );
   const queryEnvironmentIds = resolveQueryEnvironmentIds(
     environmentIds,
     projects,
@@ -133,15 +172,55 @@ export function usePullRequestScope(
       UNREACHABLE_PHASES.has(environment.connection.phase) ? [environment.environmentId] : [],
     ),
   );
+  const totalByEnvironment = new Map<EnvironmentId, number>();
+  for (const project of allEnvironmentProjects) {
+    totalByEnvironment.set(
+      project.environmentId,
+      (totalByEnvironment.get(project.environmentId) ?? 0) + 1,
+    );
+  }
   const queriesFor = (
     availability?: PullRequestHostAvailability,
   ): ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly projectIds?: ReadonlyArray<ProjectId>;
   }> => {
-    const plain = queryEnvironmentIds.map((environmentId) => ({ environmentId }));
-    if (!projectsKnown || scopedProjectId !== undefined) return plain;
-    return pullRequestProjectQueries(projects, queryEnvironmentIds, availability, unreachable);
+    if (watchlistEmpty || upstreamOnlyHidden) return [];
+    const narrowedByWatchlist = projects.length < allEnvironmentProjects.length;
+    if (!projectsKnown) {
+      return narrowedByWatchlist
+        ? []
+        : queryEnvironmentIds.map((environmentId) => ({ environmentId }));
+    }
+    if (scopedProjectId !== undefined) {
+      return queryEnvironmentIds.map((environmentId) => ({ environmentId }));
+    }
+    if (!narrowedByWatchlist) {
+      return pullRequestProjectQueries(projects, queryEnvironmentIds, availability, unreachable);
+    }
+    const assignment = assignProjectsToEnvironments(
+      projects,
+      queryEnvironmentIds,
+      queryEnvironmentIds[0],
+      availability,
+      unreachable,
+    );
+    return queryEnvironmentIds.flatMap((environmentId) => {
+      const projectIds = assignment.get(environmentId);
+      if (projectIds === undefined || projectIds.length === 0) return [];
+      if (projectIds.length === totalByEnvironment.get(environmentId)) {
+        return [{ environmentId }];
+      }
+      const chunks: Array<{ environmentId: EnvironmentId; projectIds: ReadonlyArray<ProjectId> }> =
+        [];
+      for (let offset = 0; offset < projectIds.length; offset += PULL_REQUEST_LIST_PROJECT_LIMIT) {
+        chunks.push({
+          environmentId,
+          projectIds: projectIds.slice(offset, offset + PULL_REQUEST_LIST_PROJECT_LIMIT),
+        });
+      }
+      return chunks;
+    });
   };
   const environmentQueries = queriesFor(hostAvailability);
   // What the page reads once a refresh forgets host reads; refresh must refetch these too.
@@ -188,6 +267,9 @@ export function usePullRequestScope(
     capabilityKnown,
     pullRequestsSupported,
     projects,
+    watchableProjects,
+    watchlistEmpty,
+    upstreamOnlyHidden,
     environmentLabels,
     scopedProjectId,
     scopedProject,

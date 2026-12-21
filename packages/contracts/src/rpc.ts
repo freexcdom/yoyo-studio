@@ -1,4 +1,66 @@
 import {
+  AgentRuleError,
+  ListAgentRulesInput,
+  ListAgentRulesResult,
+  ReadAgentRuleInput,
+  ReadAgentRuleResult,
+  SyncGlobalAgentRulesInput,
+  SyncGlobalAgentRulesResult,
+  WriteAgentRuleInput,
+  WriteAgentRuleResult,
+} from "./agentRules.ts";
+import {
+  AgentSkillError,
+  DeleteAgentSkillInput,
+  DeleteAgentSkillResult,
+  ListAgentSkillsInput,
+  ListAgentSkillsResult,
+  ReadAgentSkillInput,
+  ReadAgentSkillResult,
+  WriteAgentSkillInput,
+  WriteAgentSkillResult,
+} from "./agentSkills.ts";
+import {
+  AutoDraftRoleSoulInput,
+  AutoDraftRoleSoulResult,
+  DeleteRoleProfileInput,
+  DeleteRoleProfileResult,
+  DistillRoleMemoryInput,
+  DistillRoleMemoryResult,
+  ReadRoleProfileInput,
+  ReadRoleProfileResult,
+  RoleProfileError,
+  WriteRoleProfileInput,
+  WriteRoleProfileResult,
+} from "./roleProfile.ts";
+import {
+  GetWorkflowGraphInput,
+  GetWorkflowGraphResult,
+  LightenThreadNowInput,
+  LightenThreadNowResult,
+  ListWorkflowGraphsInput,
+  ListWorkflowGraphsResult,
+  RollbackWorkflowGraphInput,
+  RollbackWorkflowGraphResult,
+  SaveWorkflowGraphInput,
+  SaveWorkflowGraphResult,
+  WorkflowGraphError,
+} from "./workflowGraph.ts";
+import {
+  WorkspaceOrgChangeEvent,
+  WorkspaceOrgDeleteDepartmentInput,
+  WorkspaceOrgDeleteRoomInput,
+  WorkspaceOrgError,
+  WorkspaceOrgGetInput,
+  WorkspaceOrgMergeImportInput,
+  WorkspaceOrgSnapshot,
+  WorkspaceOrgSubscribeInput,
+  WorkspaceOrgUpdateRoomMetaInput,
+  WorkspaceOrgUpsertDepartmentInput,
+  WorkspaceOrgUpsertDepartmentsInput,
+  WorkspaceOrgUpsertRoomInput,
+} from "./workspaceOrganization.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -6,6 +68,12 @@ import {
   OrchestrationV2SearchThreadsResult,
 } from "./orchestrationV2.ts";
 import { OrchestrationDispatchCommandError } from "./orchestrationDispatch.ts";
+import {
+  AgentMcpServers,
+  AgentToolsList,
+  AgentToolsListError,
+  AgentToolsListInput,
+} from "./agentTools.ts";
 import {
   McpAppCallToolInput,
   McpAppCallToolResult,
@@ -45,7 +113,13 @@ import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
-import { IsoDateTime, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  IsoDateTime,
+  NonNegativeInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -167,6 +241,7 @@ import {
   GitResolvePullRequestResult,
   GitRunStackedActionInput,
   VcsStatusInput,
+  VcsRefreshBranchInput,
   VcsBranchStatus,
   VcsStatusSubscriptionInput,
   VcsRefreshStatusResult,
@@ -189,6 +264,11 @@ import {
   ProviderMcpSignInError,
   ProviderMcpSignInStartInput,
   ProviderMcpSignInStartResult,
+  McpGatewayServerInput,
+  McpGatewayServers,
+  McpServerIcons,
+  McpGatewaySignInCompleteInput,
+  McpGatewaySignInStartResult,
   ProviderUploadFeedbackError,
   ProviderUploadFeedbackInput,
   ProviderUploadFeedbackResult,
@@ -373,6 +453,11 @@ import {
   ServerPrepareTriageInput,
   ServerPrepareTriageResult,
   OtlpEndpointCheckResult,
+  ThoughtTranslationError,
+  ThoughtTranslationInput,
+  ThoughtTranslationResult,
+  ThoughtTranslationTestInput,
+  ThoughtTranslationTestResult,
   ServerConfig,
   ServerProviderUpdateError,
   ServerProviderUpdateInput,
@@ -408,6 +493,12 @@ import {
   ProviderConsumeResetCreditInput,
   ProviderConsumeResetCreditResult,
 } from "./providerUsageLimits.ts";
+import {
+  AntigravityOfficialQuotaCheckInput,
+  AntigravityOfficialQuotaSnapshot,
+  AntigravityUsageStatus,
+  AntigravityUsageStatusInput,
+} from "./antigravityUsage.ts";
 import { UsagePricing, UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
 import {
   StorageCleanupReport,
@@ -453,7 +544,12 @@ import {
   ScheduledTaskUpsertInput,
   ScheduledTaskMutationResult,
 } from "./scheduledTask.ts";
-import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
+import {
+  SecretRequestAnswerInput,
+  SecretRequestError,
+  SecretStorePastedInput,
+  SecretStorePastedResult,
+} from "./secretRequest.ts";
 import { AgentFeedbackAnswerInput, AgentFeedbackRequestError } from "./agentFeedback.ts";
 import {
   ProjectCloneActionInput,
@@ -494,6 +590,7 @@ export const WS_METHODS = {
   projectsEnsureScratch: "projects.ensureScratch",
   projectsCreateNew: "projects.createNew",
   projectsCreateFromThread: "projects.createFromThread",
+  threadsMoveWorkspace: "threads.moveWorkspace",
 
   shellOpenInEditor: "shell.openInEditor",
 
@@ -517,6 +614,11 @@ export const WS_METHODS = {
 
   providerUploadFeedback: "provider.uploadFeedback",
   providerMcpSignInStart: "provider.mcpSignIn.start",
+  mcpGatewayServers: "mcpGateway.servers",
+  mcpServerIcons: "mcpGateway.serverIcons",
+  mcpGatewaySignInStart: "mcpGateway.signIn.start",
+  mcpGatewaySignInComplete: "mcpGateway.signIn.complete",
+  mcpGatewaySignOut: "mcpGateway.signOut",
   providerMcpSignInComplete: "provider.mcpSignIn.complete",
   providerAuthStart: "provider.auth.start",
   providerConsumeResetCredit: "provider.consumeResetCredit",
@@ -584,6 +686,8 @@ export const WS_METHODS = {
   serverGetConfig: "server.getConfig",
   serverGetNpmRelease: "server.getNpmRelease",
   serverRefreshProviders: "server.refreshProviders",
+  toolsList: "tools.list",
+  toolsAgentMcpServers: "tools.agentMcpServers",
   serverUpdateProvider: "server.updateProvider",
   serverUpdateServer: "server.updateServer",
   serverUpdateServerWithProgress: "server.updateServerWithProgress",
@@ -626,12 +730,34 @@ export const WS_METHODS = {
   serverGetResourceTelemetryHistory: "server.getResourceTelemetryHistory",
   serverRetryResourceTelemetry: "server.retryResourceTelemetry",
   serverCheckOtlpEndpoint: "server.checkOtlpEndpoint",
+  serverTranslateThought: "server.translateThought",
+  serverTestThoughtTranslation: "server.testThoughtTranslation",
   serverListTextGeneratorModels: "server.listTextGeneratorModels",
   serverPrepareTriage: "server.prepareTriage",
   serverSignalProcess: "server.signalProcess",
   serverReportClientActivity: "server.reportClientActivity",
   serverGetUsageSummary: "server.getUsageSummary",
   serverRefreshUsageRates: "server.refreshUsageRates",
+  serverGetAntigravityUsageStatus: "server.getAntigravityUsageStatus",
+  serverCheckAntigravityOfficialQuota: "server.checkAntigravityOfficialQuota",
+  serverListAgentRules: "server.listAgentRules",
+  serverReadAgentRule: "server.readAgentRule",
+  serverWriteAgentRule: "server.writeAgentRule",
+  serverSyncGlobalAgentRules: "server.syncGlobalAgentRules",
+  agentSkillsList: "agentSkills.list",
+  agentSkillsRead: "agentSkills.read",
+  agentSkillsWrite: "agentSkills.write",
+  agentSkillsDelete: "agentSkills.delete",
+  roleProfileRead: "roleProfile.read",
+  roleProfileWrite: "roleProfile.write",
+  roleProfileDelete: "roleProfile.delete",
+  roleProfileDistill: "roleProfile.distill",
+  roleProfileAutoDraftSoul: "roleProfile.autoDraftSoul",
+  workflowGraphGet: "workflowGraph.get",
+  workflowGraphList: "workflowGraph.list",
+  workflowGraphSave: "workflowGraph.save",
+  workflowGraphRollback: "workflowGraph.rollback",
+  threadLightenNow: "thread.lightenNow",
 
   workflowsSubscribe: "workflows.subscribe",
   workflowsCounts: "workflows.counts",
@@ -650,10 +776,21 @@ export const WS_METHODS = {
   scheduledTasksRunNow: "scheduledTasks.runNow",
   scheduledTasksRotateWebhookToken: "scheduledTasks.rotateWebhookToken",
   secretsAnswerRequest: "secrets.answerRequest",
+  secretsStorePasted: "secrets.storePasted",
   agentFeedbackAnswerRequest: "agentFeedback.answerRequest",
   guestShareCreate: "guestShare.create",
   scheduledTasksListWebhookDeliveries: "scheduledTasks.listWebhookDeliveries",
   scheduledTasksGetWebhookDelivery: "scheduledTasks.getWebhookDelivery",
+
+  workspaceOrgGet: "workspaceOrg.get",
+  workspaceOrgSubscribe: "workspaceOrg.subscribe",
+  workspaceOrgUpsertRoom: "workspaceOrg.upsertRoom",
+  workspaceOrgDeleteRoom: "workspaceOrg.deleteRoom",
+  workspaceOrgUpdateRoomMeta: "workspaceOrg.updateRoomMeta",
+  workspaceOrgUpsertDepartment: "workspaceOrg.upsertDepartment",
+  workspaceOrgUpsertDepartments: "workspaceOrg.upsertDepartments",
+  workspaceOrgDeleteDepartment: "workspaceOrg.deleteDepartment",
+  workspaceOrgMergeImport: "workspaceOrg.mergeImport",
 
   cloudGetRelayClientStatus: "cloud.getRelayClientStatus",
   cloudInstallRelayClient: "cloud.installRelayClient",
@@ -777,6 +914,13 @@ export const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProv
      * only when it changed. The other fields are ignored and the config stream carries the result.
      */
     modelCatalogOnly: Schema.optional(Schema.Boolean),
+    /**
+     * Usage limits view refreshed: refresh usage limit sources and provider usage limits in
+     * parallel without full provider health checks, PATH/maintenance lookups, or model discovery.
+     * The config stream carries the result. Set `fresh` only for a user's refresh, so providers
+     * that read limits at most once per interval, such as Antigravity, read again now.
+     */
+    limitsOnly: Schema.optional(Schema.Boolean),
     /** Read secret references again; unlocking a vault can prompt on the host, so only explicit user refreshes ask. */
     reloadSecrets: Schema.optional(Schema.Boolean),
     /**
@@ -926,6 +1070,19 @@ const WsServerCommitDesktopUpdateRpc = Rpc.make(WS_METHODS.serverCommitDesktopUp
   payload: DesktopUpdateCommitInput,
   success: ServerSelfUpdateResult,
   error: Schema.Union([ServerSelfUpdateError, EnvironmentAuthorizationError]),
+});
+
+const WsToolsListRpc = Rpc.make(WS_METHODS.toolsList, {
+  payload: AgentToolsListInput,
+  success: AgentToolsList,
+  error: Schema.Union([AgentToolsListError, ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
+/** Servers the environment's agents load from their own configs, ready to add to T3's list. */
+const WsToolsAgentMcpServersRpc = Rpc.make(WS_METHODS.toolsAgentMcpServers, {
+  payload: Schema.Struct({}),
+  success: AgentMcpServers,
+  error: EnvironmentAuthorizationError,
 });
 
 const WsServerRunStorageCleanupRpc = Rpc.make(WS_METHODS.serverRunStorageCleanup, {
@@ -1159,6 +1316,18 @@ const WsServerCheckOtlpEndpointRpc = Rpc.make(WS_METHODS.serverCheckOtlpEndpoint
   error: EnvironmentAuthorizationError,
 });
 
+const WsServerTranslateThoughtRpc = Rpc.make(WS_METHODS.serverTranslateThought, {
+  payload: ThoughtTranslationInput,
+  success: ThoughtTranslationResult,
+  error: Schema.Union([ThoughtTranslationError, EnvironmentAuthorizationError]),
+});
+
+const WsServerTestThoughtTranslationRpc = Rpc.make(WS_METHODS.serverTestThoughtTranslation, {
+  payload: ThoughtTranslationTestInput,
+  success: ThoughtTranslationTestResult,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsServerListTextGeneratorModelsRpc = Rpc.make(WS_METHODS.serverListTextGeneratorModels, {
   payload: ListTextGeneratorModelsInput,
   success: ListTextGeneratorModelsResult,
@@ -1180,6 +1349,129 @@ const WsServerGetUsageSummaryRpc = Rpc.make(WS_METHODS.serverGetUsageSummary, {
 const WsServerRefreshUsageRatesRpc = Rpc.make(WS_METHODS.serverRefreshUsageRates, {
   payload: Schema.Struct({}),
   success: UsagePricing,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsServerGetAntigravityUsageStatusRpc = Rpc.make(WS_METHODS.serverGetAntigravityUsageStatus, {
+  payload: AntigravityUsageStatusInput,
+  success: AntigravityUsageStatus,
+  error: Schema.Union([EnvironmentAuthorizationError, UsageReadError]),
+});
+
+const WsServerCheckAntigravityOfficialQuotaRpc = Rpc.make(
+  WS_METHODS.serverCheckAntigravityOfficialQuota,
+  {
+    payload: AntigravityOfficialQuotaCheckInput,
+    success: AntigravityOfficialQuotaSnapshot,
+    error: EnvironmentAuthorizationError,
+  },
+);
+
+const WsServerListAgentRulesRpc = Rpc.make(WS_METHODS.serverListAgentRules, {
+  payload: ListAgentRulesInput,
+  success: ListAgentRulesResult,
+  error: Schema.Union([AgentRuleError, EnvironmentAuthorizationError]),
+});
+
+const WsServerReadAgentRuleRpc = Rpc.make(WS_METHODS.serverReadAgentRule, {
+  payload: ReadAgentRuleInput,
+  success: ReadAgentRuleResult,
+  error: Schema.Union([AgentRuleError, EnvironmentAuthorizationError]),
+});
+
+const WsServerWriteAgentRuleRpc = Rpc.make(WS_METHODS.serverWriteAgentRule, {
+  payload: WriteAgentRuleInput,
+  success: WriteAgentRuleResult,
+  error: Schema.Union([AgentRuleError, EnvironmentAuthorizationError]),
+});
+
+const WsServerSyncGlobalAgentRulesRpc = Rpc.make(WS_METHODS.serverSyncGlobalAgentRules, {
+  payload: SyncGlobalAgentRulesInput,
+  success: SyncGlobalAgentRulesResult,
+  error: Schema.Union([AgentRuleError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentSkillsListRpc = Rpc.make(WS_METHODS.agentSkillsList, {
+  payload: ListAgentSkillsInput,
+  success: ListAgentSkillsResult,
+  error: Schema.Union([AgentSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentSkillsReadRpc = Rpc.make(WS_METHODS.agentSkillsRead, {
+  payload: ReadAgentSkillInput,
+  success: ReadAgentSkillResult,
+  error: Schema.Union([AgentSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentSkillsWriteRpc = Rpc.make(WS_METHODS.agentSkillsWrite, {
+  payload: WriteAgentSkillInput,
+  success: WriteAgentSkillResult,
+  error: Schema.Union([AgentSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentSkillsDeleteRpc = Rpc.make(WS_METHODS.agentSkillsDelete, {
+  payload: DeleteAgentSkillInput,
+  success: DeleteAgentSkillResult,
+  error: Schema.Union([AgentSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsRoleProfileReadRpc = Rpc.make(WS_METHODS.roleProfileRead, {
+  payload: ReadRoleProfileInput,
+  success: ReadRoleProfileResult,
+  error: Schema.Union([RoleProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsRoleProfileWriteRpc = Rpc.make(WS_METHODS.roleProfileWrite, {
+  payload: WriteRoleProfileInput,
+  success: WriteRoleProfileResult,
+  error: Schema.Union([RoleProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsRoleProfileDeleteRpc = Rpc.make(WS_METHODS.roleProfileDelete, {
+  payload: DeleteRoleProfileInput,
+  success: DeleteRoleProfileResult,
+  error: Schema.Union([RoleProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsRoleProfileDistillRpc = Rpc.make(WS_METHODS.roleProfileDistill, {
+  payload: DistillRoleMemoryInput,
+  success: DistillRoleMemoryResult,
+  error: Schema.Union([RoleProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsRoleProfileAutoDraftSoulRpc = Rpc.make(WS_METHODS.roleProfileAutoDraftSoul, {
+  payload: AutoDraftRoleSoulInput,
+  success: AutoDraftRoleSoulResult,
+  error: Schema.Union([RoleProfileError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkflowGraphGetRpc = Rpc.make(WS_METHODS.workflowGraphGet, {
+  payload: GetWorkflowGraphInput,
+  success: GetWorkflowGraphResult,
+  error: Schema.Union([WorkflowGraphError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkflowGraphListRpc = Rpc.make(WS_METHODS.workflowGraphList, {
+  payload: ListWorkflowGraphsInput,
+  success: ListWorkflowGraphsResult,
+  error: Schema.Union([WorkflowGraphError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkflowGraphSaveRpc = Rpc.make(WS_METHODS.workflowGraphSave, {
+  payload: SaveWorkflowGraphInput,
+  success: SaveWorkflowGraphResult,
+  error: Schema.Union([WorkflowGraphError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkflowGraphRollbackRpc = Rpc.make(WS_METHODS.workflowGraphRollback, {
+  payload: RollbackWorkflowGraphInput,
+  success: RollbackWorkflowGraphResult,
+  error: Schema.Union([WorkflowGraphError, EnvironmentAuthorizationError]),
+});
+
+const WsThreadLightenNowRpc = Rpc.make(WS_METHODS.threadLightenNow, {
+  payload: LightenThreadNowInput,
+  success: LightenThreadNowResult,
   error: EnvironmentAuthorizationError,
 });
 
@@ -1683,6 +1975,27 @@ const WsProjectsCreateFromThreadRpc = Rpc.make(WS_METHODS.projectsCreateFromThre
   error: Schema.Union([OrchestrationDispatchCommandError, EnvironmentAuthorizationError]),
 });
 
+export const ThreadWorkspaceDestination = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("project"), projectId: ProjectId }),
+  Schema.Struct({ type: Schema.Literal("scratch") }),
+  Schema.Struct({ type: Schema.Literal("directory"), path: TrimmedNonEmptyString }),
+  Schema.Struct({ type: Schema.Literal("project-directory"), path: TrimmedNonEmptyString }),
+]);
+export type ThreadWorkspaceDestination = typeof ThreadWorkspaceDestination.Type;
+
+const WsThreadsMoveWorkspaceRpc = Rpc.make(WS_METHODS.threadsMoveWorkspace, {
+  payload: Schema.Struct({
+    threadId: ThreadId,
+    target: ThreadWorkspaceDestination,
+  }),
+  success: Schema.Struct({
+    projectId: ProjectId,
+    cwd: TrimmedNonEmptyString,
+    warning: Schema.optionalKey(Schema.String),
+  }),
+  error: Schema.Union([OrchestrationDispatchCommandError, EnvironmentAuthorizationError]),
+});
+
 const WsShellOpenInEditorRpc = Rpc.make(WS_METHODS.shellOpenInEditor, {
   payload: LaunchEditorInput,
   error: Schema.Union([ExternalLauncherError, EnvironmentAuthorizationError]),
@@ -1808,6 +2121,36 @@ const WsProviderMcpSignInCompleteRpc = Rpc.make(WS_METHODS.providerMcpSignInComp
   error: Schema.Union([ProviderMcpSignInError, EnvironmentAuthorizationError]),
 });
 
+const WsMcpGatewayServersRpc = Rpc.make(WS_METHODS.mcpGatewayServers, {
+  payload: Schema.Struct({}),
+  success: McpGatewayServers,
+  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
+const WsMcpServerIconsRpc = Rpc.make(WS_METHODS.mcpServerIcons, {
+  payload: Schema.Struct({}),
+  success: McpServerIcons,
+  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
+const WsMcpGatewaySignInStartRpc = Rpc.make(WS_METHODS.mcpGatewaySignInStart, {
+  payload: McpGatewayServerInput,
+  success: McpGatewaySignInStartResult,
+  error: Schema.Union([ProviderMcpSignInError, EnvironmentAuthorizationError]),
+});
+
+const WsMcpGatewaySignInCompleteRpc = Rpc.make(WS_METHODS.mcpGatewaySignInComplete, {
+  payload: McpGatewaySignInCompleteInput,
+  success: ProviderMcpSignInCompleteResult,
+  error: Schema.Union([ProviderMcpSignInError, EnvironmentAuthorizationError]),
+});
+
+const WsMcpGatewaySignOutRpc = Rpc.make(WS_METHODS.mcpGatewaySignOut, {
+  payload: McpGatewayServerInput,
+  success: Schema.Void,
+  error: Schema.Union([ProviderMcpSignInError, EnvironmentAuthorizationError]),
+});
+
 const WsSubscribeVcsBranchRpc = Rpc.make(WS_METHODS.subscribeVcsBranch, {
   payload: VcsStatusInput,
   success: VcsBranchStatus,
@@ -1816,7 +2159,7 @@ const WsSubscribeVcsBranchRpc = Rpc.make(WS_METHODS.subscribeVcsBranch, {
 });
 
 const WsVcsRefreshBranchRpc = Rpc.make(WS_METHODS.vcsRefreshBranch, {
-  payload: VcsStatusInput,
+  payload: VcsRefreshBranchInput,
   success: Schema.Void,
   error: Schema.Union([GitManagerServiceError, EnvironmentAuthorizationError]),
 });
@@ -1838,6 +2181,7 @@ const WsVcsRefreshStatusRpc = Rpc.make(WS_METHODS.vcsRefreshStatus, {
   payload: Schema.Struct({
     ...VcsStatusInput.fields,
     localOnly: Schema.optional(Schema.Boolean),
+    passive: Schema.optional(Schema.Boolean),
   }),
   success: VcsRefreshStatusResult,
   error: Schema.Union([GitManagerServiceError, EnvironmentAuthorizationError]),
@@ -2372,6 +2716,61 @@ const WsScheduledTasksSubscribeRpc = Rpc.make(WS_METHODS.scheduledTasksSubscribe
   stream: true,
 });
 
+const WsWorkspaceOrgGetRpc = Rpc.make(WS_METHODS.workspaceOrgGet, {
+  payload: WorkspaceOrgGetInput,
+  success: WorkspaceOrgSnapshot,
+  error: Schema.Union([WorkspaceOrgError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceOrgSubscribeRpc = Rpc.make(WS_METHODS.workspaceOrgSubscribe, {
+  payload: WorkspaceOrgSubscribeInput,
+  success: WorkspaceOrgChangeEvent,
+  error: Schema.Union([WorkspaceOrgError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsWorkspaceOrgUpsertRoomRpc = Rpc.make(WS_METHODS.workspaceOrgUpsertRoom, {
+  payload: WorkspaceOrgUpsertRoomInput,
+  success: WorkspaceOrgSnapshot,
+  error: Schema.Union([WorkspaceOrgError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceOrgDeleteRoomRpc = Rpc.make(WS_METHODS.workspaceOrgDeleteRoom, {
+  payload: WorkspaceOrgDeleteRoomInput,
+  success: WorkspaceOrgSnapshot,
+  error: Schema.Union([WorkspaceOrgError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceOrgUpdateRoomMetaRpc = Rpc.make(WS_METHODS.workspaceOrgUpdateRoomMeta, {
+  payload: WorkspaceOrgUpdateRoomMetaInput,
+  success: WorkspaceOrgSnapshot,
+  error: Schema.Union([WorkspaceOrgError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceOrgUpsertDepartmentRpc = Rpc.make(WS_METHODS.workspaceOrgUpsertDepartment, {
+  payload: WorkspaceOrgUpsertDepartmentInput,
+  success: WorkspaceOrgSnapshot,
+  error: Schema.Union([WorkspaceOrgError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceOrgUpsertDepartmentsRpc = Rpc.make(WS_METHODS.workspaceOrgUpsertDepartments, {
+  payload: WorkspaceOrgUpsertDepartmentsInput,
+  success: WorkspaceOrgSnapshot,
+  error: Schema.Union([WorkspaceOrgError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceOrgDeleteDepartmentRpc = Rpc.make(WS_METHODS.workspaceOrgDeleteDepartment, {
+  payload: WorkspaceOrgDeleteDepartmentInput,
+  success: WorkspaceOrgSnapshot,
+  error: Schema.Union([WorkspaceOrgError, EnvironmentAuthorizationError]),
+});
+
+const WsWorkspaceOrgMergeImportRpc = Rpc.make(WS_METHODS.workspaceOrgMergeImport, {
+  payload: WorkspaceOrgMergeImportInput,
+  success: WorkspaceOrgSnapshot,
+  error: Schema.Union([WorkspaceOrgError, EnvironmentAuthorizationError]),
+});
+
 const WsScheduledTasksUpsertRpc = Rpc.make(WS_METHODS.scheduledTasksUpsert, {
   payload: ScheduledTaskUpsertInput,
   success: ScheduledTaskMutationResult,
@@ -2413,6 +2812,12 @@ const WsGuestShareCreateRpc = Rpc.make(WS_METHODS.guestShareCreate, {
 
 const WsSecretsAnswerRequestRpc = Rpc.make(WS_METHODS.secretsAnswerRequest, {
   payload: SecretRequestAnswerInput,
+  error: Schema.Union([SecretRequestError, EnvironmentAuthorizationError]),
+});
+
+const WsSecretsStorePastedRpc = Rpc.make(WS_METHODS.secretsStorePasted, {
+  payload: SecretStorePastedInput,
+  success: SecretStorePastedResult,
   error: Schema.Union([SecretRequestError, EnvironmentAuthorizationError]),
 });
 
@@ -2477,6 +2882,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerProbeRpc,
   WsServerGetConfigRpc,
   WsServerRefreshProvidersRpc,
+  WsToolsListRpc,
+  WsToolsAgentMcpServersRpc,
   WsServerUpdateProviderRpc,
   WsProviderConsumeResetCreditRpc,
   WsProviderAuthStartRpc,
@@ -2535,10 +2942,32 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerGetResourceTelemetryHistoryRpc,
   WsServerRetryResourceTelemetryRpc,
   WsServerCheckOtlpEndpointRpc,
+  WsServerTranslateThoughtRpc,
+  WsServerTestThoughtTranslationRpc,
   WsServerListTextGeneratorModelsRpc,
   WsServerPrepareTriageRpc,
   WsServerGetUsageSummaryRpc,
   WsServerRefreshUsageRatesRpc,
+  WsServerGetAntigravityUsageStatusRpc,
+  WsServerCheckAntigravityOfficialQuotaRpc,
+  WsServerListAgentRulesRpc,
+  WsServerReadAgentRuleRpc,
+  WsServerWriteAgentRuleRpc,
+  WsServerSyncGlobalAgentRulesRpc,
+  WsAgentSkillsListRpc,
+  WsAgentSkillsReadRpc,
+  WsAgentSkillsWriteRpc,
+  WsAgentSkillsDeleteRpc,
+  WsRoleProfileReadRpc,
+  WsRoleProfileWriteRpc,
+  WsRoleProfileDeleteRpc,
+  WsRoleProfileDistillRpc,
+  WsRoleProfileAutoDraftSoulRpc,
+  WsWorkflowGraphGetRpc,
+  WsWorkflowGraphListRpc,
+  WsWorkflowGraphSaveRpc,
+  WsWorkflowGraphRollbackRpc,
+  WsThreadLightenNowRpc,
   WsServerSignalProcessRpc,
   WsWorkflowsSubscribeRpc,
   WsWorkflowsCountsRpc,
@@ -2550,12 +2979,22 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorkflowsSaveDefinitionRpc,
   WsWorkflowsDeleteDefinitionRpc,
   WsScheduledTasksSubscribeRpc,
+  WsWorkspaceOrgGetRpc,
+  WsWorkspaceOrgSubscribeRpc,
+  WsWorkspaceOrgUpsertRoomRpc,
+  WsWorkspaceOrgDeleteRoomRpc,
+  WsWorkspaceOrgUpdateRoomMetaRpc,
+  WsWorkspaceOrgUpsertDepartmentRpc,
+  WsWorkspaceOrgUpsertDepartmentsRpc,
+  WsWorkspaceOrgDeleteDepartmentRpc,
+  WsWorkspaceOrgMergeImportRpc,
   WsScheduledTasksUpsertRpc,
   WsScheduledTasksSetEnabledRpc,
   WsScheduledTasksDeleteRpc,
   WsScheduledTasksRunNowRpc,
   WsScheduledTasksRotateWebhookTokenRpc,
   WsSecretsAnswerRequestRpc,
+  WsSecretsStorePastedRpc,
   WsAgentFeedbackAnswerRequestRpc,
   WsScheduledTasksListWebhookDeliveriesRpc,
   WsScheduledTasksGetWebhookDeliveryRpc,
@@ -2618,6 +3057,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsEnsureScratchRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,
+  WsThreadsMoveWorkspaceRpc,
   WsProjectsWriteFileRpc,
   WsProjectsMutateRpc,
   WsShellOpenInEditorRpc,
@@ -2640,6 +3080,11 @@ export const WsRpcGroup = RpcGroup.make(
   WsProviderUploadFeedbackRpc,
   WsProviderMcpSignInStartRpc,
   WsProviderMcpSignInCompleteRpc,
+  WsMcpGatewayServersRpc,
+  WsMcpServerIconsRpc,
+  WsMcpGatewaySignInStartRpc,
+  WsMcpGatewaySignInCompleteRpc,
+  WsMcpGatewaySignOutRpc,
   WsSubscribeVcsStatusRpc,
   WsSubscribeVcsBranchRpc,
   WsVcsRefreshBranchRpc,

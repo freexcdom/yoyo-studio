@@ -42,6 +42,21 @@ describe("codexAppServerArgs", () => {
       ...row.expected,
     ]);
   });
+
+  it("injects model_catalog_json before user launch args with TOML string escaping", () => {
+    const windowsPath = String.raw`C:\Users\demo\.t3\userdata\caches\codex model\abc123.json`;
+    NodeAssert.deepStrictEqual(
+      codexAppServerArgs("--strict-config", { modelCatalogJsonPath: windowsPath }),
+      [
+        "app-server",
+        "-c",
+        "thread_unload_delay_secs=0",
+        "-c",
+        `model_catalog_json=${JSON.stringify(windowsPath)}`,
+        "--strict-config",
+      ],
+    );
+  });
 });
 
 describe("codexExecLaunchArgs", () => {

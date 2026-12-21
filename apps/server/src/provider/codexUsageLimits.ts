@@ -1,5 +1,6 @@
 import type {
   ProviderUsageLimitsUpdate,
+  ServerProviderCreditBalance,
   ServerProviderResetCredits,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
@@ -8,7 +9,12 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import type * as CodexErrors from "effect-codex-app-server/errors";
 
-import { clampPercent, makeUsageLimits } from "@t3tools/provider-core/server/usageLimits";
+import {
+  clampPercent,
+  makeUsageLimits,
+  mergeUsageCredits,
+  usageCreditsEqual,
+} from "@t3tools/provider-core/server/usageLimits";
 
 interface CodexRateLimitWindow {
   readonly usedPercent: number;
@@ -22,6 +28,7 @@ export interface CodexRateLimitSnapshot {
   readonly rateLimitReachedType?: string | null;
   readonly primary?: CodexRateLimitWindow | null;
   readonly secondary?: CodexRateLimitWindow | null;
+  readonly credits?: ServerProviderCreditBalance | null;
   readonly individualLimit?: {
     readonly remainingPercent: number;
     readonly resetsAt: number;
@@ -113,21 +120,37 @@ function codexResetCreditsToContract(
   };
 }
 
-export function codexRateLimitsToLimits(input: {
+interface CodexRateLimitBuckets {
   readonly snapshot: CodexRateLimitSnapshot;
   readonly rateLimitsByLimitId?:
     | Readonly<Record<string, CodexRateLimitSnapshot>>
     | null
     | undefined;
-  readonly resetCredits?: CodexResetCreditsSummary | null | undefined;
-  readonly checkedAt: string;
-}): ServerProviderUsageLimits {
+}
+
+export function selectCodexRateLimits(input: CodexRateLimitBuckets): CodexRateLimitSnapshot {
+  const codex = input.rateLimitsByLimitId?.codex;
+  if (!codex) return input.snapshot;
+  return codex.credits == null && input.snapshot.credits != null
+    ? { ...codex, credits: input.snapshot.credits }
+    : codex;
+}
+
+export function codexRateLimitsToLimits(
+  input: CodexRateLimitBuckets & {
+    readonly resetCredits?: CodexResetCreditsSummary | null | undefined;
+    readonly checkedAt: string;
+  },
+): ServerProviderUsageLimits {
   const resetCredits = codexResetCreditsToContract(input.resetCredits);
-  const windows = codexRateLimitsToWindows(input.rateLimitsByLimitId?.codex ?? input.snapshot);
+  const snapshot = selectCodexRateLimits(input);
+  const windows = codexRateLimitsToWindows(snapshot);
+  const credits = mergeUsageCredits(undefined, snapshot.credits);
   return {
     ...makeUsageLimits({
       checkedAt: input.checkedAt,
       windows,
+      credits,
     }),
     ...(resetCredits ? { resetCredits } : {}),
   };
@@ -137,6 +160,7 @@ export function codexRateLimitsToUpdate(
   snapshot: CodexRateLimitSnapshot,
   previous?: CodexRateLimitSnapshot,
 ): ProviderUsageLimitsUpdate | undefined {
+  if (snapshot.limitId && snapshot.limitId !== "codex") return undefined;
   const previousWindows = previous ? codexRateLimitsToWindows(previous) : [];
   // Token ticks repeat session-cached limits that may predate an account probe or reset.
   const windows = codexRateLimitsToWindows(snapshot).filter((window) => {
@@ -149,7 +173,15 @@ export function codexRateLimitsToUpdate(
       existing.windowDurationMins !== window.windowDurationMins
     );
   });
-  return windows.length > 0 ? { windows } : undefined;
+  const credits = mergeUsageCredits(undefined, snapshot.credits);
+  const previousCredits = mergeUsageCredits(undefined, previous?.credits);
+  const changedCredits =
+    credits && !usageCreditsEqual(mergeUsageCredits(previousCredits, credits), previousCredits)
+      ? credits
+      : undefined;
+  return windows.length > 0 || changedCredits
+    ? { windows, ...(changedCredits ? { credits: changedCredits } : {}) }
+    : undefined;
 }
 
 export function codexRateLimitsFailureMessage(error: CodexErrors.CodexAppServerError): string {
@@ -172,7 +204,9 @@ export function mergeCodexRateLimits(
 ): CodexRateLimitSnapshot | undefined {
   // Model-specific snapshots must not overwrite the main allowance.
   if (update.limitId && update.limitId !== "codex") return previous;
-  if (!previous) return update;
+  // Null in a rolling notification is missing account metadata, not an explicit zero balance.
+  const credits = mergeUsageCredits(previous?.credits ?? undefined, update.credits);
+  if (!previous) return credits ? { ...update, credits } : update;
   return {
     ...previous,
     ...(update.limitId !== undefined ? { limitId: update.limitId } : {}),
@@ -182,6 +216,7 @@ export function mergeCodexRateLimits(
       : {}),
     ...(update.primary !== undefined ? { primary: update.primary } : {}),
     ...(update.secondary !== undefined ? { secondary: update.secondary } : {}),
+    ...(credits ? { credits } : {}),
     ...(update.individualLimit !== undefined ? { individualLimit: update.individualLimit } : {}),
   };
 }

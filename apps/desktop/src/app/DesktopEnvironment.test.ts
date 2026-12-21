@@ -70,6 +70,35 @@ describe("DesktopEnvironment", () => {
 
       assert.equal(development.stateDir, "/Users/alice/.t3/dev");
       assert.equal(production.stateDir, "/Users/alice/.t3/userdata");
+      assert.equal(production.baseDir, "/Users/alice/.t3");
     }),
+  );
+
+  it.effect(
+    "exposes Yoyo Studio branding and independent appUserModelId while keeping ~/.t3 data paths",
+    () =>
+      Effect.gen(function* () {
+        const production = yield* makeEnvironment({ platform: "win32", appVersion: "0.1.11" });
+        const nightly = yield* makeEnvironment({
+          platform: "win32",
+          appVersion: "0.1.12-nightly.20261129.1",
+        });
+        const development = yield* makeEnvironment(
+          { platform: "win32", appVersion: "0.1.11" },
+          { VITE_DEV_SERVER_URL: "http://localhost:5173" },
+        );
+
+        assert.deepStrictEqual(production.branding, {
+          baseName: "Yoyo Studio",
+          stageLabel: "Beta",
+          displayName: "Yoyo Studio",
+        });
+        assert.equal(production.appUserModelId, "com.yoyostudio.desktop");
+        assert.equal(production.stateDir, "/Users/alice/.t3/userdata");
+
+        assert.equal(nightly.branding.displayName, "Yoyo Studio (Nightly)");
+        assert.equal(development.branding.displayName, "Yoyo Studio (Dev)");
+        assert.equal(development.appUserModelId, "com.yoyostudio.desktop.dev");
+      }),
   );
 });

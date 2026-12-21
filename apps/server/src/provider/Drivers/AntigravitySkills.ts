@@ -1,6 +1,7 @@
 import type { ServerProviderSkill } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
@@ -68,6 +69,37 @@ const decodePluginPreferences = Schema.decodeUnknownOption(
     }),
   ),
 );
+const decodePluginManifest = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Struct({ disabled: Schema.optional(Schema.Boolean) })),
+);
+// agy reads only the first manifest present, and skips the plugin when that one does not parse.
+const ANTIGRAVITY_PLUGIN_MANIFEST_PATHS = [
+  [".antigravity-plugin", "plugin.json"],
+  [".gemini-plugin", "plugin.json"],
+  ["plugin.json"],
+] as const;
+
+// agy skips a plugin without a manifest, with one that does not parse, or with
+// `"disabled": true` unless config.json enables it.
+export const isAntigravityPluginLoaded = Effect.fn("isAntigravityPluginLoaded")(function* (
+  pluginDirectory: string,
+  enabled: boolean | undefined,
+) {
+  if (enabled === false) return false;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  for (const segments of ANTIGRAVITY_PLUGIN_MANIFEST_PATHS) {
+    const raw = yield* fs
+      .readFileString(path.join(pluginDirectory, ...segments))
+      .pipe(Effect.option);
+    if (Option.isNone(raw)) continue;
+    const manifest = yield* decodePluginManifest(raw.value.replace(/^\uFEFF/, "")).pipe(
+      Effect.option,
+    );
+    return Option.isSome(manifest) && (manifest.value.disabled !== true || enabled === true);
+  }
+  return false;
+});
 
 export class AntigravitySkillsProbeError extends Schema.TaggedError<AntigravitySkillsProbeError>()(
   "AntigravitySkillsProbeError",
@@ -421,17 +453,18 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
       configInfo?.type === "File"
         ? yield* readIfPresent(fileSystem.readFileString(configPath), configPath)
         : undefined;
-    const preferences = config === undefined ? undefined : decodePluginPreferences(config);
-    const disabled = new Set(
-      Object.entries(
-        (preferences?._tag === "Some" ? preferences.value.plugins : undefined) ?? {},
-      ).flatMap(([name, plugin]) => (plugin.enabled === false ? [name] : [])),
-    );
+    const preferences =
+      config === undefined ? undefined : decodePluginPreferences(config.replace(/^\uFEFF/, ""));
+    const pluginPreferences = preferences?._tag === "Some" ? preferences.value.plugins : undefined;
     for (const plugin of plugins.toSorted()) {
-      if (disabled.has(plugin)) continue;
       const pluginDirectory = path.join(pluginsDirectory, plugin);
       const info = yield* readIfPresent(fileSystem.stat(pluginDirectory), pluginDirectory);
       if (info?.type !== "Directory") continue;
+      if (
+        !(yield* isAntigravityPluginLoaded(pluginDirectory, pluginPreferences?.[plugin]?.enabled))
+      ) {
+        continue;
+      }
       yield* scanDirectory(path.join(pluginDirectory, "skills"), "user", true);
     }
   }

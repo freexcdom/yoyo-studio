@@ -24,13 +24,29 @@ function applyNotificationBadge(
   try {
     if (Electron.BrowserWindow.getFocusedWindow()) count = 0;
     if (platform === "win32") {
-      const overlay = count > 0 && image ? Electron.nativeImage.createFromDataURL(image) : null;
+      let overlay: Electron.NativeImage | null = null;
+      if (count > 0 && image) {
+        try {
+          const decoded = Electron.nativeImage.createFromDataURL(image);
+          if (!decoded.isEmpty()) overlay = decoded;
+        } catch (error) {
+          Effect.runSync(Effect.logWarning("Could not decode notification overlay", error));
+        }
+      }
       for (const window of Electron.BrowserWindow.getAllWindows()) {
-        if (!window.isDestroyed()) {
+        if (window.isDestroyed()) continue;
+        try {
+          window.flashFrame(count > 0);
+        } catch (error) {
+          Effect.runSync(Effect.logWarning("Could not update taskbar flash", error));
+        }
+        try {
           window.setOverlayIcon(
-            overlay?.isEmpty() ? null : overlay,
+            overlay,
             count > 0 ? `${count} threads with new notifications` : "",
           );
+        } catch (error) {
+          Effect.runSync(Effect.logWarning("Could not update notification overlay", error));
         }
       }
     } else if (platform === "darwin" || platform === "linux") {

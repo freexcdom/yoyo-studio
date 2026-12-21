@@ -1,9 +1,12 @@
+import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
   ArrowLeft,
   ArrowRight,
   Camera,
   ExternalLink,
+  ListChecks,
+  MapPin,
   MousePointerClick,
   PictureInPicture2,
 } from "lucide-react";
@@ -46,6 +49,14 @@ interface Props {
   pickActive?: boolean | undefined;
   pickDisabled?: boolean | undefined;
   pickDisabledReason?: string | undefined;
+  onTogglePinMode?: (() => void) | undefined;
+  pinModeActive?: boolean | undefined;
+  pinDisabled?: boolean | undefined;
+  pinDisabledReason?: string | undefined;
+  openPinCount?: number | undefined;
+  totalPinCount?: number | undefined;
+  pinDrawerOpen?: boolean | undefined;
+  onTogglePinDrawer?: (() => void) | undefined;
   trailingActions?: ReactNode;
   leadingActions?: ReactNode;
 }
@@ -76,6 +87,14 @@ export function PreviewChromeRow({
   pickActive,
   pickDisabled,
   pickDisabledReason,
+  onTogglePinMode,
+  pinModeActive,
+  pinDisabled,
+  pinDisabledReason,
+  openPinCount,
+  totalPinCount,
+  pinDrawerOpen,
+  onTogglePinDrawer,
   trailingActions,
   leadingActions,
 }: Props) {
@@ -229,6 +248,63 @@ export function PreviewChromeRow({
           ) : null}
         </InputGroup>
 
+        {onTogglePinMode ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant={pinModeActive ? "secondary" : "ghost"}
+                  size="icon-xs"
+                  onClick={onTogglePinMode}
+                  disabled={pinDisabled}
+                  aria-label={pinModeActive ? gt("Exit pin mode") : gt("Pin comments")}
+                  aria-pressed={pinModeActive ? "true" : "false"}
+                  data-preview-pin-toggle="true"
+                  type="button"
+                  className="relative"
+                />
+              }
+            >
+              <MapPin className={cn(pinModeActive && "text-destructive")} />
+              {(openPinCount ?? 0) > 0 ? (
+                <span
+                  data-preview-pin-open-badge="true"
+                  className="pointer-events-none absolute -top-0.5 -right-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-destructive px-0.5 text-4xs font-bold text-white tabular-nums leading-none"
+                >
+                  {(openPinCount ?? 0) > 9 ? "9+" : openPinCount}
+                </span>
+              ) : null}
+            </TooltipTrigger>
+            <TooltipPopup>
+              {pinDisabled && pinDisabledReason
+                ? pinDisabledReason
+                : pinModeActive
+                  ? gt("Exit pin mode (Esc)")
+                  : gt("Drop pin comments on preview")}
+            </TooltipPopup>
+          </Tooltip>
+        ) : null}
+        {onTogglePinDrawer && ((totalPinCount ?? 0) > 0 || pinModeActive || pinDrawerOpen) ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant={pinDrawerOpen ? "secondary" : "ghost"}
+                  size="icon-xs"
+                  onClick={onTogglePinDrawer}
+                  disabled={pinDisabled}
+                  aria-label={pinDrawerOpen ? gt("Hide pin list") : gt("Show pin list")}
+                  aria-pressed={pinDrawerOpen ? "true" : "false"}
+                  data-preview-pin-drawer-toggle="true"
+                  type="button"
+                />
+              }
+            >
+              <ListChecks className={cn(pinDrawerOpen && "text-primary")} />
+            </TooltipTrigger>
+            <TooltipPopup>{pinDrawerOpen ? gt("Hide pin list") : gt("Show pin list")}</TooltipPopup>
+          </Tooltip>
+        ) : null}
         {onPickElement ? (
           <Tooltip>
             <TooltipTrigger
@@ -272,7 +348,10 @@ export function PreviewChromeRow({
             >
               <Camera className={cn(recording && "text-destructive")} />
               {recording ? (
-                <span className="absolute right-0.5 top-0.5 size-1.5 motion-safe:animate-status-pulse rounded-full bg-destructive" />
+                <span
+                  ref={observeVisibleAnimation}
+                  className="absolute right-0.5 top-0.5 size-1.5 motion-safe:animate-status-pulse rounded-full bg-destructive"
+                />
               ) : null}
             </TooltipTrigger>
             <TooltipPopup>

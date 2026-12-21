@@ -19,13 +19,17 @@ import {
   type OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
+  OrchestrationV2ThreadHistoryPage,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { coalesceLiveUpdatedEvents } from "./ThreadLiveEventCoalescer.ts";
 import {
+  boundTurnItemForStorage,
+  decodeWireTurnItemPayload,
   makeLiveBodyDeduper,
   projectTurnItemForWire,
   projectTurnItemForDetail,
@@ -38,6 +42,10 @@ import { MAX_TOOL_OUTPUT_IMAGES, toolOutputImages } from "@t3tools/shared/toolOu
 const decodeTurnItem = Schema.decodeUnknownSync(OrchestrationV2TurnItem);
 const encodeTurnItemJson = Schema.encodeSync(OrchestrationV2TurnItemJson);
 const decodeTurnItemJson = Schema.decodeUnknownSync(OrchestrationV2TurnItemJson);
+const encodeTurnItemPayload = Schema.encodeSync(Schema.fromJsonString(OrchestrationV2TurnItemJson));
+const encodeHistoryPage = Schema.encodeSync(
+  Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadHistoryPage)),
+);
 
 const base = {
   id: TurnItemId.make("tool-1"),
@@ -60,6 +68,139 @@ const base = {
 };
 
 describe("orchestration V2 wire projection", () => {
+  const largeBody = "工具输出 😀\n".repeat(75_000);
+
+  it.effect("projects stored payloads before full decoding without changing the wire fields", () =>
+    Effect.gen(function* () {
+      const cases: readonly OrchestrationV2TurnItem[] = [
+        {
+          ...base,
+          type: "command_execution",
+          input: "cat missing",
+          output: `ENOENT\n${largeBody}`,
+        },
+        {
+          ...base,
+          type: "command_execution",
+          input: "search logs",
+          exitCode: 0,
+          output: `ENOENT\n${largeBody}`,
+        },
+        { ...base, input: { request: largeBody }, output: { isError: true, taskId: "task-1" } },
+        {
+          ...base,
+          type: "handoff",
+          contextHandoffId: ContextHandoffId.make("handoff:large"),
+          fromProviderThreadIds: [],
+          toProviderThreadId: ProviderThreadId.make("target"),
+          fromProviderInstanceIds: [],
+          toProviderInstanceId: ProviderInstanceId.make("codex"),
+          strategy: "full_thread_summary",
+          summary: largeBody,
+        },
+        {
+          ...base,
+          type: "file_change",
+          status: "failed",
+          fileName: "src/file.ts",
+          diffStr: largeBody,
+          oldStr: largeBody,
+          newStr: largeBody,
+        },
+        {
+          ...base,
+          type: "checkpoint",
+          checkpointId: CheckpointId.make("checkpoint:large"),
+          scopeId: CheckpointScopeId.make("scope:large"),
+          files: Array.from({ length: 250 }, (_, index) => ({
+            path: `file-${index}.ts`,
+            kind: "modified",
+            additions: index,
+            deletions: 1,
+          })),
+        },
+      ];
+      for (const item of cases) {
+        const prepared = yield* decodeWireTurnItemPayload(encodeTurnItemPayload(item));
+        const expected = projectTurnItemForWire(decodeTurnItemJson(encodeTurnItemJson(item)));
+        const wire = (payload: OrchestrationV2TurnItem) =>
+          encodeHistoryPage({
+            snapshotSequence: 1,
+            items: [
+              {
+                position: 0,
+                visibility: "local",
+                sourceThreadId: payload.threadId,
+                sourceItemId: payload.id,
+                item: payload,
+              },
+            ],
+            hasMoreHistory: false,
+            nextCursor: null,
+          });
+        expect(prepared).toEqual(expected);
+        expect(wire(prepared)).toBe(wire(expected));
+        if (prepared.type === "checkpoint") {
+          expect(prepared.files).toHaveLength(200);
+          expect(prepared.filesTotal).toEqual({ count: 250, additions: 31_125, deletions: 250 });
+        }
+      }
+    }),
+  );
+
+  it("bounds stored commands to the exact detail text and retains the wire failure indication", () => {
+    for (const output of [
+      `ENOENT\n${largeBody}`,
+      " ".repeat(300_000),
+      `${largeBody}\nENOENT`,
+      "\0".repeat(300_000),
+    ]) {
+      const item = { ...base, type: "command_execution" as const, input: "command", output };
+      const bounded = boundTurnItemForStorage(item);
+      expect(
+        bounded.type === "command_execution" && Buffer.byteLength(JSON.stringify(bounded.output)),
+      ).toBeLessThanOrEqual(256 * 1024);
+      expect(projectTurnItemForWire(bounded)).toEqual(projectTurnItemForWire(item));
+      expect(projectTurnItemForDetail(bounded)).toMatchObject({
+        output: (projectTurnItemForDetail(item) as typeof item).output,
+      });
+      expect(projectTurnItemForDetail(bounded)).not.toHaveProperty("storedOutput");
+    }
+  });
+
+  it("bounds stored tool detail and keeps wire metadata, MCP Apps, and ordered image assets", () => {
+    const image = { type: "image", mimeType: "image/png", data: "AAAA" };
+    const t3McpApp = {
+      attachmentId: "app-html",
+      server: "repro",
+      tool: "chart",
+      resourceUri: "ui://repro/chart",
+    };
+    const outputs = [
+      { isError: true, threadId: "thread-1", payload: largeBody },
+      {
+        content: [{ type: "text", text: largeBody }, image, { ...image, data: "BBBB" }],
+        isError: true,
+      },
+      { t3McpApp, result: { description: largeBody } },
+      "\0".repeat(300_000),
+      { payload: "\0".repeat(300_000) },
+    ];
+    for (const output of outputs) {
+      const item = { ...base, output };
+      const bounded = decodeTurnItemJson(encodeTurnItemJson(boundTurnItemForStorage(item)));
+      expect(projectTurnItemForDetail(bounded)).toEqual(projectTurnItemForDetail(item));
+      expect(projectTurnItemForWire(bounded)).toEqual(projectTurnItemForWire(item));
+      expect(projectTurnItemForWire(bounded)).not.toHaveProperty("storedOutput");
+      expect(bounded.type === "dynamic_tool" && bounded.storedOutput?.images).toEqual(
+        toolOutputImages(output),
+      );
+      expect(
+        bounded.type === "dynamic_tool" && Buffer.byteLength(JSON.stringify(bounded.output)),
+      ).toBeLessThanOrEqual(256 * 1024);
+    }
+  });
+
   it("keeps copied handoff transcripts out of activity items and live events", () => {
     const item = {
       ...base,

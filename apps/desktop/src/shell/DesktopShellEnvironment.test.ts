@@ -131,11 +131,13 @@ function runShellEnvironment(input: {
   readonly failure?: PlatformError.PlatformError;
   readonly processSpawner?: ChildProcessSpawner.ChildProcessSpawner["Service"];
 }) {
+  const tempDirectory = NodeOS.tmpdir();
   const layerEnvironment = Layer.effect(
     DesktopEnvironment.DesktopEnvironment,
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const stateDir = input.stateDir ?? (yield* fs.makeTempDirectoryScoped());
+      const stateDir =
+        input.stateDir ?? (yield* fs.makeTempDirectoryScoped({ directory: tempDirectory }));
       return DesktopEnvironment.DesktopEnvironment.of({
         platform: input.platform,
         stateDir,
@@ -972,6 +974,44 @@ describe("DesktopShellEnvironment", () => {
 
       assert.equal(env.PATH, "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin");
     }),
+  );
+
+  it.effect("installs the Windows cache immediately and delays both PowerShell probes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const env = { PATH: "C:\\Launcher\\bin" };
+      yield* fs.writeFileString(
+        `${stateDir}/shell-environment-cache.json`,
+        encodeCache({
+          version: 1,
+          key: JSON.stringify(["win32", "/test-home", "", ""]),
+          environment: { PATH: "C:\\Cached\\bin" },
+        }),
+      );
+      let probes = 0;
+      yield* runShellEnvironment({
+        env,
+        platform: "win32",
+        stateDir,
+        handler: () => {
+          probes++;
+          return envOutput({ PATH: "C:\\Fresh\\bin" });
+        },
+        use: (service) =>
+          Effect.gen(function* () {
+            yield* service.installIntoProcess;
+            assert.equal(env.PATH, "C:\\Cached\\bin;C:\\Launcher\\bin");
+            yield* TestClock.adjust("3999 millis");
+            assert.equal(probes, 0);
+            yield* TestClock.adjust("1 millis");
+            const prepared = yield* service.awaitDiscovery;
+            assert.equal(probes, 2);
+            assert.equal(env.PATH, "C:\\Fresh\\bin;C:\\Launcher\\bin");
+            return prepared;
+          }),
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("loads PowerShell profile environment on Windows", () =>

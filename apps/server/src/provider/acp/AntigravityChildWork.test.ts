@@ -1,9 +1,14 @@
-// @effect-diagnostics nodeBuiltinImport:off -- fixtures name transcript files by URL.
+// @effect-diagnostics nodeBuiltinImport:off -- fixtures name transcript files by URL, hold exclusive locks, and create Windows directory junctions.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeURL from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
@@ -26,6 +31,8 @@ import {
   ROOT,
   transcriptLines,
 } from "./AntigravityChildWork.testkit.ts";
+
+const directorySymlinkType = HostProcess.Platform.defaultValue() === "win32" ? "junction" : "dir";
 
 const read = (
   profileDirectory: string,
@@ -211,11 +218,20 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
       expect(namedChild?.role).toBe(LAUNCH.role);
       expect(namedChild?.steps).toBeNull();
 
-      const linked = yield* makeProfile({ steps: autoApproved });
-      yield* fs.remove(linked.transcriptPath);
-      yield* fs.symlink(secret, linked.transcriptPath);
-      const [linkedChild] = yield* read(linked.profile, `${ROOT}:1`);
-      expect(linkedChild?.steps).toBeNull();
+      const linkedDir = yield* makeProfile({ steps: autoApproved });
+      const logsDir = path.dirname(linkedDir.transcriptPath);
+      yield* fs.remove(logsDir, { recursive: true });
+      yield* Effect.promise(() => NodeFSP.symlink(outside, logsDir, directorySymlinkType));
+      const [linkedDirChild] = yield* read(linkedDir.profile, `${ROOT}:1`);
+      expect(linkedDirChild?.steps).toBeNull();
+
+      if (symlinksSupported) {
+        const linked = yield* makeProfile({ steps: autoApproved });
+        yield* fs.remove(linked.transcriptPath);
+        yield* fs.symlink(secret, linked.transcriptPath);
+        const [linkedChild] = yield* read(linked.profile, `${ROOT}:1`);
+        expect(linkedChild?.steps).toBeNull();
+      }
     }),
   );
 
@@ -273,18 +289,22 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
       const linked = yield* makeProfile({ steps: autoApproved });
       const brain = path.join(linked.profile, "antigravity-acp", "brain");
       yield* fs.rename(path.join(brain, CHILD), path.join(brain, sibling));
-      yield* fs.symlink(path.join(brain, sibling), path.join(brain, CHILD));
+      yield* Effect.promise(() =>
+        NodeFSP.symlink(path.join(brain, sibling), path.join(brain, CHILD), directorySymlinkType),
+      );
       const [child] = yield* read(linked.profile, `${ROOT}:1`);
       expect(child?.role).toBe(LAUNCH.role);
       expect(child?.steps).toBeNull();
 
       // This session's database links to another session's records.
-      const other = yield* makeProfile({ steps: autoApproved });
-      const conversations = path.join(other.profile, "antigravity-acp", "conversations");
-      const peer = path.join(conversations, "00000000-0000-4000-8000-000000000000.db");
-      yield* fs.rename(path.join(conversations, `${ROOT}.db`), peer);
-      yield* fs.symlink(peer, path.join(conversations, `${ROOT}.db`));
-      expect(yield* read(other.profile, `${ROOT}:1`)).toEqual([]);
+      if (symlinksSupported) {
+        const other = yield* makeProfile({ steps: autoApproved });
+        const conversations = path.join(other.profile, "antigravity-acp", "conversations");
+        const peer = path.join(conversations, "00000000-0000-4000-8000-000000000000.db");
+        yield* fs.rename(path.join(conversations, `${ROOT}.db`), peer);
+        yield* fs.symlink(peer, path.join(conversations, `${ROOT}.db`));
+        expect(yield* read(other.profile, `${ROOT}:1`)).toEqual([]);
+      }
     }),
   );
 
@@ -541,6 +561,137 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
     }),
   );
 
+  it.effect(
+    "fails closed instead of returning empty when a partial JSON sits beside a valid detached child",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const makeFixture = Effect.fn("makePartialJsonFixture")(function* () {
+          const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-partial-child-" });
+          const writeRaw = (segments: ReadonlyArray<string>, contents: string) => {
+            const file = path.join(profile, "antigravity-acp", "brain", ...segments);
+            return fs
+              .makeDirectory(path.dirname(file), { recursive: true })
+              .pipe(Effect.andThen(fs.writeFileString(file, contents)));
+          };
+          yield* writeRaw(
+            [ROOT, ".system_generated", "subagents", `${CHILD}.json`],
+            JSON.stringify({
+              conversationId: CHILD,
+              subagentDescriptor: { typeName: "research", role: LAUNCH.role },
+              state: "SUBAGENT_STATE_ALIVE",
+            }),
+          );
+          yield* writeRaw(
+            [CHILD, ".system_generated", "messages", "launch.json"],
+            JSON.stringify({
+              sender: ROOT,
+              content: LAUNCH.prompt,
+              sourceMetadata: {
+                tool: {
+                  conversationId: ROOT,
+                  toolCall: { id: "call_child", name: "invoke_subagent" },
+                },
+              },
+            }),
+          );
+          return { profile, writeRaw };
+        });
+
+        // 1. Half-written JSON in child inbox beside valid launch.json -> must fail closed (never []).
+        const childPartial = yield* makeFixture();
+        yield* childPartial.writeRaw(
+          [CHILD, ".system_generated", "messages", "partial.json"],
+          '{"sender":"half',
+        );
+        const childExit = yield* readAntigravityChildrenAtWork({
+          profileDirectory: childPartial.profile,
+          rootSessionId: ROOT,
+        }).pipe(Effect.exit);
+        expect(Exit.isFailure(childExit)).toBe(true);
+
+        // 2. Half-written JSON in parent inbox -> must fail closed (never []).
+        const parentPartial = yield* makeFixture();
+        yield* parentPartial.writeRaw(
+          [ROOT, ".system_generated", "messages", "partial.json"],
+          '{"sender":"half',
+        );
+        const parentExit = yield* readAntigravityChildrenAtWork({
+          profileDirectory: parentPartial.profile,
+          rootSessionId: ROOT,
+        }).pipe(Effect.exit);
+        expect(Exit.isFailure(parentExit)).toBe(true);
+
+        // 3. Half-written JSON in subagents/ directory -> must fail closed (never []).
+        const subagentPartial = yield* makeFixture();
+        yield* subagentPartial.writeRaw(
+          [ROOT, ".system_generated", "subagents", "partial.json"],
+          '{"state":"SUBAGENT',
+        );
+        const subagentExit = yield* readAntigravityChildrenAtWork({
+          profileDirectory: subagentPartial.profile,
+          rootSessionId: ROOT,
+        }).pipe(Effect.exit);
+        expect(Exit.isFailure(subagentExit)).toBe(true);
+
+        // 4. Non-UUID JSON filename in subagents/ (even syntactically valid {}) -> must fail closed.
+        const nonUuid = yield* makeFixture();
+        yield* nonUuid.writeRaw(
+          [ROOT, ".system_generated", "subagents", "not-a-uuid.json"],
+          JSON.stringify({}),
+        );
+        const nonUuidExit = yield* readAntigravityChildrenAtWork({
+          profileDirectory: nonUuid.profile,
+          rootSessionId: ROOT,
+        }).pipe(Effect.exit);
+        expect(Exit.isFailure(nonUuidExit)).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "treats an unreported ALIVE detached child without a launch message as active instead of empty",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        for (const inboxState of ["missing_inbox", "read_json_only"] as const) {
+          const profile = yield* fs.makeTempDirectoryScoped({
+            prefix: `t3-agy-alive-nolaunch-${inboxState}-`,
+          });
+          const writeJson = (segments: ReadonlyArray<string>, value: unknown) => {
+            const file = path.join(profile, "antigravity-acp", "brain", ...segments);
+            return fs
+              .makeDirectory(path.dirname(file), { recursive: true })
+              .pipe(Effect.andThen(fs.writeFileString(file, JSON.stringify(value))));
+          };
+          yield* writeJson([ROOT, ".system_generated", "subagents", `${CHILD}.json`], {
+            conversationId: CHILD,
+            subagentDescriptor: { typeName: "research", role: LAUNCH.role },
+            state: "SUBAGENT_STATE_ALIVE",
+          });
+          if (inboxState === "read_json_only") {
+            yield* writeJson([CHILD, ".system_generated", "messages", "read.json"], {});
+          }
+
+          // Full-session check must report the ALIVE unreported child (never []).
+          const full = yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+          });
+          expect(full).toEqual([CHILD]);
+
+          // Filtered check cannot prove this ALIVE child is not one of the target calls -> fails closed.
+          const filteredExit = yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            toolCallIds: ["call_other"],
+          }).pipe(Effect.exit);
+          expect(Exit.isFailure(filteredExit)).toBe(true);
+        }
+      }),
+  );
+
   it.effect("shares one transcript budget across the batch", () =>
     Effect.gen(function* () {
       const filler = JSON.stringify({
@@ -657,9 +808,13 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
         );
         expect(yield* pending()).toBe(false);
 
-        // Corrupt read.json fails closed rather than treating messages as unread.
+        // Corrupt read.json while a high-priority wake exists fails closed (error) so retirement is blocked.
         yield* write(["messages", "read.json"], "{not json");
-        expect(yield* pending()).toBe(false);
+        const corruptReceiptExit = yield* pending().pipe(Effect.exit);
+        expect(Exit.isFailure(corruptReceiptExit)).toBe(true);
+
+        // Restore valid read.json so the symlinked-transcript check below isolates transcript validation.
+        yield* write(["messages", "read.json"], JSON.stringify({ "high-1": true }));
 
         // Symlinked transcript fails closed.
         const outside = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-pending-outside-" });
@@ -677,9 +832,162 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           "logs",
           "transcript.jsonl",
         );
-        yield* fs.remove(transcriptPath);
-        yield* fs.symlink(external, transcriptPath);
+        const logsDir = path.dirname(transcriptPath);
+        if (symlinksSupported) {
+          yield* fs.remove(transcriptPath);
+          yield* fs.symlink(external, transcriptPath);
+          expect(yield* pending()).toBe(false);
+        }
+        yield* fs.remove(logsDir, { recursive: true });
+        yield* Effect.promise(() => NodeFSP.symlink(outside, logsDir, directorySymlinkType));
         expect(yield* pending()).toBe(false);
+      }),
+  );
+
+  // regression: Round 4 P1 #2 an inbox with >256 message files must fail closed with
+  // AntigravityChildWorkReadError (never false), both with and without corrupt read.json.
+  it.effect.each(["without_read_json", "with_corrupt_read_json"] as const)(
+    "fails closed when pending-reply inbox exceeds 256 message files (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fs.makeTempDirectoryScoped({ prefix: `t3-agy-inbox-cap-${mode}-` });
+        const messagesDir = path.join(
+          profile,
+          "antigravity-acp",
+          "brain",
+          ROOT,
+          ".system_generated",
+          "messages",
+        );
+        yield* fs.makeDirectory(messagesDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(messagesDir, "high-unread.json"),
+          JSON.stringify({ id: "high-unread", priority: "MESSAGE_PRIORITY_HIGH" }),
+        );
+        for (let index = 0; index < 256; index += 1) {
+          yield* fs.writeFileString(
+            path.join(messagesDir, `low-${String(index).padStart(3, "0")}.json`),
+            JSON.stringify({ id: `low-${index}`, priority: "MESSAGE_PRIORITY_LOW" }),
+          );
+        }
+        if (mode === "with_corrupt_read_json") {
+          yield* fs.writeFileString(path.join(messagesDir, "read.json"), "{truncated");
+        }
+        const exit = yield* readAntigravityPendingReply({
+          profileDirectory: profile,
+          sessionId: ROOT,
+        }).pipe(Effect.exit);
+        expect(Exit.isFailure(exit)).toBe(true);
+      }),
+  );
+
+  // regression: Round 5 P1 #2 unreadable (EBUSY), oversized (>1 MiB), or malformed unread inbox
+  // message files must fail closed with AntigravityChildWorkReadError instead of skipping to false.
+  it.effect.each(["ebusy_read_error", "oversized_over_1mib", "malformed_json"] as const)(
+    "fails closed when an unread inbox message file cannot be verified (%s)",
+    (failureMode) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-mf-",
+        });
+        const messagesDir = path.join(
+          profile,
+          "antigravity-acp",
+          "brain",
+          ROOT,
+          ".system_generated",
+          "messages",
+        );
+        yield* fs.makeDirectory(messagesDir, { recursive: true });
+        const messagePath = path.join(messagesDir, "high-unread.json");
+        if (failureMode === "oversized_over_1mib") {
+          yield* fs.writeFileString(
+            messagePath,
+            JSON.stringify({
+              id: "high-unread",
+              priority: "MESSAGE_PRIORITY_HIGH",
+              content: "x".repeat(1_100_000),
+            }),
+          );
+        } else if (failureMode === "malformed_json") {
+          yield* fs.writeFileString(messagePath, '{"id":"high-unread","priority":');
+        } else {
+          yield* fs.writeFileString(
+            messagePath,
+            JSON.stringify({ id: "high-unread", priority: "MESSAGE_PRIORITY_HIGH" }),
+          );
+        }
+
+        const lockExclusivelyScoped = (targetPath: string) =>
+          Effect.acquireRelease(
+            Effect.promise(async () => {
+              if (HostProcess.Platform.defaultValue() === "win32") {
+                const winLockPath = targetPath.startsWith("\\\\?\\")
+                  ? targetPath
+                  : `\\\\?\\${targetPath}`;
+                const child = NodeChildProcess.spawn(
+                  "powershell.exe",
+                  [
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; $s = [System.IO.File]::Open($env:T3_LOCK_FILE, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None); [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); [System.Threading.Thread]::Sleep(60000); $s.Dispose()",
+                  ],
+                  {
+                    env: { ...process.env, T3_LOCK_FILE: winLockPath },
+                    stdio: ["ignore", "pipe", "pipe"],
+                  },
+                );
+                await new Promise<void>((resolve, reject) => {
+                  let out = "";
+                  let err = "";
+                  child.stdout.on("data", (chunk: Buffer) => {
+                    out += chunk.toString("utf8");
+                    if (out.includes("LOCKED")) resolve();
+                  });
+                  child.stderr.on("data", (chunk: Buffer) => {
+                    err += chunk.toString("utf8");
+                  });
+                  child.once("error", reject);
+                  child.once("exit", (code) => {
+                    if (!out.includes("LOCKED")) {
+                      reject(
+                        new Error(`Exclusive lock helper exited early with code ${code}: ${err}`),
+                      );
+                    }
+                  });
+                });
+                return async () => {
+                  await new Promise<void>((resolve) => {
+                    if (child.exitCode !== null || child.killed) {
+                      resolve();
+                      return;
+                    }
+                    child.once("exit", () => resolve());
+                    child.kill();
+                  });
+                };
+              }
+              await NodeFSP.chmod(targetPath, 0o000);
+              return async () => {
+                await NodeFSP.chmod(targetPath, 0o600).catch(() => undefined);
+              };
+            }),
+            (release) => Effect.promise(release),
+          );
+
+        if (failureMode === "ebusy_read_error") {
+          yield* lockExclusivelyScoped(messagePath);
+        }
+        const exit = yield* readAntigravityPendingReply({
+          profileDirectory: profile,
+          sessionId: ROOT,
+        }).pipe(Effect.exit);
+        expect(Exit.isFailure(exit)).toBe(true);
       }),
   );
 });

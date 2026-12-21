@@ -19,6 +19,7 @@ import {
   parseThreadKey,
   threadKey,
 } from "@t3tools/client-runtime/state/entities";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts";
 import type {
   EnvironmentId,
@@ -30,6 +31,7 @@ import type {
   TurnItemId,
 } from "@t3tools/contracts";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
+import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentProjects } from "./projects";
@@ -38,6 +40,7 @@ import { environmentServerConfigsAtom } from "./server";
 import {
   allEnvironmentProjectSnapshotsReadyAtom,
   allEnvironmentShellsBootstrappedAtom,
+  environmentShell,
 } from "./shell";
 import { environmentThreadDetails, environmentThreadShells } from "./threads";
 import { waitForAtomValue } from "./waitForAtomValue";
@@ -125,6 +128,63 @@ export function useHiddenThreadKeys(): ReadonlySet<string> {
   return useAtomValue(environmentThreadShells.hiddenThreadKeysAtom);
 }
 
+interface ThreadCharacterSyncMeta {
+  readonly key: string;
+  readonly title: string;
+  readonly scopedProjectId: string;
+}
+
+const EMPTY_THREAD_SYNC_METAS: ReadonlyArray<ThreadCharacterSyncMeta> = Object.freeze([]);
+
+const threadCharacterSyncMetasAtom = Atom.family((serializedKeys: string) => {
+  const keys: ReadonlyArray<string> = serializedKeys
+    ? (JSON.parse(serializedKeys) as ReadonlyArray<string>)
+    : [];
+  let previous: ReadonlyArray<ThreadCharacterSyncMeta> = EMPTY_THREAD_SYNC_METAS;
+  return Atom.make((get) => {
+    if (keys.length === 0) return EMPTY_THREAD_SYNC_METAS;
+    const next: ThreadCharacterSyncMeta[] = [];
+    for (const key of keys) {
+      const ref = parseThreadKey(key);
+      if (!ref) continue;
+      const shell = get(environmentThreadShells.threadShellAtom(ref));
+      if (!shell) continue;
+      next.push({
+        key: scopedThreadKey(ref),
+        title: shell.title,
+        scopedProjectId: `${shell.environmentId}:${shell.projectId}`,
+      });
+    }
+    if (
+      previous.length === next.length &&
+      previous.every(
+        (entry, index) =>
+          entry.key === next[index]!.key &&
+          entry.title === next[index]!.title &&
+          entry.scopedProjectId === next[index]!.scopedProjectId,
+      )
+    ) {
+      return previous;
+    }
+    previous = next;
+    return next;
+  }).pipe(Atom.withLabel("web-thread-character-sync-metas"));
+});
+
+/**
+ * Subscribes only to `(key, title, scopedProjectId)` of specific threads (such as hidden-tag
+ * room members omitted from `useQuietThreadShells`) so renames propagate without streaming churn.
+ */
+export function useThreadCharacterSyncMetas(
+  refs: ReadonlyArray<ScopedThreadRef>,
+): ReadonlyArray<ThreadCharacterSyncMeta> {
+  const serialized =
+    refs.length === 0
+      ? ""
+      : JSON.stringify([...new Set(refs.map((ref) => threadKey(ref)))].toSorted());
+  return useAtomValue(threadCharacterSyncMetasAtom(serialized));
+}
+
 /** Thread shells minus those the tag filter hides, for lists that show threads to the user. */
 export function useVisibleThreadShells(enabled = true): ReadonlyArray<EnvironmentThreadShell> {
   return useAtomValue(
@@ -168,9 +228,24 @@ export function useQuietThreadShell(ref: ScopedThreadRef | null): EnvironmentThr
   );
 }
 
-/** Every thread shell, held through streaming ticks; see quietThreadShellAtom. */
-export function useQuietThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
-  return useAtomValue(environmentThreadShells.quietThreadShellsAtom);
+let previousUnfilteredQuietShells: ReadonlyArray<EnvironmentThreadShell> = [];
+const unfilteredQuietShellsAtom = Atom.make((get) => {
+  const shells: EnvironmentThreadShell[] = [];
+  for (const ref of get(environmentThreadShells.threadRefsAtom)) {
+    const shell = get(environmentThreadShells.quietThreadShellAtom(ref));
+    if (shell) shells.push(shell);
+  }
+  if (arrayElementsEqual(previousUnfilteredQuietShells, shells))
+    return previousUnfilteredQuietShells;
+  previousUnfilteredQuietShells = shells;
+  return shells;
+}).pipe(Atom.withLabel("web-unfiltered-quiet-thread-shells"));
+
+/** Thread shells held through streaming ticks, including hidden members when requested. */
+export function useQuietThreadShells(includeHidden = false): ReadonlyArray<EnvironmentThreadShell> {
+  return useAtomValue(
+    includeHidden ? unfilteredQuietShellsAtom : environmentThreadShells.quietThreadShellsAtom,
+  );
 }
 
 export function useChildThreadInputs(ref: ScopedThreadRef | null) {
@@ -379,10 +454,85 @@ export function readEnvironmentServerConfigLoaded(environmentId: EnvironmentId):
   return appAtomRegistry.get(environmentServerConfigsAtom).has(environmentId);
 }
 
+export function readEnvironmentShellSequence(environmentId: EnvironmentId): number | undefined {
+  const snapshot = appAtomRegistry.get(environmentShell.stateValueAtom(environmentId)).snapshot;
+  return Option.isSome(snapshot) ? snapshot.value.snapshotSequence : undefined;
+}
+
+export function refreshEnvironmentShell(environmentId: EnvironmentId): void {
+  appAtomRegistry.refresh(environmentShell.stateAtom(environmentId));
+}
+
+const DEFAULT_SHELL_SEQUENCE_WAIT_MS = 1_500;
+
+/**
+ * Subscribes to one environment's shell stream until its snapshot reaches `targetSequence`
+ * or `maxWaitMs` elapses (releasing the temporary subscription when `onTimeout` is provided).
+ */
+export function watchEnvironmentShellSequenceAtLeast(
+  environmentId: EnvironmentId,
+  targetSequence: number,
+  callbacks: {
+    readonly onReached: () => void;
+    readonly onTimeout?: () => void;
+  },
+  maxWaitMs = DEFAULT_SHELL_SEQUENCE_WAIT_MS,
+): () => void {
+  const atom = environmentShell.stateValueAtom(environmentId);
+  let active = true;
+  let stop: (() => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const cancel = () => {
+    if (!active) return;
+    active = false;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    stop?.();
+    stop = null;
+  };
+  const reach = () => {
+    if (!active) return;
+    cancel();
+    callbacks.onReached();
+  };
+  const timeout = () => {
+    if (!active) return;
+    cancel();
+    callbacks.onTimeout?.();
+  };
+  const check = () => {
+    if (!active) return false;
+    const snapshot = appAtomRegistry.get(atom).snapshot;
+    if (Option.isSome(snapshot) && snapshot.value.snapshotSequence >= targetSequence) {
+      reach();
+      return true;
+    }
+    return false;
+  };
+  if (check()) return cancel;
+  stop = appAtomRegistry.subscribe(atom, () => {
+    check();
+  });
+  if (check()) return cancel;
+  if (callbacks.onTimeout !== undefined) {
+    timer = setTimeout(timeout, maxWaitMs);
+  }
+  return cancel;
+}
+
 export function readEnvironmentSupportsAutoSettleOptOut(environmentId: EnvironmentId): boolean {
   return (
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
       .threadAutoSettleOptOut === true
+  );
+}
+
+export function readEnvironmentSupportsRoleProfiles(environmentId: EnvironmentId): boolean {
+  return (
+    appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
+      .roleProfiles === true
   );
 }
 

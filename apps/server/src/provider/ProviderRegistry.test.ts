@@ -55,7 +55,7 @@ import {
   type CodexAppServerProviderSnapshot,
 } from "./CodexProvider.ts";
 import { BUNDLED_CLAUDE_MODEL_CATALOG } from "./ClaudeModelCatalog.ts";
-import { checkClaudeProviderStatus } from "./ClaudeProvider.ts";
+import { checkClaudeProviderStatus, probeClaudeWorkspaceSnapshot } from "./ClaudeProvider.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import * as ModelManifest from "./ModelManifest.ts";
@@ -74,14 +74,19 @@ import * as ServerSettingsModule from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   readProviderStatusCache,
+  readProviderStatusCacheEntry,
   resolveProviderStatusCachePath,
   writeProviderStatusCache,
 } from "./providerStatusCache.ts";
 import { COMPACT_SLASH_COMMAND } from "@t3tools/provider-core/server/snapshotProbe";
-import type {
-  ProviderInstance,
-  ProviderWorkspaceSnapshot,
+import {
+  readSnapshotRetentionKey,
+  tagSnapshotRetentionKey,
+  type ProviderInstance,
+  type ProviderWorkspaceSnapshot,
 } from "@t3tools/provider-core/server/driver";
+import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
@@ -436,6 +441,7 @@ function makeMutableServerSettingsService(
           yield* PubSub.publish(changes, next);
           return next;
         }),
+      disableExpiredCodexBoost: () => Ref.get(settingsRef),
       updateProviderInstance: (mutation, patch = {}) =>
         Effect.gen(function* () {
           const current = yield* Ref.get(settingsRef);
@@ -448,6 +454,7 @@ function makeMutableServerSettingsService(
           yield* PubSub.publish(changes, next);
           return next;
         }),
+      updateProjectMcpServer: () => Effect.die("Unexpected MCP server update"),
       withSettingsSnapshot: (use) => Ref.get(settingsRef).pipe(Effect.flatMap(use)),
       get streamChanges() {
         return Stream.fromPubSub(changes);
@@ -1028,6 +1035,215 @@ it.layer(
         assert.isFalse(yield* fs.exists(path.join(directory, "ran")));
       }),
     );
+
+    it.effect(
+      "retains previous Codex built-in models with latest customModels on transient failure or timeout while preserving error status",
+      () =>
+        Effect.gen(function* () {
+          const previousReady = {
+            enabled: true,
+            installed: true,
+            auth: {
+              status: "authenticated" as const,
+              type: "chatgpt",
+              email: "boss@example.com",
+              workspaceId: "ws-1",
+            },
+            models: [
+              {
+                slug: "gpt-6.2-sol",
+                name: "GPT-6.2-Sol",
+                isCustom: false,
+                isDefault: true,
+                capabilities: codexModelCapabilities,
+              },
+              {
+                slug: "old-custom",
+                name: "old-custom",
+                isCustom: true,
+                capabilities: codexModelCapabilities,
+              },
+            ],
+          };
+          const settingsWithCustom = decodeCodexSettings({ customModels: ["fresh-custom"] });
+
+          // Transient probe failure (CLI installed, runtime error).
+          const failed = yield* checkCodexProviderStatus(
+            settingsWithCustom,
+            () => Effect.fail(new CodexErrors.CodexAppServerProcessExitedError({ code: 1 })),
+            undefined,
+            undefined,
+            previousReady,
+          ).pipe(
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() =>
+                Effect.succeed(mockHandle({ stdout: "codex-cli 0.171.0", stderr: "", code: 0 })),
+              ),
+            ),
+          );
+          assert.strictEqual(failed.status, "error");
+          assert.strictEqual(failed.installed, true);
+          assert.match(failed.message ?? "", /^Codex app-server provider probe failed: /);
+          assert.deepStrictEqual(
+            failed.models.map((model) => [model.slug, model.isCustom]),
+            [
+              ["gpt-6.2-sol", false],
+              ["fresh-custom", true],
+            ],
+          );
+
+          // Probe timeout.
+          const probeStarted = yield* Deferred.make<void>();
+          const timedOutFiber = yield* checkCodexProviderStatus(
+            settingsWithCustom,
+            () => Deferred.succeed(probeStarted, undefined).pipe(Effect.andThen(Effect.never)),
+            {},
+            undefined,
+            previousReady,
+          ).pipe(Effect.forkChild);
+          yield* Deferred.await(probeStarted);
+          yield* TestClock.adjust("20 seconds");
+          const timedOut = yield* Fiber.join(timedOutFiber);
+          assert.strictEqual(timedOut.status, "error");
+          assert.strictEqual(timedOut.installed, true);
+          assert.strictEqual(
+            timedOut.message,
+            "Timed out while checking Codex app-server provider status.",
+          );
+          assert.deepStrictEqual(
+            timedOut.models.map((model) => [model.slug, model.isCustom]),
+            [
+              ["gpt-6.2-sol", false],
+              ["fresh-custom", true],
+            ],
+          );
+        }),
+    );
+
+    it.effect(
+      "never retains previous Codex models when disabled, uninstalled, unauthenticated, or account changed",
+      () =>
+        Effect.gen(function* () {
+          const previousReady = {
+            enabled: true,
+            installed: true,
+            auth: {
+              status: "authenticated" as const,
+              type: "chatgpt",
+              email: "alice@example.com",
+              workspaceId: "ws-1",
+            },
+            models: [
+              {
+                slug: "gpt-6.2-sol",
+                name: "GPT-6.2-Sol",
+                isCustom: false,
+                isDefault: true,
+                capabilities: codexModelCapabilities,
+              },
+            ],
+          };
+
+          const disabled = yield* checkCodexProviderStatus(
+            decodeCodexSettings({ enabled: false }),
+            () => Effect.die("disabled should not probe"),
+            undefined,
+            undefined,
+            previousReady,
+          );
+          assert.deepStrictEqual(disabled.models, []);
+
+          const uninstalled = yield* checkCodexProviderStatus(
+            defaultCodexSettings,
+            () =>
+              Effect.fail(
+                new CodexErrors.CodexAppServerSpawnError({
+                  command: "codex app-server",
+                  cause: new Error("spawn ENOENT"),
+                }),
+              ),
+            undefined,
+            undefined,
+            previousReady,
+          );
+          assert.strictEqual(uninstalled.installed, false);
+          assert.deepStrictEqual(uninstalled.models, []);
+
+          const unauthenticated = yield* checkCodexProviderStatus(
+            defaultCodexSettings,
+            () =>
+              Effect.succeed(
+                makeCodexProbeSnapshot({
+                  account: { account: null, requiresOpenaiAuth: true },
+                  models: [],
+                }),
+              ),
+            undefined,
+            undefined,
+            previousReady,
+          );
+          assert.strictEqual(unauthenticated.auth.status, "unauthenticated");
+          assert.deepStrictEqual(unauthenticated.models, []);
+
+          const differentAccount = yield* checkCodexProviderStatus(
+            defaultCodexSettings,
+            () =>
+              Effect.succeed(
+                makeCodexProbeSnapshot({
+                  account: {
+                    account: { type: "chatgpt", email: "bob@example.com", planType: "free" },
+                    requiresOpenaiAuth: true,
+                  },
+                  models: undefined,
+                }),
+              ),
+            undefined,
+            undefined,
+            previousReady,
+          );
+          assert.strictEqual(differentAccount.status, "warning");
+          assert.deepStrictEqual(differentAccount.models, []);
+
+          const differentAuthType = yield* checkCodexProviderStatus(
+            defaultCodexSettings,
+            () =>
+              Effect.succeed(
+                makeCodexProbeSnapshot({
+                  account: { account: { type: "apiKey" }, requiresOpenaiAuth: true },
+                  models: undefined,
+                }),
+              ),
+            undefined,
+            undefined,
+            previousReady,
+          );
+          assert.deepStrictEqual(differentAuthType.models, []);
+
+          const differentWorkspace = yield* checkCodexProviderStatus(
+            defaultCodexSettings,
+            () =>
+              Effect.succeed(
+                makeCodexProbeSnapshot({
+                  account: {
+                    account: { type: "chatgpt", email: "alice@example.com", planType: "pro" },
+                    requiresOpenaiAuth: true,
+                  },
+                  rateLimits: {
+                    snapshot: { planType: "pro", primary: null, secondary: null },
+                    resetCredits: null,
+                    accountId: "ws-2",
+                  },
+                  models: undefined,
+                }),
+              ),
+            undefined,
+            undefined,
+            previousReady,
+          );
+          assert.deepStrictEqual(differentWorkspace.models, []);
+        }),
+    );
   });
 
   describe("ProviderRegistry.layer", () => {
@@ -1511,6 +1727,120 @@ it.layer(
       );
     });
 
+    it("does not retain Codex models across account or path identity changes in mergeProviderSnapshot", () => {
+      const readyProvider = {
+        instanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        status: "ready",
+        enabled: true,
+        installed: true,
+        auth: {
+          status: "authenticated",
+          type: "chatgpt",
+          email: "alice@example.com",
+          workspaceId: "ws-1",
+          profileId: "profile-1",
+        },
+        continuation: {
+          groupKey: "codex:home:C:\\Users\\alice\\.codex",
+        },
+        runtimePaths: {
+          homePath: "C:\\Users\\alice\\.codex",
+          shadowHomePath: "C:\\Users\\alice\\.t3\\managed\\codex-1",
+        },
+        checkedAt: "2026-11-29T00:00:00.000Z",
+        version: "0.171.0",
+        models: [{ slug: "gpt-6.2-sol", name: "GPT-6.2-Sol", isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+      } as const satisfies ServerProvider;
+
+      const transientBase = {
+        ...readyProvider,
+        status: "error",
+        checkedAt: "2026-11-29T00:01:00.000Z",
+        models: [],
+      } as const satisfies ServerProvider;
+
+      const cases: ReadonlyArray<readonly [string, ServerProvider]> = [
+        [
+          "different email",
+          { ...transientBase, auth: { ...readyProvider.auth, email: "bob@example.com" } },
+        ],
+        [
+          "different workspaceId",
+          { ...transientBase, auth: { ...readyProvider.auth, workspaceId: "ws-2" } },
+        ],
+        [
+          "missing workspaceId for authenticated account (present -> missing)",
+          {
+            ...transientBase,
+            auth: {
+              status: "authenticated",
+              type: "chatgpt",
+              email: "alice@example.com",
+              profileId: "profile-1",
+            },
+          },
+        ],
+        [
+          "different endpoint",
+          {
+            ...transientBase,
+            auth: { ...readyProvider.auth, endpoint: "https://proxy.example.com" },
+          },
+        ],
+        [
+          "different auth type",
+          { ...transientBase, auth: { ...readyProvider.auth, type: "apiKey" } },
+        ],
+        [
+          "different profileId",
+          { ...transientBase, auth: { ...readyProvider.auth, profileId: "profile-2" } },
+        ],
+        [
+          "different continuation groupKey",
+          {
+            ...transientBase,
+            auth: { status: "unknown" },
+            continuation: {
+              ...readyProvider.continuation,
+              groupKey: "codex:home:D:\\other-codex",
+            },
+          },
+        ],
+        [
+          "different runtimePaths.homePath",
+          {
+            ...transientBase,
+            auth: { status: "unknown" },
+            runtimePaths: { ...readyProvider.runtimePaths, homePath: "D:\\other-codex" },
+          },
+        ],
+        [
+          "different runtimePaths.shadowHomePath",
+          {
+            ...transientBase,
+            auth: { status: "unknown" },
+            runtimePaths: {
+              ...readyProvider.runtimePaths,
+              shadowHomePath: "C:\\Users\\alice\\.t3\\managed\\codex-2",
+            },
+          },
+        ],
+      ];
+
+      for (const [label, nextProvider] of cases) {
+        const merged = ProviderRegistry.mergeProviderSnapshot(readyProvider, nextProvider);
+        assert.deepStrictEqual(merged.models, [], `expected empty models for ${label}`);
+        assert.strictEqual(
+          merged.modelsRetained,
+          undefined,
+          `expected cleared modelsRetained for ${label}`,
+        );
+      }
+    });
+
     it.each(["kiro", "claudeAgent"] as const)(
       "keeps %s models a ready probe can omit",
       (driver) => {
@@ -1954,6 +2284,843 @@ it.layer(
           ),
         ),
       );
+      it.effect("clears cached Codex models on live rebuild when modelRetentionKey changes", () =>
+        Effect.gen(function* () {
+          const readySnapshot = {
+            ...cachedProvider,
+            models: [
+              { slug: "gpt-6.2-sol", name: "GPT-6.2-Sol", isCustom: false, capabilities: null },
+            ],
+          } satisfies ServerProvider;
+          const rebuiltFailedSnapshot = {
+            ...cachedProvider,
+            checkedAt: "2026-09-04T19:05:00.000Z",
+            status: "error",
+            installed: true,
+            auth: { status: "unknown" },
+            models: [],
+            message: "Codex app-server provider probe failed: exit 1.",
+          } satisfies ServerProvider;
+
+          const makeInstance = (
+            modelRetentionKey: string,
+            snapshotRef: Ref.Ref<ServerProvider>,
+          ): ProviderInstance => ({
+            instanceId: cachedProvider.instanceId,
+            driverKind: cachedProvider.driver,
+            continuationIdentity: {
+              driverKind: cachedProvider.driver,
+              continuationKey: "codex:instance:codex-personal",
+            },
+            modelRetentionKey,
+            displayName: undefined,
+            enabled: true,
+            snapshot: {
+              resolveMaintenance: () =>
+                Effect.succeed(
+                  makeManualOnlyProviderMaintenanceCapabilities({
+                    provider: cachedProvider.driver,
+                    packageName: null,
+                  }),
+                ),
+              getSnapshot: Ref.get(snapshotRef),
+              refresh: Ref.get(snapshotRef),
+              streamChanges: Stream.empty,
+              applyUsageLimits: () => Effect.void,
+            },
+            orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+            textGeneration: {} as ProviderInstance["textGeneration"],
+          });
+
+          const firstSnapshotRef = yield* Ref.make<ServerProvider>(readySnapshot);
+          const secondSnapshotRef = yield* Ref.make<ServerProvider>(rebuiltFailedSnapshot);
+          const firstInstance = makeInstance('{"binaryPath":"codex-a"}', firstSnapshotRef);
+          const secondInstance = makeInstance('{"binaryPath":"codex-b"}', secondSnapshotRef);
+          const activeInstanceRef = yield* Ref.make<ProviderInstance>(firstInstance);
+
+          const layerInstanceRegistry = Layer.succeed(
+            ProviderInstanceRegistry.ProviderInstanceRegistry,
+            {
+              getInstance: (id) =>
+                Ref.get(activeInstanceRef).pipe(
+                  Effect.map((inst) => (id === inst.instanceId ? inst : undefined)),
+                ),
+              listInstances: Ref.get(activeInstanceRef).pipe(Effect.map((inst) => [inst])),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.empty,
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+            },
+          );
+
+          yield* Effect.gen(function* () {
+            const registry = yield* ProviderRegistry.ProviderRegistry;
+            const before = yield* registry.refreshInstance(cachedProvider.instanceId);
+            assert.deepStrictEqual(
+              before[0]?.models.map((model) => model.slug),
+              ["gpt-6.2-sol"],
+            );
+
+            // Swap to a rebuilt instance with a changed binaryPath / modelRetentionKey whose probe fails transiently.
+            yield* Ref.set(activeInstanceRef, secondInstance);
+            const after = yield* registry.refreshInstance(cachedProvider.instanceId);
+            assert.strictEqual(after[0]?.status, "error");
+            assert.deepStrictEqual(after[0]?.models, []);
+            assert.strictEqual(after[0]?.modelsRetained, undefined);
+          }).pipe(
+            Effect.provide(
+              ProviderRegistry.layer.pipe(
+                Layer.provide(layerInstanceRegistry),
+                Layer.provide(layerUnusedMutator),
+              ),
+            ),
+            Effect.scoped,
+          );
+        }).pipe(
+          Effect.provide(
+            ServerConfig.layerTest(process.cwd(), {
+              prefix: "t3-codex-rebuild-retention-key-",
+            }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+          ),
+        ),
+      );
+      it.effect(
+        "ignores disk cache after restart when binaryPath/modelRetentionKey changed and drops models when dynamic credential fingerprint changes before failure",
+        () =>
+          Effect.gen(function* () {
+            const readySnapshotA = tagSnapshotRetentionKey(
+              {
+                ...cachedProvider,
+                models: [
+                  { slug: "gpt-6.2-sol", name: "GPT-6.2-Sol", isCustom: false, capabilities: null },
+                ],
+              } satisfies ServerProvider,
+              "local\0/bin/codex-a\0/home\0sha256:aaa",
+            );
+            const readySnapshotB = tagSnapshotRetentionKey(
+              {
+                ...cachedProvider,
+                models: [
+                  { slug: "gpt-6.2-sol", name: "GPT-6.2-Sol", isCustom: false, capabilities: null },
+                ],
+              } satisfies ServerProvider,
+              "local\0/bin/codex-a\0/home\0sha256:bbb",
+            );
+            const pendingSnapshot = {
+              ...pendingProvider,
+              models: [customModel],
+            } satisfies ServerProvider;
+            const failedUnknownSnapshot = {
+              ...cachedProvider,
+              checkedAt: "2026-09-04T19:09:00.000Z",
+              status: "error",
+              installed: true,
+              auth: { status: "unknown" },
+              models: [],
+              message: "Codex app-server provider probe failed: exit 1.",
+            } satisfies ServerProvider;
+
+            const retentionKeyRef = yield* Ref.make("local\0/bin/codex-a\0/home\0sha256:aaa");
+            const snapshotRef = yield* Ref.make<ServerProvider>(readySnapshotA);
+            const awaitingRef = yield* Ref.make(false);
+
+            const makeDynamicInstance = (staticKey: string): ProviderInstance => ({
+              instanceId: cachedProvider.instanceId,
+              driverKind: cachedProvider.driver,
+              continuationIdentity: {
+                driverKind: cachedProvider.driver,
+                continuationKey: "codex:instance:codex-personal",
+              },
+              modelRetentionKey: staticKey,
+              resolveModelRetentionKey: Ref.get(retentionKeyRef),
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () =>
+                  Effect.succeed(
+                    makeManualOnlyProviderMaintenanceCapabilities({
+                      provider: cachedProvider.driver,
+                      packageName: null,
+                    }),
+                  ),
+                getSnapshot: Ref.get(snapshotRef),
+                isAwaitingFirstCheck: Ref.get(awaitingRef),
+                refresh: Ref.get(snapshotRef),
+                streamChanges: Stream.empty,
+                applyUsageLimits: () => Effect.void,
+              },
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            });
+
+            // Boot #1: persists ready snapshot with codex-a + sha256:aaa, then verifies live auth fingerprint change + failure drops old models.
+            const firstInstance = makeDynamicInstance("local\0/bin/codex-a\0/home");
+            const firstRegistryLayer = Layer.succeed(
+              ProviderInstanceRegistry.ProviderInstanceRegistry,
+              {
+                getInstance: (id) =>
+                  Effect.succeed(id === firstInstance.instanceId ? firstInstance : undefined),
+                listInstances: Effect.succeed([firstInstance]),
+                listUnavailable: Effect.succeed([]),
+                streamChanges: Stream.empty,
+                subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+              },
+            );
+            yield* Effect.gen(function* () {
+              const registry = yield* ProviderRegistry.ProviderRegistry;
+              const initial = yield* registry.refreshInstance(cachedProvider.instanceId);
+              assert.deepStrictEqual(
+                initial[0]?.models.map((model) => model.slug),
+                ["gpt-6.2-sol"],
+              );
+
+              // Simulate auth.json rewrite followed by probe failure (auth: unknown, models: []).
+              yield* Ref.set(retentionKeyRef, "local\0/bin/codex-a\0/home\0sha256:bbb");
+              yield* Ref.set(snapshotRef, failedUnknownSnapshot);
+              const afterCredChangeFailure = yield* registry.refreshInstance(
+                cachedProvider.instanceId,
+              );
+              assert.strictEqual(afterCredChangeFailure[0]?.status, "error");
+              assert.deepStrictEqual(afterCredChangeFailure[0]?.models, []);
+              assert.strictEqual(afterCredChangeFailure[0]?.modelsRetained, undefined);
+
+              // Restore ready snapshot on disk for Boot #2 restart test.
+              yield* Ref.set(snapshotRef, readySnapshotB);
+              yield* registry.refreshInstance(cachedProvider.instanceId);
+            }).pipe(
+              Effect.provide(
+                ProviderRegistry.layer.pipe(
+                  Layer.provide(firstRegistryLayer),
+                  Layer.provide(layerUnusedMutator),
+                ),
+              ),
+              Effect.scoped,
+            );
+
+            // Boot #2: restart with changed binaryPath (codex-b) while pending -> must NOT hydrate old codex-a disk cache!
+            yield* Ref.set(retentionKeyRef, "local\0/bin/codex-b\0/home\0sha256:bbb");
+            yield* Ref.set(snapshotRef, pendingSnapshot);
+            yield* Ref.set(awaitingRef, true);
+            const secondInstance = makeDynamicInstance("local\0/bin/codex-b\0/home");
+            const secondRegistryLayer = Layer.succeed(
+              ProviderInstanceRegistry.ProviderInstanceRegistry,
+              {
+                getInstance: (id) =>
+                  Effect.succeed(id === secondInstance.instanceId ? secondInstance : undefined),
+                listInstances: Effect.succeed([secondInstance]),
+                listUnavailable: Effect.succeed([]),
+                streamChanges: Stream.empty,
+                subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+              },
+            );
+            yield* Effect.gen(function* () {
+              const registry = yield* ProviderRegistry.ProviderRegistry;
+              const booted = (yield* registry.getProviders)[0];
+              assert.strictEqual(booted?.status, "warning");
+              assert.strictEqual(booted?.installed, false);
+              assert.deepStrictEqual(booted?.models, [customModel]);
+            }).pipe(
+              Effect.provide(
+                ProviderRegistry.layer.pipe(
+                  Layer.provide(secondRegistryLayer),
+                  Layer.provide(layerUnusedMutator),
+                ),
+              ),
+              Effect.scoped,
+            );
+          }).pipe(
+            Effect.provide(
+              ServerConfig.layerTest(process.cwd(), {
+                prefix: "t3-codex-restart-retention-key-",
+              }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+            ),
+          ),
+      );
+      it.effect(
+        "discards a stale snapshot tagged with key A when live credentials already moved to key B before commit and never caches A under B",
+        () =>
+          Effect.gen(function* () {
+            const config = yield* ServerConfig.ServerConfig;
+            const filePath = yield* resolveProviderStatusCachePath({
+              cacheDir: config.providerStatusCacheDir,
+              instanceId: cachedProvider.instanceId,
+            });
+            const keyA = "local\0/bin/codex\0/home\0sha256:A";
+            const keyB = "local\0/bin/codex\0/home\0sha256:B";
+            const snapshotA = tagSnapshotRetentionKey(
+              {
+                ...cachedProvider,
+                checkedAt: "2026-09-04T19:10:00.000Z",
+                auth: { status: "authenticated", type: "chatgpt", email: "a@example.com" },
+                models: [
+                  { slug: "model-from-a", name: "Model A", isCustom: false, capabilities: null },
+                ],
+              } satisfies ServerProvider,
+              keyA,
+            );
+            const snapshotB = tagSnapshotRetentionKey(
+              {
+                ...cachedProvider,
+                checkedAt: "2026-09-04T19:11:00.000Z",
+                auth: { status: "authenticated", type: "chatgpt", email: "b@example.com" },
+                models: [
+                  { slug: "model-from-b", name: "Model B", isCustom: false, capabilities: null },
+                ],
+              } satisfies ServerProvider,
+              keyB,
+            );
+
+            const liveKeyRef = yield* Ref.make(keyA);
+            const currentSnapshotRef = yield* Ref.make<ServerProvider>(pendingProvider);
+            let refreshCalls = 0;
+
+            const instance: ProviderInstance = {
+              instanceId: cachedProvider.instanceId,
+              driverKind: cachedProvider.driver,
+              continuationIdentity: {
+                driverKind: cachedProvider.driver,
+                continuationKey: "codex:instance:codex-personal",
+              },
+              modelRetentionKey: "local\0/bin/codex\0/home",
+              resolveModelRetentionKey: Ref.get(liveKeyRef),
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () =>
+                  Effect.succeed(
+                    makeManualOnlyProviderMaintenanceCapabilities({
+                      provider: cachedProvider.driver,
+                      packageName: null,
+                    }),
+                  ),
+                getSnapshot: Ref.get(currentSnapshotRef),
+                isAwaitingFirstCheck: Ref.get(currentSnapshotRef).pipe(
+                  Effect.map((provider) => provider === pendingProvider),
+                ),
+                refresh: Effect.gen(function* () {
+                  refreshCalls += 1;
+                  if (refreshCalls === 1) {
+                    // Probe #1 produced snapshotA under keyA, then credentials switched to keyB BEFORE Registry commits!
+                    yield* Ref.set(currentSnapshotRef, snapshotA);
+                    yield* Ref.set(liveKeyRef, keyB);
+                    return snapshotA;
+                  }
+                  yield* Ref.set(currentSnapshotRef, snapshotB);
+                  return snapshotB;
+                }),
+                streamChanges: Stream.empty,
+                applyUsageLimits: () => Effect.void,
+              },
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            };
+
+            const layerInstanceRegistry = Layer.succeed(
+              ProviderInstanceRegistry.ProviderInstanceRegistry,
+              {
+                getInstance: (id) =>
+                  Effect.succeed(id === instance.instanceId ? instance : undefined),
+                listInstances: Effect.succeed([instance]),
+                listUnavailable: Effect.succeed([]),
+                streamChanges: Stream.empty,
+                subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+              },
+            );
+
+            yield* Effect.gen(function* () {
+              const registry = yield* ProviderRegistry.ProviderRegistry;
+              const committed = yield* registry.refreshInstance(cachedProvider.instanceId);
+              assert.strictEqual(refreshCalls, 2);
+              assert.deepStrictEqual(
+                committed[0]?.models.map((model) => model.slug),
+                ["model-from-b"],
+              );
+              const cachedEntry = yield* readProviderStatusCacheEntry(filePath);
+              assert.strictEqual(cachedEntry?.modelRetentionKey, keyB);
+              assert.deepStrictEqual(
+                cachedEntry?.provider.models.map((model) => model.slug),
+                ["model-from-b"],
+              );
+            }).pipe(
+              Effect.provide(
+                ProviderRegistry.layer.pipe(
+                  Layer.provide(layerInstanceRegistry),
+                  Layer.provide(layerUnusedMutator),
+                ),
+              ),
+              Effect.scoped,
+            );
+          }).pipe(
+            Effect.provide(
+              ServerConfig.layerTest(process.cwd(), {
+                prefix: "t3-codex-stale-commit-key-",
+              }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+            ),
+          ),
+      );
+      it.effect(
+        "preserves snapshot retention key across makeManagedServerProvider applyUsageLimits and never caches an unknown-origin model snapshot under a newer live key",
+        () =>
+          Effect.gen(function* () {
+            const config = yield* ServerConfig.ServerConfig;
+            const filePath = yield* resolveProviderStatusCachePath({
+              cacheDir: config.providerStatusCacheDir,
+              instanceId: cachedProvider.instanceId,
+            });
+            const keyA = "local\0/bin/codex\0/home\0sha256:A";
+            const keyB = "local\0/bin/codex\0/home\0sha256:B";
+            const snapshotA = tagSnapshotRetentionKey(
+              {
+                ...cachedProvider,
+                checkedAt: "2026-09-04T19:12:00.000Z",
+                auth: { status: "authenticated", type: "chatgpt", email: "a@example.com" },
+                models: [
+                  { slug: "model-from-a", name: "Model A", isCustom: false, capabilities: null },
+                ],
+              } satisfies ServerProvider,
+              keyA,
+            );
+            const snapshotB = tagSnapshotRetentionKey(
+              {
+                ...cachedProvider,
+                checkedAt: "2026-09-04T19:13:00.000Z",
+                auth: { status: "authenticated", type: "chatgpt", email: "b@example.com" },
+                models: [
+                  { slug: "model-from-b", name: "Model B", isCustom: false, capabilities: null },
+                ],
+              } satisfies ServerProvider,
+              keyB,
+            );
+
+            // Part 1: real makeManagedServerProvider + applyUsageLimits must preserve keyA across usage-limit cloning!
+            const probeRef = yield* Ref.make<ServerProvider>(snapshotA);
+            const managed = yield* makeManagedServerProvider({
+              resolveMaintenance: () =>
+                Effect.succeed(
+                  makeManualOnlyProviderMaintenanceCapabilities({
+                    provider: cachedProvider.driver,
+                    packageName: null,
+                  }),
+                ),
+              getSettings: Effect.succeed({ enabled: true }),
+              streamSettings: Stream.empty,
+              haveSettingsChanged: () => false,
+              initialSnapshot: () => Effect.succeed(pendingProvider),
+              checkProvider: Ref.get(probeRef),
+            }).pipe(
+              Effect.provide(
+                Layer.succeed(
+                  ProviderHost.ProviderHost,
+                  ProviderHost.ProviderHost.of({
+                    compatibility: () => Effect.undefined,
+                    paths: {
+                      cwd: process.cwd(),
+                      baseDir: "/t3",
+                      stateDir: "/t3/userdata",
+                      providerStatusCacheDir: config.providerStatusCacheDir,
+                      attachmentsDir: "/t3/userdata/attachments",
+                    },
+                    settings: {
+                      get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+                      withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+                      changes: Stream.empty,
+                      subscribe: Effect.succeed(Stream.empty),
+                    },
+                    shouldRunBackgroundWork: () => Effect.succeed(false),
+                    resolveAttachmentPath: () => null,
+                    credentials: () => Effect.die("unused"),
+                  }),
+                ),
+              ),
+            );
+            const refreshedA = yield* managed.refresh;
+            assert.strictEqual(readSnapshotRetentionKey(refreshedA), keyA);
+
+            yield* managed.applyUsageLimits({
+              checkedAt: "2026-09-04T19:12:30.000Z",
+              complete: true,
+              authLabel: "ChatGPT Pro",
+              windows: [
+                {
+                  id: "primary",
+                  kind: "session",
+                  label: "5h",
+                  usedPercent: 25,
+                  windowDurationMins: 300,
+                  resetsAt: "2026-09-04T24:00:00.000Z",
+                },
+              ],
+            });
+            const afterUsageUpdate = yield* managed.getSnapshot;
+            assert.notStrictEqual(afterUsageUpdate, refreshedA);
+            assert.strictEqual(readSnapshotRetentionKey(afterUsageUpdate), keyA);
+
+            // Feed the usage-updated A snapshot into real ProviderRegistry while live credentials already moved to keyB.
+            const liveKeyRef = yield* Ref.make(keyB);
+            const emitChanges = yield* PubSub.unbounded<ServerProvider>();
+            const nextRefreshRef = yield* Ref.make<ServerProvider>(snapshotB);
+            let retryCalled = false;
+            const instance: ProviderInstance = {
+              instanceId: cachedProvider.instanceId,
+              driverKind: cachedProvider.driver,
+              continuationIdentity: {
+                driverKind: cachedProvider.driver,
+                continuationKey: "codex:instance:codex-personal",
+              },
+              modelRetentionKey: "local\0/bin/codex\0/home",
+              resolveModelRetentionKey: Ref.get(liveKeyRef),
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                ...managed,
+                getSnapshot: Ref.get(nextRefreshRef).pipe(
+                  Effect.map((next) => (retryCalled ? next : afterUsageUpdate)),
+                ),
+                isAwaitingFirstCheck: Effect.succeed(true),
+                refresh: Ref.get(nextRefreshRef).pipe(
+                  Effect.tap(() => Effect.sync(() => (retryCalled = true))),
+                ),
+                streamChanges: Stream.fromPubSub(emitChanges),
+              },
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            };
+            const layerInstanceRegistry = Layer.succeed(
+              ProviderInstanceRegistry.ProviderInstanceRegistry,
+              {
+                getInstance: (id) =>
+                  Effect.succeed(id === instance.instanceId ? instance : undefined),
+                listInstances: Effect.succeed([instance]),
+                listUnavailable: Effect.succeed([]),
+                streamChanges: Stream.empty,
+                subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+              },
+            );
+
+            yield* Effect.gen(function* () {
+              const registry = yield* ProviderRegistry.ProviderRegistry;
+              // Step 1: establish confirmed live catalog B under keyB via refresh.
+              const committed = yield* registry.refreshInstance(cachedProvider.instanceId);
+              assert.strictEqual(retryCalled, true);
+              assert.deepStrictEqual(
+                committed[0]?.models.map((model) => model.slug),
+                ["model-from-b"],
+              );
+
+              // Step 2: untagged (unknown-origin) clone carrying A's built-in model arrives while live key is keyB.
+              // It must be rejected from live state AND disk cache so it cannot poison future retention baselines!
+              const transientErrorB = tagSnapshotRetentionKey(
+                {
+                  ...cachedProvider,
+                  checkedAt: "2026-09-04T19:14:00.000Z",
+                  status: "error",
+                  installed: true,
+                  auth: { status: "unknown" },
+                  models: [],
+                  message: "Transient probe error on B.",
+                } satisfies ServerProvider,
+                keyB,
+              );
+              yield* Ref.set(nextRefreshRef, transientErrorB);
+              const untaggedCloneA: ServerProvider = { ...snapshotA };
+              assert.strictEqual(readSnapshotRetentionKey(untaggedCloneA), undefined);
+              yield* PubSub.publish(emitChanges, untaggedCloneA);
+              yield* Effect.yieldNow;
+              assert.deepStrictEqual(
+                (yield* registry.getProviders)[0]?.models.map((model) => model.slug),
+                ["model-from-b"],
+              );
+
+              // Step 3: a legitimate transient error for keyB (auth: unknown, models: []) arrives next.
+              // Both live state and persisted disk cache for keyB must retain B (NEVER A!).
+              const afterTransientFailureB = yield* registry.refreshInstance(
+                cachedProvider.instanceId,
+              );
+              assert.strictEqual(afterTransientFailureB[0]?.status, "error");
+              assert.deepStrictEqual(
+                afterTransientFailureB[0]?.models.map((model) => model.slug),
+                ["model-from-b"],
+              );
+              const cachedEntry = yield* readProviderStatusCacheEntry(filePath);
+              assert.strictEqual(cachedEntry?.modelRetentionKey, keyB);
+              assert.deepStrictEqual(
+                cachedEntry?.provider.models.map((model) => model.slug),
+                ["model-from-b"],
+              );
+
+              // Step 4: confirmed B is in memory, live key moves to keyC, and refresh exhausts retries returning only untagged clones.
+              // Memory must immediately clear B's built-in models & authenticated status instead of keeping stale B live.
+              const keyC = "local\0/bin/codex\0/home\0sha256:C";
+              const untaggedCloneB: ServerProvider = { ...snapshotB };
+              assert.strictEqual(readSnapshotRetentionKey(untaggedCloneB), undefined);
+              yield* Ref.set(liveKeyRef, keyC);
+              yield* Ref.set(nextRefreshRef, untaggedCloneB);
+              const afterExhaustedUntagged = yield* registry.refreshInstance(
+                cachedProvider.instanceId,
+              );
+              assert.deepStrictEqual(afterExhaustedUntagged[0]?.models, []);
+              assert.strictEqual(afterExhaustedUntagged[0]?.auth.status, "unknown");
+              const cachedAfterKeyC = yield* readProviderStatusCacheEntry(filePath);
+              assert.strictEqual(cachedAfterKeyC?.modelRetentionKey, keyB);
+            }).pipe(
+              Effect.provide(
+                ProviderRegistry.layer.pipe(
+                  Layer.provide(layerInstanceRegistry),
+                  Layer.provide(layerUnusedMutator),
+                ),
+              ),
+              Effect.scoped,
+            );
+          }).pipe(
+            Effect.provide(
+              ServerConfig.layerTest(process.cwd(), {
+                prefix: "t3-codex-usage-provenance-",
+              }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+            ),
+          ),
+      );
+      it.effect(
+        "does not restore previous built-in models in ProviderRegistry.mergeProviderSnapshot when checkCodexProviderStatus reports configReadFailed with models undefined",
+        () =>
+          Effect.gen(function* () {
+            const previousReady = {
+              ...cachedProvider,
+              auth: {
+                status: "authenticated" as const,
+                type: "chatgpt",
+                email: "alice@example.com",
+              },
+              models: [
+                {
+                  slug: "gpt-6.2-sol",
+                  name: "GPT-6.2-Sol",
+                  isCustom: false,
+                  capabilities: null,
+                },
+              ],
+            } satisfies ServerProvider;
+
+            const draft = yield* checkCodexProviderStatus(
+              defaultCodexSettings,
+              () =>
+                Effect.succeed(
+                  makeCodexProbeSnapshot({
+                    account: {
+                      account: { type: "chatgpt", email: "alice@example.com", planType: "pro" },
+                      requiresOpenaiAuth: true,
+                    },
+                    models: undefined,
+                    configReadFailed: true,
+                  }),
+                ),
+              undefined,
+              undefined,
+              previousReady,
+            );
+            assert.deepStrictEqual(draft.models, []);
+
+            // Even after spreading draft into a ServerProvider, Registry merge must NOT restore previousReady.models!
+            const nextProvider: ServerProvider = {
+              ...draft,
+              instanceId: previousReady.instanceId,
+              driver: previousReady.driver,
+            };
+            const merged = ProviderRegistry.mergeProviderSnapshot(previousReady, nextProvider);
+            assert.deepStrictEqual(merged.models, []);
+            assert.strictEqual(merged.modelsRetained, undefined);
+          }),
+      );
+      it.effect(
+        "trips the stale-refresh circuit breaker and blocks re-entrant refresh loops when streamChanges emits untagged built-in catalogs",
+        () =>
+          Effect.gen(function* () {
+            const keyB = "local\0/bin/codex\0/home\0sha256:B";
+            const untaggedBadSnapshot: ServerProvider = {
+              ...cachedProvider,
+              checkedAt: "2026-09-04T19:20:00.000Z",
+              models: [
+                { slug: "gpt-6.2-sol", name: "GPT-6.2-Sol", isCustom: false, capabilities: null },
+              ],
+            };
+            const emitChanges = yield* PubSub.unbounded<ServerProvider>();
+            const refreshEvents = yield* Queue.unbounded<number>();
+            const currentSnapshotRef = yield* Ref.make<ServerProvider>(pendingProvider);
+            let refreshCalls = 0;
+
+            const instance: ProviderInstance = {
+              instanceId: cachedProvider.instanceId,
+              driverKind: cachedProvider.driver,
+              continuationIdentity: {
+                driverKind: cachedProvider.driver,
+                continuationKey: "codex:instance:codex-personal",
+              },
+              modelRetentionKey: "local\0/bin/codex\0/home",
+              resolveModelRetentionKey: Effect.succeed(keyB),
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () =>
+                  Effect.succeed(
+                    makeManualOnlyProviderMaintenanceCapabilities({
+                      provider: cachedProvider.driver,
+                      packageName: null,
+                    }),
+                  ),
+                getSnapshot: Ref.get(currentSnapshotRef),
+                isAwaitingFirstCheck: Effect.succeed(true),
+                // Reproduces the exact production loop: refresh publishes the rejected snapshot onto streamChanges before returning.
+                refresh: Effect.gen(function* () {
+                  refreshCalls += 1;
+                  const next = { ...untaggedBadSnapshot };
+                  yield* Ref.set(currentSnapshotRef, next);
+                  yield* Queue.offer(refreshEvents, refreshCalls);
+                  yield* PubSub.publish(emitChanges, next);
+                  return next;
+                }),
+                streamChanges: Stream.fromPubSub(emitChanges),
+                applyUsageLimits: () => Effect.void,
+              },
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            };
+            const layerInstanceRegistry = Layer.succeed(
+              ProviderInstanceRegistry.ProviderInstanceRegistry,
+              {
+                getInstance: (id) =>
+                  Effect.succeed(id === instance.instanceId ? instance : undefined),
+                listInstances: Effect.succeed([instance]),
+                listUnavailable: Effect.succeed([]),
+                streamChanges: Stream.empty,
+                subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+              },
+            );
+
+            yield* Effect.gen(function* () {
+              const registry = yield* ProviderRegistry.ProviderRegistry;
+              const publishedChanges = yield* Queue.unbounded<ReadonlyArray<ServerProvider>>();
+              yield* Stream.runForEach(registry.streamChanges, (providers) =>
+                Queue.offer(publishedChanges, providers),
+              ).pipe(Effect.forkScoped);
+              yield* Effect.yieldNow;
+
+              const waitForPublished = (
+                predicate: (provider: ServerProvider) => boolean,
+              ): Effect.Effect<ServerProvider> =>
+                Queue.take(publishedChanges).pipe(
+                  Effect.flatMap((providers) => {
+                    const matched = providers.find(
+                      (provider) =>
+                        provider.instanceId === cachedProvider.instanceId && predicate(provider),
+                    );
+                    return matched ? Effect.succeed(matched) : waitForPublished(predicate);
+                  }),
+                );
+
+              const makeEmptyErrorB = (
+                checkedAt: string,
+                auth: ServerProvider["auth"] = { status: "unknown" },
+              ) =>
+                tagSnapshotRetentionKey(
+                  {
+                    ...cachedProvider,
+                    checkedAt,
+                    status: "error",
+                    installed: true,
+                    auth,
+                    models: [],
+                    message: "Transient probe failure.",
+                  } satisfies ServerProvider,
+                  keyB,
+                );
+
+              const takeRefreshEvents = (count: number) =>
+                Effect.forEach(Array.from({ length: count }), () => Queue.take(refreshEvents), {
+                  discard: true,
+                });
+
+              // First untagged snapshot triggers scheduled retry #1 (3 internal refreshOneSource attempts).
+              yield* PubSub.publish(emitChanges, { ...untaggedBadSnapshot });
+              yield* takeRefreshEvents(3);
+
+              // Sync streamChanges via an unrecovered error snapshot (must NOT reset the breaker),
+              // then ensure scheduled retry #2 fires and trips the circuit breaker at 6 total refreshes.
+              const midTripError = makeEmptyErrorB("2026-09-04T19:20:30.000Z");
+              yield* PubSub.publish(emitChanges, midTripError);
+              yield* waitForPublished((provider) => provider.checkedAt === midTripError.checkedAt);
+
+              yield* PubSub.publish(emitChanges, { ...untaggedBadSnapshot });
+              yield* takeRefreshEvents(3);
+
+              const postTripError = makeEmptyErrorB("2026-09-04T19:20:45.000Z");
+              yield* PubSub.publish(emitChanges, postTripError);
+              yield* waitForPublished((provider) => provider.checkedAt === postTripError.checkedAt);
+
+              // Max 2 scheduled stale retries × (1 + 2 internal refreshOneSource attempts) = 6 calls max, never unbounded.
+              assert.strictEqual(refreshCalls, 6);
+              const callsAfterTrip = refreshCalls;
+
+              // Alternating unrecovered error snapshots (both unknown and unauthenticated auth) with untagged snapshots
+              // must NOT reset the circuit breaker.
+              const errorIterations: ReadonlyArray<{
+                readonly checkedAt: string;
+                readonly auth: ServerProvider["auth"];
+              }> = [
+                { checkedAt: "2026-09-04T19:21:00.000Z", auth: { status: "unknown" } },
+                { checkedAt: "2026-09-04T19:21:01.000Z", auth: { status: "unknown" } },
+                { checkedAt: "2026-09-04T19:21:02.000Z", auth: { status: "unknown" } },
+                { checkedAt: "2026-09-04T19:21:03.000Z", auth: { status: "unauthenticated" } },
+              ];
+              for (const iteration of errorIterations) {
+                const emptyErrorB = makeEmptyErrorB(iteration.checkedAt, iteration.auth);
+                yield* PubSub.publish(emitChanges, emptyErrorB);
+                yield* waitForPublished((provider) => provider.checkedAt === emptyErrorB.checkedAt);
+                yield* PubSub.publish(emitChanges, { ...untaggedBadSnapshot });
+              }
+              const sentinelError = makeEmptyErrorB("2026-09-04T19:21:09.000Z");
+              yield* PubSub.publish(emitChanges, sentinelError);
+              yield* waitForPublished((provider) => provider.checkedAt === sentinelError.checkedAt);
+              assert.strictEqual(refreshCalls, callsAfterTrip);
+
+              // Only a confirmed recovery (ready + installed) resets the circuit breaker.
+              const recoveredReadyB = tagSnapshotRetentionKey(
+                {
+                  ...cachedProvider,
+                  checkedAt: "2026-09-04T19:22:00.000Z",
+                  status: "ready",
+                  installed: true,
+                  auth: { status: "authenticated", type: "chatgpt", email: "b@example.com" },
+                  models: [
+                    { slug: "model-from-b", name: "Model B", isCustom: false, capabilities: null },
+                  ],
+                } satisfies ServerProvider,
+                keyB,
+              );
+              yield* PubSub.publish(emitChanges, recoveredReadyB);
+              yield* waitForPublished(
+                (provider) =>
+                  provider.checkedAt === recoveredReadyB.checkedAt && provider.status === "ready",
+              );
+
+              yield* PubSub.publish(emitChanges, { ...untaggedBadSnapshot });
+              yield* takeRefreshEvents(3);
+              assert.isAbove(refreshCalls, callsAfterTrip);
+              assert.isAtMost(refreshCalls, callsAfterTrip + 6);
+            }).pipe(
+              Effect.provide(
+                ProviderRegistry.layer.pipe(
+                  Layer.provide(layerInstanceRegistry),
+                  Layer.provide(layerUnusedMutator),
+                ),
+              ),
+              Effect.scoped,
+            );
+          }).pipe(
+            Effect.provide(
+              ServerConfig.layerTest(process.cwd(), {
+                prefix: "t3-codex-stale-circuit-breaker-",
+              }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+            ),
+          ),
+      );
       it.effect("keeps a check that finished before boot over the cached status", () =>
         Effect.gen(function* () {
           const config = yield* ServerConfig.ServerConfig;
@@ -2299,9 +3466,11 @@ it.layer(
               slashCommands: [],
               skills: [],
             } as const satisfies ServerProvider;
+            const snapshotRef = yield* Ref.make<ServerProvider>(provider);
             const invalidations = yield* Ref.make(0);
             const probes = yield* Ref.make(0);
             const maintenanceReads = yield* Ref.make<ReadonlyArray<boolean | "afterUpdate">>([]);
+            const usageReads = yield* Ref.make<ReadonlyArray<boolean>>([]);
             const instance = {
               instanceId,
               driverKind: driver,
@@ -2321,8 +3490,19 @@ it.layer(
                       }),
                     ),
                   ),
-                getSnapshot: Effect.succeed(provider),
-                refresh: Ref.update(probes, (count) => count + 1).pipe(Effect.as(provider)),
+                getSnapshot: Ref.get(snapshotRef),
+                refresh: Ref.update(probes, (count) => count + 1).pipe(
+                  Effect.andThen(Ref.get(snapshotRef)),
+                ),
+                refreshUsage: (options) =>
+                  Ref.update(usageReads, (reads) => [...reads, options?.fresh === true]).pipe(
+                    Effect.andThen(
+                      Ref.update(snapshotRef, (current) => ({
+                        ...current,
+                        usageLimits: { checkedAt: "2026-06-10T00:05:00.000Z", windows: [] },
+                      })),
+                    ),
+                  ),
                 streamChanges: Stream.empty,
                 applyUsageLimits: () => Effect.void,
               },
@@ -2349,7 +3529,8 @@ it.layer(
               textGeneration: {} as ProviderInstance["textGeneration"],
             } satisfies ProviderInstance;
             const takeMaintenanceReads = Ref.getAndSet(maintenanceReads, []);
-            return { instance, invalidations, probes, takeMaintenanceReads };
+            const takeUsageReads = Ref.getAndSet(usageReads, []);
+            return { instance, invalidations, probes, takeMaintenanceReads, takeUsageReads };
           });
         const first = yield* makeInstance("codex_first");
         const second = yield* makeInstance("codex_second");
@@ -2432,6 +3613,23 @@ it.layer(
           assert.strictEqual(yield* Ref.get(second.probes), probesBefore + 1);
           // A changed manifest also rechecks latest CLI versions.
           assert.strictEqual(yield* readCachedVersion("codex_second-package", "3.0.0"), "3.0.0");
+
+          // A limits refresh updates limits directly and skips full probes and maintenance checks.
+          const probesBeforeLimits = yield* Ref.get(first.probes);
+          yield* first.takeMaintenanceReads;
+          yield* registry.refreshUsageLimits();
+          assert.strictEqual(yield* Ref.get(first.probes), probesBeforeLimits);
+          assert.deepStrictEqual(yield* first.takeMaintenanceReads, []);
+          const refreshedFirst = (yield* registry.getProviders).find(
+            (entry) => entry.instanceId === first.instance.instanceId,
+          );
+          assert.strictEqual(refreshedFirst?.usageLimits?.checkedAt, "2026-06-10T00:05:00.000Z");
+          // Only a user's refresh lets providers skip their read interval.
+          assert.deepStrictEqual(yield* first.takeUsageReads, [false]);
+          yield* registry.refreshUsageLimits(undefined, { fresh: true });
+          yield* registry.refreshUsageLimits(second.instance.instanceId, { fresh: true });
+          assert.deepStrictEqual(yield* first.takeUsageReads, [true]);
+          assert.deepStrictEqual(yield* second.takeUsageReads, [false, true, true]);
 
           yield* first.takeMaintenanceReads;
           yield* Ref.set(updateEvents, []);
@@ -3828,7 +5026,7 @@ it.layer(
               "Update command completed, but T3 Code still detects an outdated provider version.",
           } as const;
           yield* registry.setProviderMaintenanceActionState({
-            instanceId: claudeInstanceId,
+            instanceIds: [claudeInstanceId],
             action: "update",
             state: running,
           });
@@ -3850,7 +5048,7 @@ it.layer(
           yield* PubSub.publish(changes, verifyingProvider);
           yield* Deferred.await(writeStarted);
           yield* registry.setProviderMaintenanceActionState({
-            instanceId: claudeInstanceId,
+            instanceIds: [claudeInstanceId],
             action: "update",
             state: unchanged,
           });
@@ -4118,7 +5316,7 @@ it.layer(
               const registry = yield* ProviderRegistry.ProviderRegistry;
               const state = makeUpdateState(status);
               yield* registry.setProviderMaintenanceActionState({
-                instanceId,
+                instanceIds: [instanceId],
                 action: "update",
                 state,
               });
@@ -4141,7 +5339,7 @@ it.layer(
               const registry = yield* ProviderRegistry.ProviderRegistry;
               const state = makeUpdateState(status);
               const input = {
-                instanceId,
+                instanceIds: [instanceId],
                 action: "update" as const,
                 state,
                 targetVersion: "0.9.0",
@@ -4629,6 +5827,44 @@ it.layer(
         );
         assert.isNull(status.version, "mise's own version is not Claude's");
       }),
+    );
+
+    it.effect("leaves skills unscanned until a project's composer asks for them", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const homePath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skills-home-" });
+        yield* fs.makeDirectory(path.join(homePath, "skills", "review"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(homePath, "skills", "review", "SKILL.md"),
+          "---\nname: review\ndescription: Review a change\n---\n",
+        );
+        const settings = { ...defaultClaudeSettings, homePath };
+
+        const status = yield* checkClaudeProviderStatus(settings, claudeCapabilities(), {
+          ANTHROPIC_BASE_URL: "",
+        });
+        assert.deepStrictEqual(status.skills, []);
+
+        const workspace = yield* probeClaudeWorkspaceSnapshot(
+          settings,
+          status as ServerProvider,
+          path.join(homePath, "missing-project"),
+          { ANTHROPIC_BASE_URL: "" },
+        );
+        assert.deepStrictEqual(
+          workspace.skills.map((skill) => skill.name),
+          ["review"],
+        );
+      }).pipe(
+        Effect.provide(
+          layerMockSpawner((args) => {
+            const joined = args.join(" ");
+            if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
+            throw new Error(`Unexpected args: ${joined}`);
+          }),
+        ),
+      ),
     );
 
     it.effect("reports a logged-out CLI as unauthenticated", () =>

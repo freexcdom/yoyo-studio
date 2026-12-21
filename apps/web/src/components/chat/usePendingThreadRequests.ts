@@ -1,3 +1,4 @@
+import { notifyIfDraftWorkPending } from "./pendingDraftWork";
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
@@ -36,10 +37,14 @@ import {
 import { composerDraftContentChanged } from "./composerSend.logic";
 import {
   buildPendingUserInputAnswers,
+  normalizeSelectedOptionValues,
+  resolvePendingUserInputAnswer,
   setPendingUserInputCustomAnswer,
+  setPendingUserInputOptionNote,
   togglePendingUserInputOptionSelection,
   type PendingUserInputDraftAnswer,
 } from "@t3tools/client-runtime/state/pending-user-input";
+import { findRecommendedOptionValue } from "./pendingUserInputPresentation.logic";
 import {
   carryDisplacedCustomAnswerIntoPrompt,
   withdrawDisplacedCustomAnswerFromPrompt,
@@ -248,7 +253,7 @@ function makePendingCustomAnswerSetter(input: {
 }) {
   return (questionId: string, value: string) => {
     const { activePendingUserInput, activePendingRequestKey } = input;
-    if (!activePendingUserInput) {
+    if (!activePendingUserInput || activePendingUserInput.responseCapability === "not_resumable") {
       return;
     }
     const question = activePendingUserInput.questions.find((entry) => entry.id === questionId);
@@ -304,6 +309,7 @@ export function usePendingThreadRequests(input: {
     reportFailure: false,
   });
   const userInputResponsesInFlight = useRef(new Set<string>());
+  const blankCustomQuestionIdsRef = useRef<ReadonlySet<string>>(new Set());
   // In the order the text went into the thread draft, which is how a copy is found again.
   const displacedAnswers = useRef<
     Array<{ readonly draft: string; readonly key: string; readonly text: string }>
@@ -470,6 +476,7 @@ export function usePendingThreadRequests(input: {
         );
         return;
       }
+      if (questionDrafts.some(({ target }) => notifyIfDraftWorkPending(target, m))) return;
       const result = await respondToThreadUserInput({
         environmentId,
         input: {
@@ -519,56 +526,89 @@ export function usePendingThreadRequests(input: {
   const onDismissUserInputStable = useStableCallback(onDismissUserInput);
 
   const setActivePendingUserInputQuestionIndex = (nextQuestionIndex: number) => {
-    if (!activePendingUserInput) {
+    if (
+      !activePendingUserInput ||
+      activePendingUserInput.questions.length === 0 ||
+      !Number.isFinite(nextQuestionIndex)
+    ) {
       return;
     }
+    const clampedIndex = Math.max(
+      0,
+      Math.min(Math.trunc(nextQuestionIndex), activePendingUserInput.questions.length - 1),
+    );
+    const { activePendingDraftAnswers } = readPendingUserInputDraft(draftScope);
+    const targetQuestion = activePendingUserInput.questions[clampedIndex];
+    const targetCustomAnswer =
+      targetQuestion && targetQuestion.allowCustomAnswer !== false
+        ? (activePendingDraftAnswers[targetQuestion.id]?.customAnswer ?? "")
+        : "";
     setPendingUserInputQuestionIndexByRequestId((existing) => ({
       ...existing,
-      [activePendingRequestKey]: nextQuestionIndex,
+      [activePendingRequestKey]: clampedIndex,
     }));
+    promptRef.current = targetCustomAnswer;
+    composerRef.current?.resetCursorState({
+      prompt: targetCustomAnswer,
+      cursor: targetCustomAnswer.length,
+    });
+  };
+  const onJumpToActivePendingUserInputQuestionStable = useStableCallback(
+    setActivePendingUserInputQuestionIndex,
+  );
+
+  const displaceCustomAnswerToDraft = (questionId: string, displacedAnswer: string | undefined) => {
+    const currentPrompt =
+      useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ?? "";
+    const nextPrompt = carryDisplacedCustomAnswerIntoPrompt(currentPrompt, displacedAnswer);
+    if (nextPrompt === currentPrompt) {
+      return false;
+    }
+    setComposerDraftPrompt(composerDraftTarget, nextPrompt);
+    displacedAnswers.current.push({
+      draft: displacedDraftKey,
+      key: `${activePendingRequestKey}:${questionId}`,
+      text: displacedAnswer ?? "",
+    });
+    if (activeThreadId && activePendingUserInput) {
+      const store = useComposerDraftStore.getState();
+      const questionTarget = questionAttachmentDraftId(
+        environmentId,
+        activeThreadId,
+        activePendingUserInput.requestId,
+        questionId,
+      );
+      store.addThreadContexts(
+        composerDraftTarget,
+        threadContextsReferencedByAnswer(
+          displacedAnswer ?? "",
+          store.getComposerDraft(questionTarget)?.threadContexts ?? [],
+        ),
+        { appendReference: false },
+      );
+    }
+    return true;
+  };
+
+  const notifyDisplacedCustomAnswer = () => {
+    toastManager.add({
+      type: "info",
+      title: m(msg("Your typed text was set aside")),
+      description: m(msg("It will be back in the composer once the question is answered.")),
+      data: { threadRef: activeThreadId ? { environmentId, threadId: activeThreadId } : null },
+    });
   };
 
   const onSelectActivePendingUserInputOption = (questionId: string, optionValue: string) => {
-    if (!activePendingUserInput) {
+    if (!activePendingUserInput || activePendingUserInput.responseCapability === "not_resumable") {
       return;
     }
     // The option replaces the custom answer. Anything typed there is the
     // user's text, so it goes back to the thread draft instead of vanishing.
     const displacedAnswer =
       readPendingUserInputDraft(draftScope).activePendingDraftAnswers[questionId]?.customAnswer;
-    const currentPrompt =
-      useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ?? "";
-    const nextPrompt = carryDisplacedCustomAnswerIntoPrompt(currentPrompt, displacedAnswer);
-    if (nextPrompt !== currentPrompt) {
-      setComposerDraftPrompt(composerDraftTarget, nextPrompt);
-      displacedAnswers.current.push({
-        draft: displacedDraftKey,
-        key: `${activePendingRequestKey}:${questionId}`,
-        text: displacedAnswer ?? "",
-      });
-      toastManager.add({
-        type: "info",
-        title: m(msg("Your typed text was set aside")),
-        description: m(msg("It will be back in the composer once the question is answered.")),
-        data: { threadRef: activeThreadId ? { environmentId, threadId: activeThreadId } : null },
-      });
-      if (activeThreadId) {
-        const store = useComposerDraftStore.getState();
-        const questionTarget = questionAttachmentDraftId(
-          environmentId,
-          activeThreadId,
-          activePendingUserInput.requestId,
-          questionId,
-        );
-        store.addThreadContexts(
-          composerDraftTarget,
-          threadContextsReferencedByAnswer(
-            displacedAnswer ?? "",
-            store.getComposerDraft(questionTarget)?.threadContexts ?? [],
-          ),
-          { appendReference: false },
-        );
-      }
+    if (displaceCustomAnswerToDraft(questionId, displacedAnswer)) {
+      notifyDisplacedCustomAnswer();
     }
     setPendingUserInputAnswersByRequestId((existing) => {
       const question = activePendingUserInput.questions.find((entry) => entry.id === questionId);
@@ -593,6 +633,112 @@ export function usePendingThreadRequests(input: {
   };
   const onSelectActivePendingUserInputOptionStable = useStableCallback(
     onSelectActivePendingUserInputOption,
+  );
+
+  const onChangeActivePendingUserInputOptionNote = (questionId: string, note: string) => {
+    if (!activePendingUserInput || activePendingUserInput.responseCapability === "not_resumable") {
+      return;
+    }
+    const question = activePendingUserInput.questions.find((entry) => entry.id === questionId);
+    if (!question || question.allowCustomAnswer === false) {
+      return;
+    }
+    setPendingUserInputAnswersByRequestId((existing) => ({
+      ...existing,
+      [activePendingRequestKey]: {
+        ...existing[activePendingRequestKey],
+        [questionId]: setPendingUserInputOptionNote(
+          question,
+          existing[activePendingRequestKey]?.[questionId],
+          note,
+        ),
+      },
+    }));
+  };
+  const onChangeActivePendingUserInputOptionNoteStable = useStableCallback(
+    onChangeActivePendingUserInputOptionNote,
+  );
+
+  const onSelectAllRecommendedPendingUserInput = () => {
+    if (!activePendingUserInput || activePendingUserInput.responseCapability === "not_resumable") {
+      return;
+    }
+    const { activePendingDraftAnswers, activePendingProgress } =
+      readPendingUserInputDraft(draftScope);
+    const recommendedEntries = activePendingUserInput.questions
+      .map((question) => ({
+        question,
+        recommendedValue: findRecommendedOptionValue(question),
+      }))
+      .filter(
+        (
+          entry,
+        ): entry is {
+          question: (typeof activePendingUserInput.questions)[number];
+          recommendedValue: string;
+        } => entry.recommendedValue !== null,
+      );
+    if (recommendedEntries.length === 0) {
+      return;
+    }
+
+    let anyDisplaced = false;
+    for (const { question } of recommendedEntries) {
+      const displacedAnswer = activePendingDraftAnswers[question.id]?.customAnswer;
+      if (displaceCustomAnswerToDraft(question.id, displacedAnswer)) {
+        anyDisplaced = true;
+      }
+    }
+    if (anyDisplaced) {
+      notifyDisplacedCustomAnswer();
+    }
+
+    setPendingUserInputAnswersByRequestId((existing) => {
+      const nextRequestDrafts = { ...existing[activePendingRequestKey] };
+      for (const { question, recommendedValue } of recommendedEntries) {
+        const previousDraft = nextRequestDrafts[question.id];
+        const hadCustomAnswer =
+          question.allowCustomAnswer !== false &&
+          (previousDraft?.customAnswer?.trim().length ?? 0) > 0;
+        const preservedOptionNote =
+          !hadCustomAnswer &&
+          question.allowCustomAnswer !== false &&
+          typeof previousDraft?.optionNote === "string" &&
+          previousDraft.optionNote.length > 0
+            ? previousDraft.optionNote
+            : undefined;
+        const nextSelectedOptionValues = question.multiSelect
+          ? normalizeSelectedOptionValues(question, [
+              ...(previousDraft?.selectedOptionValues ?? []),
+              recommendedValue,
+            ])
+          : normalizeSelectedOptionValues(question, [recommendedValue]);
+        if (nextSelectedOptionValues.length === 0) {
+          continue;
+        }
+        nextRequestDrafts[question.id] = {
+          customAnswer: "",
+          selectedOptionValues: nextSelectedOptionValues,
+          ...(preservedOptionNote !== undefined ? { optionNote: preservedOptionNote } : {}),
+        };
+      }
+      return {
+        ...existing,
+        [activePendingRequestKey]: nextRequestDrafts,
+      };
+    });
+
+    const activeQuestionId = activePendingProgress?.activeQuestion?.id;
+    if (
+      activeQuestionId !== undefined &&
+      recommendedEntries.some((entry) => entry.question.id === activeQuestionId)
+    ) {
+      promptRef.current = "";
+      composerRef.current?.resetCursorState({ prompt: "", cursor: 0 });
+    }
+  };
+  const onSelectAllRecommendedPendingUserInputStable = useStableCallback(
+    onSelectAllRecommendedPendingUserInput,
   );
 
   const writePrompt = useStableCallback((prompt: string) => {
@@ -624,24 +770,52 @@ export function usePendingThreadRequests(input: {
     );
     if (nextPrompt !== currentPrompt) setComposerDraftPrompt(composerDraftTarget, nextPrompt);
   });
-  const onChangeActivePendingUserInputCustomAnswer = makePendingCustomAnswerSetter({
-    activePendingUserInput,
-    activePendingRequestKey,
-    writePrompt,
-    withdrawRestoredAnswer,
-    setPendingUserInputAnswersByRequestId,
-  });
+  const onChangeActivePendingUserInputCustomAnswer = useStableCallback(
+    makePendingCustomAnswerSetter({
+      activePendingUserInput,
+      activePendingRequestKey,
+      writePrompt,
+      withdrawRestoredAnswer,
+      setPendingUserInputAnswersByRequestId,
+    }),
+  );
+
+  const onSetActivePendingUserInputBlankCustomQuestionIdsStable = useStableCallback(
+    (blockedQuestionIds: ReadonlyArray<string>) => {
+      blankCustomQuestionIdsRef.current = new Set(blockedQuestionIds);
+    },
+  );
 
   const onAdvanceActivePendingUserInput = () => {
     if (!activePendingUserInput || activePendingUserInput.responseCapability === "not_resumable") {
       return;
     }
-    const { activePendingProgress, activePendingResolvedAnswers } =
+    const { activePendingDraftAnswers, activePendingProgress, activePendingResolvedAnswers } =
       readPendingUserInputDraft(draftScope);
     if (!activePendingProgress) return;
+    const activeQuestionId = activePendingProgress.activeQuestion?.id;
+    const activeQuestionBlockedByBlankCustom =
+      activeQuestionId !== undefined && blankCustomQuestionIdsRef.current.has(activeQuestionId);
+    if (activeQuestionBlockedByBlankCustom) return;
+    const anyQuestionBlockedByBlankCustom = activePendingUserInput.questions.some((question) =>
+      blankCustomQuestionIdsRef.current.has(question.id),
+    );
     if (activePendingProgress.isLastQuestion) {
-      if (activePendingResolvedAnswers) {
+      if (activePendingResolvedAnswers && !anyQuestionBlockedByBlankCustom) {
         void onRespondToUserInput(activePendingUserInput.requestId, activePendingResolvedAnswers);
+        return;
+      }
+      if (!activePendingProgress.canAdvance) return;
+      const firstUnansweredIndex = activePendingUserInput.questions.findIndex(
+        (question) =>
+          blankCustomQuestionIdsRef.current.has(question.id) ||
+          resolvePendingUserInputAnswer(question, activePendingDraftAnswers[question.id]) === null,
+      );
+      if (
+        firstUnansweredIndex >= 0 &&
+        firstUnansweredIndex !== activePendingProgress.questionIndex
+      ) {
+        setActivePendingUserInputQuestionIndex(firstUnansweredIndex);
       }
       return;
     }
@@ -672,6 +846,11 @@ export function usePendingThreadRequests(input: {
     onDismissUserInput: onDismissUserInputStable,
     onSelectActivePendingUserInputOption: onSelectActivePendingUserInputOptionStable,
     onChangeActivePendingUserInputCustomAnswer,
+    onChangeActivePendingUserInputOptionNote: onChangeActivePendingUserInputOptionNoteStable,
+    onSelectAllRecommendedPendingUserInput: onSelectAllRecommendedPendingUserInputStable,
+    onJumpToActivePendingUserInputQuestion: onJumpToActivePendingUserInputQuestionStable,
+    onSetActivePendingUserInputBlankCustomQuestionIds:
+      onSetActivePendingUserInputBlankCustomQuestionIdsStable,
     onAdvanceActivePendingUserInput,
     onAdvanceActivePendingUserInputStable,
     onPreviousActivePendingUserInputQuestion: onPreviousActivePendingUserInputQuestionStable,

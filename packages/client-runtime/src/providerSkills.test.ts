@@ -1,5 +1,6 @@
 import {
   EnvironmentId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -144,6 +145,220 @@ describe("workspace provider snapshots", () => {
     ]);
     expect(resolveProvidersForCwd(providers, "/workspace/project-a")[0]).toBe(provider);
     expect(resolveProvidersForCwd(providers, "/workspace/project-b")).toBe(providers);
+  });
+
+  it("filters global and per-project disabled skills immediately during workspace snapshot fallback", () => {
+    const engProjectId = ProjectId.make("proj-eng");
+    const writingProjectId = ProjectId.make("proj-writing");
+    const machineOnlyProvider: ServerProvider = {
+      ...provider,
+      skills: [
+        {
+          name: "report",
+          path: "/home/user/.codex/skills/report-v2/SKILL.md",
+          enabled: true,
+        },
+        {
+          name: "demo-article-writer",
+          path: "/home/user/.gemini/config/skills/demo-article-writer/SKILL.md",
+          enabled: true,
+        },
+        {
+          name: "deploy",
+          path: "/home/user/.codex/skills/deploy/SKILL.md",
+          enabled: true,
+        },
+      ],
+      workspaceSnapshots: [],
+    };
+    const settings = {
+      disabledGlobalSkillNames: ["demo-article-writer"],
+      disabledSkillsByProject: {
+        [engProjectId]: ["report-v2"],
+      },
+    };
+
+    const engSkills = resolveProviderSkillsForCwd(machineOnlyProvider, "/workspace/project-eng", {
+      settings,
+      projectId: engProjectId,
+    });
+    expect(engSkills.map((skill) => [skill.name, skill.enabled])).toEqual([
+      ["report", false],
+      ["demo-article-writer", false],
+      ["deploy", true],
+    ]);
+    expect(getProviderSkillsForSlashMenu(engSkills, true).map((skill) => skill.name)).toEqual([
+      "deploy",
+    ]);
+
+    const resolvedViaProjects = resolveProviderSkillsForCwd(
+      machineOnlyProvider,
+      "/workspace/project-eng/packages/web",
+      {
+        settings,
+        projects: [
+          { id: engProjectId, workspaceRoot: "/workspace/project-eng" },
+          { id: writingProjectId, workspaceRoot: "/workspace/project-writing" },
+        ],
+      },
+    );
+    expect(getProviderSkillsForSlashMenu(resolvedViaProjects, true).map((s) => s.name)).toEqual([
+      "deploy",
+    ]);
+
+    const writingSkills = resolveProviderSkillsForCwd(
+      machineOnlyProvider,
+      "/workspace/project-writing",
+      {
+        settings,
+        projectId: writingProjectId,
+      },
+    );
+    expect(getProviderSkillsForSlashMenu(writingSkills, true).map((s) => s.name)).toEqual([
+      "report",
+      "deploy",
+    ]);
+  });
+
+  it("matches server cross-provider path aggregation and thread tool overrides while preserving native-disabled and userInvocable=false", () => {
+    const engProjectId = ProjectId.make("proj-eng-cross-provider");
+    const settings = {
+      disabledGlobalSkillNames: [],
+      disabledSkillsByProject: {
+        [engProjectId]: ["report-v2"],
+      },
+    };
+    const claudeProvider: ServerProvider = {
+      ...provider,
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      skills: [
+        { name: "report", path: "/home/user/.claude/skills/report/SKILL.md", enabled: true },
+      ],
+      workspaceSnapshots: [],
+    };
+    const codexProvider: ServerProvider = {
+      ...provider,
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      skills: [
+        // Turned off by ProviderRegistry because folder slug "report-v2" is in disabledSkillsByProject.
+        {
+          name: "report",
+          path: "/home/user/.codex/skills/report-v2/SKILL.md",
+          enabled: false,
+          disabledByPolicy: true,
+        },
+        { name: "deploy", path: "/home/user/.codex/skills/report/SKILL.md", enabled: true },
+        // Natively disabled inside provider CLI (not matched by T3 policy).
+        {
+          name: "native-off",
+          path: "/home/user/.codex/skills/native-off/SKILL.md",
+          enabled: false,
+        },
+        // Agent-only skill (userInvocable: false).
+        {
+          name: "agent-only",
+          path: "/home/user/.codex/skills/agent-only/SKILL.md",
+          enabled: true,
+          userInvocable: false,
+        },
+      ],
+      workspaceSnapshots: [],
+    };
+
+    for (const providers of [
+      [claudeProvider, codexProvider],
+      [codexProvider, claudeProvider],
+    ]) {
+      // 1. No thread overrides: Claude's report/report must also be disabled because Codex has report/report-v2.
+      const claudeNoOverride = resolveProviderSkillsForCwd(claudeProvider, "/workspace/eng", {
+        settings,
+        projectId: engProjectId,
+        providers,
+      });
+      expect(getProviderSkillsForSlashMenu(claudeNoOverride, true)).toEqual([]);
+
+      // 2. Thread override { report: true, deploy: false }: Codex shows report, hides deploy, keeps native-off & agent-only hidden.
+      const codexMixedOverride = resolveProviderSkillsForCwd(codexProvider, "/workspace/eng", {
+        settings,
+        projectId: engProjectId,
+        providers,
+        toolOverrides: {
+          skills: {
+            report: true,
+            deploy: false,
+            "native-off": true,
+            "agent-only": true,
+          },
+        },
+      });
+      expect(getProviderSkillsForSlashMenu(codexMixedOverride, true).map((s) => s.name)).toEqual([
+        "report",
+      ]);
+
+      // 3. Thread override { report: true }: Codex re-enables policy-disabled report alongside deploy.
+      const codexReEnable = resolveProviderSkillsForCwd(codexProvider, "/workspace/eng", {
+        settings,
+        projectId: engProjectId,
+        providers,
+        toolOverrides: { skills: { report: true } },
+      });
+      expect(getProviderSkillsForSlashMenu(codexReEnable, true).map((s) => s.name)).toEqual([
+        "report",
+        "deploy",
+      ]);
+    }
+  });
+
+  it("never surfaces provider-native disabled skills during T3 project disable round-trips even when thread override sets report=true", () => {
+    const projectId = ProjectId.make("proj-native-overlap");
+    const nativeOffClaude: ServerProvider = {
+      ...provider,
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      skills: [
+        // Natively disabled in Claude (no disabledByPolicy flag)
+        { name: "report", path: "/work/eng/.claude/skills/report/SKILL.md", enabled: false },
+      ],
+      workspaceSnapshots: [],
+    };
+    const policyOffClaude: ServerProvider = {
+      ...nativeOffClaude,
+      skills: [
+        // Natively enabled in Claude, turned off ONLY by T3 project policy
+        {
+          name: "report",
+          path: "/work/eng/.claude/skills/report/SKILL.md",
+          enabled: false,
+          disabledByPolicy: true,
+        },
+      ],
+    };
+    const steps = [
+      { disabledGlobalSkillNames: [], disabledSkillsByProject: {} },
+      { disabledGlobalSkillNames: [], disabledSkillsByProject: { [projectId]: ["report"] } },
+      { disabledGlobalSkillNames: [], disabledSkillsByProject: {} },
+    ];
+    for (const stepSettings of steps) {
+      const resolvedNativeOff = resolveProviderSkillsForCwd(nativeOffClaude, "/work/eng", {
+        settings: stepSettings,
+        projectId,
+        providers: [nativeOffClaude],
+        toolOverrides: { skills: { report: true } },
+      });
+      expect(getProviderSkillsForSlashMenu(resolvedNativeOff, true)).toEqual([]);
+    }
+    // Control: T3-policy-disabled skill CAN be re-enabled by thread override and restores when policy is removed.
+    const resolvedControl = resolveProviderSkillsForCwd(policyOffClaude, "/work/eng", {
+      settings: steps[1],
+      projectId,
+      providers: [policyOffClaude],
+      toolOverrides: { skills: { report: true } },
+    });
+    expect(getProviderSkillsForSlashMenu(resolvedControl, true).map((s) => s.name)).toEqual([
+      "report",
+    ]);
   });
 });
 

@@ -14,6 +14,11 @@ import { startElectronBrowserHost } from "./browser/ElectronBrowserHost";
 import { startBrowserProfileReporting } from "./browser/BrowserProfileReporter";
 import { startPreviewTitleRecording } from "./browserHistoryStore";
 import { retainThreadOverlaysForThread } from "./components/chat/threadOverlayRetention";
+import {
+  isLatchedStandaloneRoomsWindow,
+  isStandaloneRoomsLocation,
+  latchStandaloneRoomsWindow,
+} from "./components/rooms/roomsEntrance";
 import { resolveWindowTitleThreadStatus } from "./components/Sidebar.logic";
 import { startBackgroundThreadAnnouncements } from "./components/BackgroundThreadAnnouncer";
 import { startSshPasswordPromptQueue } from "./components/desktop/SshPasswordPromptDialog";
@@ -26,7 +31,6 @@ import { startMainAppLocationTracking } from "./components/sidebar/mainAppLocati
 import { startDesktopUpdateLaunchNotice } from "./components/sidebar/updateEverythingRun";
 import { startSlowRpcRequestToasts } from "./components/SlowRpcRequestToastCoordinator";
 import { startThreadNotifications } from "./components/ThreadNotificationCoordinator";
-import { startGuideRunNotifications } from "./components/pullRequest/guide/PullRequestGuideRunCoordinator";
 import { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL } from "./branding";
 import { resolveServerBackedAppDisplayName, resolveWindowTitle } from "./branding.logic";
 import { isElectron } from "./env";
@@ -42,6 +46,8 @@ import { readLocalStorageValue, subscribeLocalStorageKey } from "./hooks/useLoca
 import { startHostEnvironmentLookup } from "./state/primaryEnvironment";
 import {
   getClientSettings,
+  isClientSettingsHydrated,
+  subscribeClientSettingsHydration,
   startModelPreferencesMigration,
   subscribeClientSettings,
 } from "./hooks/useSettings";
@@ -58,6 +64,7 @@ import { appAtomRegistry } from "./rpc/atomRegistry";
 import { environmentProjects } from "./state/projects";
 import { primaryServerConfigAtom } from "./state/server";
 import { environmentShell } from "./state/shell";
+import { armWorkspaceOrgSync, startWorkspaceOrgSyncLazily } from "./state/workspaceOrgSyncStartup";
 import { installChatRouteCommands } from "./shortcuts/chatRouteCommands";
 import { startWorkspaceFocus } from "./lib/workspaceFocus";
 import { m } from "./i18n/messages";
@@ -149,10 +156,20 @@ function windowTitleThreadStatus(
  */
 function startDocumentTitle(router: AppRouter): void {
   const readOnGuestPage = () => router.state.matches.some((match) => match.routeId === "/guest");
+  const readOnStandaloneRoomsPage = () =>
+    isLatchedStandaloneRoomsWindow() ||
+    isStandaloneRoomsLocation(router.state.location.pathname, router.state.location.search);
   let openThreadRef = readOpenThreadRef(router);
   let onGuestPage = readOnGuestPage();
+  let onStandaloneRoomsPage = readOnStandaloneRoomsPage();
   const write = () => {
-    // GuestPage titles the tab after the shared thread.
+    // Standalone Group Chat owns its document title (including broadcast privacy redaction).
+    if (onStandaloneRoomsPage) return;
+    if (!isClientSettingsHydrated() || getClientSettings().broadcastMode) {
+      if (document.title !== APP_DISPLAY_NAME) document.title = APP_DISPLAY_NAME;
+      return;
+    }
+    // GuestPage owns its own document title.
     if (onGuestPage) return;
     const thread =
       openThreadRef === null
@@ -202,14 +219,17 @@ function startDocumentTitle(router: AppRouter): void {
   const updateOpenThread = () => {
     const next = readOpenThreadRef(router);
     const nextOnGuestPage = readOnGuestPage();
+    const nextOnStandaloneRoomsPage = readOnStandaloneRoomsPage();
     if (
       nextOnGuestPage === onGuestPage &&
+      nextOnStandaloneRoomsPage === onStandaloneRoomsPage &&
       (next && scopedThreadKey(next)) === (openThreadRef && scopedThreadKey(openThreadRef))
     ) {
       return;
     }
     openThreadRef = next;
     onGuestPage = nextOnGuestPage;
+    onStandaloneRoomsPage = nextOnStandaloneRoomsPage;
     watchOpenThread();
     write();
   };
@@ -217,6 +237,7 @@ function startDocumentTitle(router: AppRouter): void {
   appAtomRegistry.subscribe(primaryServerConfigAtom, write, { immediate: true });
   appAtomRegistry.subscribe(environmentProjects.projectsAtom, write);
   subscribeClientSettings(write);
+  subscribeClientSettingsHydration(write);
   subscribeI18n(write);
   router.subscribe("onResolved", updateOpenThread);
   useComposerDraftStore.subscribe(updateOpenThread);
@@ -252,15 +273,18 @@ function startThreadOverlayRetention(router: AppRouter): void {
 }
 
 /**
- * Starts every app-lifetime service once, before the first render, and returns the router.
+ * Starts services the root and its initial route can use before the first render.
  * They run for the life of the page, so their disposers are dropped here.
  */
 export function startAppServices(): AppRouter {
+  const stopWorkspaceOrgSync = armWorkspaceOrgSync();
+  import.meta.hot?.dispose(stopWorkspaceOrgSync);
   // Ahead of the history: the provider auth code must leave the address before anything reads it.
   startProviderAuthDelivery();
 
   // Electron loads the app from a file-backed shell, so hash history avoids path resolution issues.
   const router = getRouter(isElectron ? createHashHistory() : createBrowserHistory());
+  const standaloneRoomsWindow = latchStandaloneRoomsWindow(window.location);
 
   if (isElectron) {
     syncDocumentElectronPlatformClasses(navigator.platform);
@@ -279,41 +303,63 @@ export function startAppServices(): AppRouter {
   startBrowserChromeThemeSync(router);
   startDefaultThemeAdoption();
   startModelPreferencesMigration();
-  startAgentOpenedPreviews();
-  if (isElectron) startElectronBrowserHost();
-  startPreviewTitleRecording();
-  startBrowserProfileReporting();
-  installChatRouteCommands(router);
-  installCommandPaletteCommands(router);
-  registerOpenFavoriteEditorCommand();
-  startThreadOverlayRetention(router);
-  // Drafts promote as their server threads arrive, wherever the user is.
-  subscribeDraftThreadPromotion({
-    registry: appAtomRegistry,
-    threadShellAtom: environmentThreadShells.quietThreadShellAtom,
-    threadRefsAtom: environmentThreadShells.threadRefsAtom,
-  });
-  subscribeComposerDraftModelReconciliation({
-    registry: appAtomRegistry,
-    threadShellAtom: environmentThreadShells.threadShellAtom,
-    threadRefsAtom: environmentThreadShells.threadRefsAtom,
-    shellStateAtom: environmentShell.stateAtom,
-    pendingThreadIdsAtom: threadEnvironment.pendingThreadIdsAtom,
-  });
-  startMainAppLocationTracking(router);
   startWorkspaceFocus(router);
-  startBackgroundThreadAnnouncements(appAtomRegistry, router);
-  startThreadVisitedMigration(appAtomRegistry);
-  startSshPasswordPromptQueue();
+  if (!standaloneRoomsWindow) {
+    installCommandPaletteCommands(router);
+    startAgentOpenedPreviews();
+    if (isElectron) startElectronBrowserHost();
+    startPreviewTitleRecording();
+    startBrowserProfileReporting();
+    installChatRouteCommands(router);
+    registerOpenFavoriteEditorCommand();
+    startThreadOverlayRetention(router);
+    // Drafts promote as their server threads arrive, wherever the user is.
+    subscribeDraftThreadPromotion({
+      registry: appAtomRegistry,
+      threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+      threadRefsAtom: environmentThreadShells.threadRefsAtom,
+    });
+    subscribeComposerDraftModelReconciliation({
+      registry: appAtomRegistry,
+      threadShellAtom: environmentThreadShells.threadShellAtom,
+      threadRefsAtom: environmentThreadShells.threadRefsAtom,
+      shellStateAtom: environmentShell.stateAtom,
+      pendingThreadIdsAtom: threadEnvironment.pendingThreadIdsAtom,
+    });
+    startMainAppLocationTracking(router);
+    startBackgroundThreadAnnouncements(appAtomRegistry, router);
+    startThreadVisitedMigration(appAtomRegistry);
+    startSshPasswordPromptQueue();
 
-  startKeybindingsUpdateToasts();
-  startSlowRpcRequestToasts();
-  startHostFreezeToasts();
-  startLegacyThreadMigrationToast();
-  startPermissionUpdateNotices(router);
-  startThreadNotifications(appAtomRegistry, router);
-  startGuideRunNotifications(appAtomRegistry, router);
-  if (isElectron) startDesktopUpdateLaunchNotice();
+    startKeybindingsUpdateToasts();
+    startSlowRpcRequestToasts();
+    startHostFreezeToasts();
+    startLegacyThreadMigrationToast();
+    startPermissionUpdateNotices(router);
+    startThreadNotifications(appAtomRegistry, router);
+    if (isElectron) startDesktopUpdateLaunchNotice();
+  }
 
   return router;
+}
+
+/** Both services read current state on start, including changes made before they mounted. */
+export function startPostCommitAppServices(router: AppRouter): () => void {
+  let disposed = false;
+  const disposers: Array<() => void> = [];
+  disposers.push(armWorkspaceOrgSync());
+  void startWorkspaceOrgSyncLazily();
+  if (!isLatchedStandaloneRoomsWindow()) {
+    void import("./components/pullRequest/guide/PullRequestGuideRunCoordinator")
+      .then(({ startGuideRunNotifications }) => {
+        if (!disposed) disposers.push(startGuideRunNotifications(appAtomRegistry, router));
+      })
+      .catch((error: unknown) =>
+        console.error("Could not start review guide notifications", error),
+      );
+  }
+  return () => {
+    disposed = true;
+    for (const dispose of disposers) dispose();
+  };
 }

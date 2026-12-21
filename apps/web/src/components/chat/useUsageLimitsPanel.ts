@@ -10,7 +10,7 @@ import { collectProviderUsageLimits, hasProviderUsageLimits } from "@t3tools/sha
 import { useState } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { toastManager } from "../ui/toast";
-import { usageLimitsBannerItem } from "./ComposerUsageLimits";
+import { antigravityUsageBannerItem, usageLimitsBannerItem } from "./ComposerUsageLimits";
 
 /** Keep opened data live. Retain hidden panels during reconnect; clear when quota-spending work resumes. */
 export function useUsageLimitsPanel(input: {
@@ -22,6 +22,8 @@ export function useUsageLimitsPanel(input: {
   readonly providerDriver: ServerProvider["driver"] | null;
   readonly providers: readonly ServerProvider[];
   readonly sources: UsageLimitSourceSnapshots;
+  readonly switchDisabled?: boolean | undefined;
+  readonly onSwitchAccount?: ((instanceId: ProviderInstanceId) => void) | undefined;
 }) {
   const {
     environmentId,
@@ -32,6 +34,8 @@ export function useUsageLimitsPanel(input: {
     providerDriver,
     providers,
     sources,
+    switchDisabled,
+    onSwitchAccount,
   } = input;
   const messages = useMessages();
   const [panel, setPanel] = useState<{
@@ -42,27 +46,58 @@ export function useUsageLimitsPanel(input: {
   if (panel !== null && panelKey !== null && panel.key !== panelKey) {
     setPanel(null);
   }
+  const isAntigravity = providerDriver === "antigravity";
+  const activeProvider =
+    providerInstanceId !== null
+      ? providers.find((provider) => provider.instanceId === providerInstanceId)
+      : undefined;
   const report =
-    panel !== null && panelKey !== null && panel.key === panelKey && providerInstanceId !== null
+    !isAntigravity &&
+    panel !== null &&
+    panelKey !== null &&
+    panel.key === panelKey &&
+    providerInstanceId !== null
       ? collectProviderUsageLimits(providerInstanceId, providers, sources, panel.now, model)
       : null;
   const banner =
-    report !== null && panel !== null
-      ? // A fresh id per opening: the stack keeps the last dismissed id as "exiting".
-        usageLimitsBannerItem(
-          `usage-limits:${panel.key}:${panel.now}`,
-          report,
-          environmentId,
-          () => setPanel(null),
-          messages,
-        )
+    panel !== null && panelKey !== null && panel.key === panelKey
+      ? isAntigravity
+        ? antigravityUsageBannerItem({
+            id: `usage-limits:${panel.key}:${panel.now}`,
+            environmentId,
+            instanceId: providerInstanceId,
+            displayName: activeProvider?.displayName,
+            now: panel.now,
+            onDismiss: () => setPanel(null),
+            resolve: messages,
+          })
+        : report !== null
+          ? // A fresh id per opening: the stack keeps the last dismissed id as "exiting".
+            usageLimitsBannerItem(
+              `usage-limits:${panel.key}:${panel.now}`,
+              report,
+              environmentId,
+              () => setPanel(null),
+              messages,
+              {
+                activeInstanceId: providerInstanceId,
+                switchDisabled,
+                onSwitchAccount,
+              },
+            )
+          : null
       : null;
-  // Intercept /usage-limits only when Limits has selected-provider data.
+  // Intercept /usage-limits only when Limits has selected-provider data (or Antigravity local/manual panel).
   const offered =
-    providerDriver !== null && hasProviderUsageLimits(providerDriver, providers, sources);
+    providerDriver !== null &&
+    (isAntigravity || hasProviderUsageLimits(providerDriver, providers, sources));
 
   const open = useStableCallback(() => {
     const now = Date.now();
+    if (isAntigravity && panelKey !== null) {
+      setPanel({ key: panelKey, threadKey, now });
+      return true;
+    }
     const nextReport =
       providerInstanceId !== null && panelKey !== null
         ? collectProviderUsageLimits(providerInstanceId, providers, sources, now, model)

@@ -74,6 +74,10 @@ describe("createVcsStatusRevalidationAtomFamily", () => {
       expect(run).not.toHaveBeenCalled();
       vi.advanceTimersByTime(1);
       expect(run).toHaveBeenCalledTimes(1);
+      expect(run).toHaveBeenCalledWith(expect.anything(), {
+        environmentId,
+        input: { cwd: "/repo", passive: true },
+      });
 
       wake();
       unmount();

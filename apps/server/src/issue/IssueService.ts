@@ -164,6 +164,7 @@ export class IssueService extends Context.Service<
   IssueService,
   {
     readonly list: (input: IssueListInput) => Effect.Effect<IssueListResult, IssueError>;
+    readonly hasProjectWithTracker: Effect.Effect<boolean, IssueError>;
     readonly detail: (input: IssueRef) => Effect.Effect<IssueDetail, IssueError>;
     readonly linkMetadata: (input: IssueRef) => Effect.Effect<TrackerIssueLink, IssueError>;
     readonly comments: (
@@ -877,6 +878,10 @@ const make = Effect.gen(function* () {
 
   return IssueService.of({
     list,
+    hasProjectWithTracker: Effect.suspend(() => listProjects({})).pipe(
+      Effect.map(({ supported }) => supported.length > 0),
+      Effect.withSpan("IssueService.hasProjectWithTracker"),
+    ),
     detail: traced("detail", detail),
     linkMetadata: traced("linkMetadata", linkMetadata),
     comments: traced("comments", comments),

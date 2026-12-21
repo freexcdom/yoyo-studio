@@ -33,6 +33,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
+import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";
 import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
 import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
 import {
@@ -265,6 +266,8 @@ export const OpenCodeDriver: ProviderDriver<
     accentColor,
     environment,
     enabled,
+    usageAccess = Effect.succeed(false),
+    usageAccessGeneration = Effect.succeed(0),
     config,
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -466,10 +469,29 @@ export const OpenCodeDriver: ProviderDriver<
       ),
     );
 
-    const legacyUsageLimits = readOpenCodeGoUsageLimits({
-      enabled: effectiveConfig.enabled,
-      serverUrl: effectiveConfig.serverUrl,
-      environment: processEnv,
+    // Reads OpenCode's auth.json and credential table for the Go key.
+    let legacyUsageLimitsGated = false;
+    const legacyUsageLimits = Effect.gen(function* () {
+      legacyUsageLimitsGated = true;
+      const genAtStart = yield* usageAccessGeneration;
+      const limits = yield* withUsageAccess(
+        usageAccess,
+        readOpenCodeGoUsageLimits({
+          enabled: effectiveConfig.enabled,
+          serverUrl: effectiveConfig.serverUrl,
+          environment: processEnv,
+        }),
+      );
+      const allowedAtEnd = yield* usageAccess;
+      const genAtEnd = yield* usageAccessGeneration;
+      if (!limits.needsUsageAccess && (!allowedAtEnd || genAtEnd !== genAtStart)) {
+        return {
+          checkedAt: DateTime.formatIso(yield* DateTime.now),
+          windows: [],
+          needsUsageAccess: true as const,
+        };
+      }
+      return limits;
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, pathService),
@@ -486,7 +508,10 @@ export const OpenCodeDriver: ProviderDriver<
         connection.usageLimits(host.paths.cwd),
       );
       if (limits === undefined) unsupportedUsageVersion = runtime.version;
-      if (limits !== undefined && limits.unavailable?.reason !== "unsupported") return limits;
+      if (limits !== undefined && limits.unavailable?.reason !== "unsupported") {
+        legacyUsageLimitsGated = false;
+        return limits;
+      }
       // Without a Console workspace the server reports nothing, but a local Go key still has usage.
       const legacy = yield* legacyUsageLimits;
       return limits !== undefined && legacy.unavailable?.reason === "unsupported" ? limits : legacy;
@@ -661,6 +686,10 @@ export const OpenCodeDriver: ProviderDriver<
         makePendingOpenCodeProvider(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider,
       checkUsageLimits,
+      usageAccess,
+      usageAccessGeneration,
+      usageAccessPolicy: "needsUsageAccess",
+      isUsageAccessGated: () => legacyUsageLimitsGated,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
           Effect.flatMap((maintenanceCapabilities) =>

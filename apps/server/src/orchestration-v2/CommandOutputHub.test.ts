@@ -29,6 +29,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { boundTurnItemForStorage, projectTurnItemForDetail } from "./WireProjection.ts";
 
 const layerTestDatabase = SqlitePersistence.layerMemory;
 const layerTestStores = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
@@ -39,6 +40,7 @@ const layerTestEventSink = EventSink.layer.pipe(
 );
 const layerTest = Layer.mergeAll(
   layerTestEventSink,
+  layerTestStores,
   IdAllocator.layer,
   CommandOutputHub.layer.pipe(Layer.provide(Layer.merge(layerTestEventSink, layerTestStores))),
 );
@@ -114,6 +116,7 @@ const writeCommandItem = (
     readonly driver?: ProviderDriverKind;
     readonly startedAt?: DateTime.Utc;
   },
+  forStorage = false,
 ) =>
   Effect.gen(function* () {
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -147,10 +150,11 @@ const writeCommandItem = (
           driver,
           providerInstanceId: modelSelection.instanceId,
           occurredAt: startedAt,
-          payload: item,
+          payload: forStorage ? boundTurnItemForStorage(item) : item,
         },
       ],
     });
+    return item;
   });
 
 const subscribeFrames = (threadId: ThreadId) =>
@@ -277,6 +281,23 @@ layer("CommandOutputHub", (it) => {
       assert.isAtMost(final.text.length, TERMINAL_OUTPUT_TAIL_CHARS);
       assert.isTrue(final.text.endsWith("line 399999"));
       assert.equal(yield* Queue.take(frames), "ended");
+    }),
+  );
+
+  it.effect("a bounded command keeps the real terminal tail and the original detail prefix", () =>
+    Effect.gen(function* () {
+      const threadId = yield* seedThread;
+      const ending = "\nactual final output\n";
+      const output = "prefix line\n".repeat(45_000).slice(0, 480 * 1024 - ending.length) + ending;
+      const original = yield* writeCommandItem(threadId, { status: "completed", output }, true);
+      const hub = yield* CommandOutputHub.CommandOutputHub;
+      const frames = yield* Stream.runCollect(hub.subscribe({ threadId, itemId: ITEM_ID }));
+      assert.deepInclude(frames[0], { kind: "replace", running: false, truncated: true });
+      assert.isTrue(frames[0]?.text.includes("actual final output"));
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const stored = yield* projections.getTurnItem({ threadId, itemId: ITEM_ID });
+      assert.isNotNull(stored);
+      assert.deepEqual(projectTurnItemForDetail(stored!), projectTurnItemForDetail(original));
     }),
   );
 

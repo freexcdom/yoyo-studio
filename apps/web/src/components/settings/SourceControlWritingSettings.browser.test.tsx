@@ -42,7 +42,7 @@ vi.mock(import("./SettingsScopeContext"), async (original) => ({
 }));
 vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
-  useEnvironmentProviders: () => new Map(),
+  useEnvironmentProvidersIgnoringCheckedAt: () => new Map(),
 }));
 vi.mock(import("./settingsLayout"), async (original) => ({
   ...(await original()),

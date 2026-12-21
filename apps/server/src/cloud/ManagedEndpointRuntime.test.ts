@@ -18,6 +18,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -28,8 +29,9 @@ import * as RelayClient from "@t3tools/shared/relayClient";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
-import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
 import * as RelayClientLedger from "./RelayClientLedger.ts";
 
 const layerRelayClientAvailable = Layer.succeed(
@@ -61,6 +63,7 @@ const decodeLogEntry = Schema.decodeUnknownSync(
 const emptySecretStoreLayer = Layer.mock(ServerSecretStore.ServerSecretStore)({
   get: () => Effect.succeedNone,
   set: () => Effect.void,
+  remove: () => Effect.void,
 });
 
 const runtimeDependencies = (
@@ -68,9 +71,13 @@ const runtimeDependencies = (
   relayClientLayer = layerRelayClientAvailable,
   httpClient = unusedHttpClient,
   secretStoreLayer = emptySecretStoreLayer,
+  serverSettingsLayer: Layer.Layer<ServerSettings.ServerSettingsService> = ServerSettings.layerTest().pipe(
+    Layer.orDie,
+  ),
 ) =>
   Layer.mergeAll(
     ManagedPolicy.layerTest(),
+    serverSettingsLayer,
     Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
     Layer.succeed(HttpClient.HttpClient, httpClient),
     relayClientLayer,
@@ -85,11 +92,20 @@ const buildCloudManagedEndpointRuntime = (
   httpClient = unusedHttpClient,
   secretStoreLayer = emptySecretStoreLayer,
   env: Record<string, string> = {},
+  serverSettingsLayer?: Layer.Layer<ServerSettings.ServerSettingsService>,
 ) =>
   Effect.gen(function* () {
     const context = yield* Layer.build(
       ManagedEndpointRuntime.layer.pipe(
-        Layer.provide(runtimeDependencies(spawner, relayClientLayer, httpClient, secretStoreLayer)),
+        Layer.provide(
+          runtimeDependencies(
+            spawner,
+            relayClientLayer,
+            httpClient,
+            secretStoreLayer,
+            serverSettingsLayer,
+          ),
+        ),
       ),
     );
     return yield* Effect.service(ManagedEndpointRuntime.CloudManagedEndpointRuntime).pipe(
@@ -1529,4 +1545,1213 @@ describe("CloudManagedEndpointRuntime", () => {
       expect(yield* Queue.take(spawned)).toBe(RelayClient.CLOUDFLARED_VERSION);
     }),
   );
+
+  describe("relayForceHttp2 setting & make-before-break protocol switching", () => {
+    const tunnelConfig = {
+      providerKind: "cloudflare_tunnel",
+      connectorToken: "connector-token-secret",
+      tunnelId: "tunnel-http2-1",
+      tunnelName: "my-relay",
+    } as const;
+
+    interface SpawnedConnector {
+      readonly pid: number;
+      readonly args: ReadonlyArray<string>;
+      readonly output: Queue.Queue<string>;
+      readonly killed: Deferred.Deferred<void>;
+      readonly isAlive: () => boolean;
+      readonly register: (protocol?: "quic" | "http2") => Effect.Effect<void>;
+      readonly crash: (code?: number) => Effect.Effect<void>;
+    }
+
+    const makeControllableSpawner = (options?: {
+      readonly failOnSpawnNumber?: (spawnIndex: number) => boolean;
+      readonly beforeKillComplete?: (spawnIndex: number, pid: number) => Effect.Effect<void>;
+      readonly afterHandleAcquired?: (spawnIndex: number, pid: number) => Effect.Effect<void>;
+      readonly beforeOutputLine?: (
+        spawnIndex: number,
+        pid: number,
+        line: string,
+      ) => Effect.Effect<void>;
+    }) =>
+      Effect.gen(function* () {
+        const spawnedQueue = yield* Queue.unbounded<SpawnedConnector>();
+        const livePids = new Set<number>();
+        let maxConcurrentLive = 0;
+        let nextPid = 100;
+        let spawnCount = 0;
+
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            spawnCount += 1;
+            const currentSpawnIndex = spawnCount;
+            if (options?.failOnSpawnNumber?.(currentSpawnIndex) === true) {
+              return yield* PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "ChildProcess",
+                method: "spawn",
+              });
+            }
+            const pid = nextPid++;
+            const args = ChildProcess.isStandardCommand(command)
+              ? command.args.map((arg) => (typeof arg === "string" ? arg : "[redacted]"))
+              : [];
+            const output = yield* Queue.unbounded<string>();
+            const killed = yield* Deferred.make<void>();
+            const exitCodeDeferred = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+            let alive = true;
+            livePids.add(pid);
+            maxConcurrentLive = Math.max(maxConcurrentLive, livePids.size);
+
+            const finishKill = Effect.sync(() => {
+              if (!alive) return;
+              alive = false;
+              livePids.delete(pid);
+              Deferred.doneUnsafe(killed, Effect.void);
+            });
+
+            const baseHandle = makeHandle({
+              pid,
+              isRunning: () => alive,
+              exitCode: Deferred.await(exitCodeDeferred),
+              onKill: () => {},
+              output: Stream.fromQueue(output).pipe(
+                Stream.mapEffect((line) =>
+                  (options?.beforeOutputLine?.(currentSpawnIndex, pid, line) ?? Effect.void).pipe(
+                    Effect.as(new TextEncoder().encode(`${line}\n`)),
+                  ),
+                ),
+              ),
+            });
+            const handle: ChildProcessSpawner.ChildProcessHandle = {
+              ...baseHandle,
+              kill: () =>
+                (options?.beforeKillComplete?.(currentSpawnIndex, pid) ?? Effect.void).pipe(
+                  Effect.andThen(finishKill),
+                ),
+            };
+            yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+
+            const entry: SpawnedConnector = {
+              pid,
+              args,
+              output,
+              killed,
+              isAlive: () => alive,
+              register: (protocol = args.includes("http2") ? "http2" : "quic") =>
+                Queue.offer(
+                  output,
+                  `2026-12-15T00:00:00Z INF Registered tunnel connection connIndex=0 protocol=${protocol}`,
+                ).pipe(Effect.asVoid),
+              crash: (code = 1) =>
+                Effect.sync(() => {
+                  alive = false;
+                  livePids.delete(pid);
+                }).pipe(
+                  Effect.andThen(
+                    Deferred.succeed(exitCodeDeferred, ChildProcessSpawner.ExitCode(code)),
+                  ),
+                  Effect.asVoid,
+                ),
+            };
+            if (options?.afterHandleAcquired) {
+              yield* options.afterHandleAcquired(currentSpawnIndex, pid);
+            }
+            yield* Queue.offer(spawnedQueue, entry);
+            return handle;
+          }),
+        );
+
+        return {
+          spawner,
+          takeSpawned: Queue.take(spawnedQueue),
+          pollSpawned: Queue.poll(spawnedQueue),
+          spawnCount: () => spawnCount,
+          liveCount: () => livePids.size,
+          maxConcurrentLive: () => maxConcurrentLive,
+        };
+      });
+
+    const buildWithSettings = (input: {
+      readonly spawner: ReturnType<typeof ChildProcessSpawner.make>;
+      readonly initialRelayForceHttp2?: boolean;
+      readonly secretStoreLayer?: Layer.Layer<ServerSecretStore.ServerSecretStore>;
+      readonly relayClientLayer?: Layer.Layer<RelayClient.RelayClient>;
+      readonly ledgerLayer?: Layer.Layer<RelayClientLedger.RelayClientLedger>;
+      readonly env?: Record<string, string>;
+    }) =>
+      Effect.gen(function* () {
+        const settingsContext = yield* Layer.build(
+          ServerSettings.layerTest(
+            input.initialRelayForceHttp2 === undefined
+              ? undefined
+              : { relayForceHttp2: input.initialRelayForceHttp2 },
+          ).pipe(Layer.orDie),
+        );
+        const settingsService = yield* Effect.service(ServerSettings.ServerSettingsService).pipe(
+          Effect.provide(settingsContext),
+        );
+        const deps = runtimeDependencies(
+          input.spawner,
+          input.relayClientLayer ?? layerRelayClientAvailable,
+          unusedHttpClient,
+          input.secretStoreLayer ?? emptySecretStoreLayer,
+          Layer.succeed(ServerSettings.ServerSettingsService, settingsService),
+        );
+        const context = yield* Layer.build(
+          ManagedEndpointRuntime.layer.pipe(
+            Layer.provide(input.ledgerLayer ? Layer.merge(deps, input.ledgerLayer) : deps),
+          ),
+        );
+        const runtime = yield* Effect.service(
+          ManagedEndpointRuntime.CloudManagedEndpointRuntime,
+        ).pipe(Effect.provide(context));
+        return { runtime, settingsService };
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, input.env ?? {}),
+        Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: input.env ?? {} }))),
+      );
+
+    it.effect("defaults to auto (no --protocol) when relayForceHttp2 is false", () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeControllableSpawner();
+        const { runtime } = yield* buildWithSettings({ spawner: fixture.spawner });
+
+        expect(yield* runtime.applyConfig(tunnelConfig)).toMatchObject({ status: "running" });
+        const first = yield* fixture.takeSpawned;
+        expect(first.args).not.toContain("--protocol");
+        expect(first.args.at(-1)).toBe("run");
+      }),
+    );
+
+    it.effect(
+      "starts directly with --protocol http2 when relayForceHttp2 is true without writing cloud-endpoint-http2-fallback",
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* makeControllableSpawner();
+          const persistedSecrets: Array<string> = [];
+          const secretStoreLayer = Layer.mock(ServerSecretStore.ServerSecretStore)({
+            get: () => Effect.succeedNone,
+            set: (name) =>
+              Effect.sync(() => {
+                persistedSecrets.push(name);
+              }),
+            remove: () => Effect.void,
+          });
+          const { runtime } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+            initialRelayForceHttp2: true,
+            secretStoreLayer,
+          });
+
+          expect(yield* runtime.applyConfig(tunnelConfig)).toMatchObject({ status: "running" });
+          const first = yield* fixture.takeSpawned;
+          expect(first.args.slice(-3)).toEqual(["--protocol", "http2", "run"]);
+
+          yield* first.register("http2");
+          yield* Stream.runHead(runtime.tunnelConnected);
+          expect(persistedSecrets).toEqual([]);
+        }),
+    );
+
+    it.effect(
+      "performs make-before-break handoff on false -> true so old connector stays alive until new http2 connector registers",
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* makeControllableSpawner();
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          expect(first.args).not.toContain("--protocol");
+          yield* first.register("quic");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          // Enable forced HTTP/2 at runtime; replacement starts while first remains alive.
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const second = yield* fixture.takeSpawned;
+          expect(second.args.slice(-3)).toEqual(["--protocol", "http2", "run"]);
+          expect(first.isAlive()).toBe(true);
+          expect(fixture.liveCount()).toBe(2);
+
+          // Once the new HTTP/2 connector registers, the old connector is stopped automatically.
+          yield* second.register("http2");
+          yield* Deferred.await(first.killed);
+          expect(first.isAlive()).toBe(false);
+          expect(second.isAlive()).toBe(true);
+          expect(fixture.liveCount()).toBe(1);
+        }),
+    );
+
+    it.effect(
+      "clears persisted cloud-endpoint-http2-fallback and quicStalls on true -> false and smoothly returns to auto without re-persisting fallback from draining http2 output",
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* makeControllableSpawner();
+          const secretValues = new Map<string, Uint8Array>([
+            [
+              "cloud-endpoint-http2-fallback",
+              new TextEncoder().encode(JSON.stringify({ fellBackAt: 0 })),
+            ],
+          ]);
+          const removedSecrets: Array<string> = [];
+          const setSecrets: Array<string> = [];
+          const secretStoreLayer = Layer.mock(ServerSecretStore.ServerSecretStore)({
+            get: (name) => Effect.sync(() => Option.fromNullishOr(secretValues.get(name))),
+            set: (name, value) =>
+              Effect.sync(() => {
+                setSecrets.push(name);
+                secretValues.set(name, value);
+              }),
+            remove: (name) =>
+              Effect.sync(() => {
+                removedSecrets.push(name);
+                secretValues.delete(name);
+              }),
+          });
+
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+            initialRelayForceHttp2: true,
+            secretStoreLayer,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          expect(first.args.slice(-3)).toEqual(["--protocol", "http2", "run"]);
+          yield* first.register("http2");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          // Disabling forced HTTP/2 must clear the 24h fallback secret and launch an auto connector.
+          yield* settingsService.updateSettings({ relayForceHttp2: false });
+          const second = yield* fixture.takeSpawned;
+          expect(removedSecrets).toContain("cloud-endpoint-http2-fallback");
+          expect(second.args).not.toContain("--protocol");
+          expect(first.isAlive()).toBe(true);
+
+          // A late http2 registration log from the draining connector must not re-persist fallback.
+          yield* first.register("http2");
+          yield* second.register("quic");
+          yield* Deferred.await(first.killed);
+          expect(setSecrets).toEqual([]);
+          expect(secretValues.has("cloud-endpoint-http2-fallback")).toBe(false);
+        }),
+    );
+
+    it.effect(
+      "caps concurrent processes at <= 2 across rapid false -> true -> false -> true toggles and converges to http2",
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* makeControllableSpawner();
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const c1 = yield* fixture.takeSpawned;
+          expect(c1.args).not.toContain("--protocol");
+
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const c2 = yield* fixture.takeSpawned;
+          expect(c2.args.slice(-3)).toEqual(["--protocol", "http2", "run"]);
+
+          yield* settingsService.updateSettings({ relayForceHttp2: false });
+          const c3 = yield* fixture.takeSpawned;
+          expect(c3.args).not.toContain("--protocol");
+          yield* Deferred.await(c1.killed);
+
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const c4 = yield* fixture.takeSpawned;
+          expect(c4.args.slice(-3)).toEqual(["--protocol", "http2", "run"]);
+          yield* Deferred.await(c2.killed);
+
+          expect(fixture.maxConcurrentLive()).toBeLessThanOrEqual(2);
+
+          yield* c4.register("http2");
+          yield* Deferred.await(c3.killed);
+          expect(fixture.liveCount()).toBe(1);
+          expect(c4.isAlive()).toBe(true);
+        }),
+    );
+
+    it.effect(
+      "keeps the previous connector active when replacement spawn fails during protocol switch",
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* makeControllableSpawner({
+            failOnSpawnNumber: (spawnIndex) => spawnIndex === 2,
+          });
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          expect(first.isAlive()).toBe(true);
+
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          // Let the settings observer run through the failed spawn and restore `first`.
+          yield* TestClock.adjust(10);
+          expect(first.isAlive()).toBe(true);
+          expect(fixture.liveCount()).toBe(1);
+          expect(yield* runtime.inspectConnector).toMatchObject({ pid: first.pid });
+        }),
+    );
+
+    it.effect(
+      "stops the draining connector after the 30s handoff timeout or on applyConfig(null)",
+      () =>
+        Effect.gen(function* () {
+          // Case A: 30s timeout cleans up the draining connector even if replacement never registers.
+          const timeoutFixture = yield* makeControllableSpawner();
+          const timeoutRun = yield* buildWithSettings({ spawner: timeoutFixture.spawner });
+          yield* timeoutRun.runtime.applyConfig(tunnelConfig);
+          const t1 = yield* timeoutFixture.takeSpawned;
+          yield* timeoutRun.settingsService.updateSettings({ relayForceHttp2: true });
+          const t2 = yield* timeoutFixture.takeSpawned;
+          expect(t1.isAlive()).toBe(true);
+          expect(t2.isAlive()).toBe(true);
+
+          yield* TestClock.adjust(Duration.seconds(30));
+          yield* Deferred.await(t1.killed);
+          expect(t1.isAlive()).toBe(false);
+          expect(t2.isAlive()).toBe(true);
+          expect(timeoutFixture.liveCount()).toBe(1);
+
+          // Case B: applyConfig(null) immediately stops both active and draining connectors.
+          const stopFixture = yield* makeControllableSpawner();
+          const stopRun = yield* buildWithSettings({ spawner: stopFixture.spawner });
+          yield* stopRun.runtime.applyConfig(tunnelConfig);
+          const s1 = yield* stopFixture.takeSpawned;
+          yield* stopRun.settingsService.updateSettings({ relayForceHttp2: true });
+          const s2 = yield* stopFixture.takeSpawned;
+          expect(stopFixture.liveCount()).toBe(2);
+
+          expect(yield* stopRun.runtime.applyConfig(null)).toEqual({ status: "disabled" });
+          yield* Deferred.await(s1.killed);
+          yield* Deferred.await(s2.killed);
+          expect(stopFixture.liveCount()).toBe(0);
+        }),
+    );
+
+    it.effect(
+      "keeps TUNNEL_TRANSPORT_PROTOCOL env override higher priority than relayForceHttp2",
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* makeControllableSpawner();
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+            initialRelayForceHttp2: true,
+            env: { TUNNEL_TRANSPORT_PROTOCOL: "quic" },
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          // Env override wins: cloudflared must NOT receive --protocol http2.
+          expect(first.args).not.toContain("--protocol");
+
+          // Toggling relayForceHttp2 while TUNNEL_TRANSPORT_PROTOCOL is set does not restart.
+          yield* settingsService.updateSettings({ relayForceHttp2: false });
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          yield* TestClock.adjust(10);
+          expect(first.isAlive()).toBe(true);
+          expect(fixture.liveCount()).toBe(1);
+        }),
+    );
+
+    it.effect(
+      "waits for an asynchronously exiting draining connector before spawning a third process (maxConcurrentLive <= 2)",
+      () =>
+        Effect.gen(function* () {
+          const firstKillEntered = yield* Deferred.make<void>();
+          const releaseFirstKill = yield* Deferred.make<void>();
+          const fixture = yield* makeControllableSpawner({
+            beforeKillComplete: (spawnIndex) =>
+              spawnIndex === 1
+                ? Deferred.succeed(firstKillEntered, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseFirstKill)),
+                  )
+                : Effect.void,
+          });
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          yield* first.register("quic");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const second = yield* fixture.takeSpawned;
+          yield* second.register("http2");
+          // Wait until B's registration starts stopping A asynchronously and pauses in A's exit.
+          yield* Deferred.await(firstKillEntered);
+          expect(fixture.liveCount()).toBe(2);
+
+          // Toggle back off while A has not finished exiting: C must NOT spawn yet!
+          yield* settingsService.updateSettings({ relayForceHttp2: false });
+          yield* TestClock.adjust(10);
+          expect(Option.isNone(yield* fixture.pollSpawned)).toBe(true);
+          expect(fixture.liveCount()).toBe(2);
+          expect(fixture.maxConcurrentLive()).toBe(2);
+
+          // Once A finishes exiting, C spawns cleanly and peak concurrency never exceeds 2.
+          yield* Deferred.succeed(releaseFirstKill, undefined);
+          yield* Deferred.await(first.killed);
+          const third = yield* fixture.takeSpawned;
+          expect(third.args).not.toContain("--protocol");
+          expect(fixture.maxConcurrentLive()).toBe(2);
+
+          yield* third.register("quic");
+          yield* Deferred.await(second.killed);
+          expect(fixture.liveCount()).toBe(1);
+          expect(third.isAlive()).toBe(true);
+        }),
+    );
+
+    it.effect(
+      "preserves the healthy registered connector when an unregistered replacement exits early and retry spawn fails",
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* makeControllableSpawner({
+            failOnSpawnNumber: (spawnIndex) => spawnIndex === 3,
+          });
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          yield* first.register("quic");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const second = yield* fixture.takeSpawned;
+          expect(first.isAlive()).toBe(true);
+          expect(second.isAlive()).toBe(true);
+
+          // Replacement B exits BEFORE registering; retry C fails to spawn.
+          yield* second.crash(1);
+          yield* TestClock.adjust(10);
+
+          expect(first.isAlive()).toBe(true);
+          expect(fixture.liveCount()).toBe(1);
+          expect(yield* runtime.inspectConnector).toMatchObject({ pid: first.pid });
+        }),
+    );
+
+    it.effect(
+      "reuses the healthy registered connector with zero respawn when reversing toggle before replacement registers",
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* makeControllableSpawner({
+            failOnSpawnNumber: (spawnIndex) => spawnIndex >= 3,
+          });
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          yield* first.register("quic");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const second = yield* fixture.takeSpawned;
+          expect(fixture.liveCount()).toBe(2);
+
+          // Reverse toggle while B is unregistered: must stop B and immediately reuse healthy A!
+          yield* settingsService.updateSettings({ relayForceHttp2: false });
+          yield* Deferred.await(second.killed);
+          yield* TestClock.adjust(10);
+
+          expect(fixture.spawnCount()).toBe(2);
+          expect(first.isAlive()).toBe(true);
+          expect(second.isAlive()).toBe(false);
+          expect(fixture.liveCount()).toBe(1);
+          expect(yield* runtime.inspectConnector).toMatchObject({ pid: first.pid });
+        }),
+    );
+
+    it.effect(
+      "stops only the unregistered replacement and keeps the healthy registered connector alive when switching to another target fails",
+      () =>
+        Effect.gen(function* () {
+          const olderClient = {
+            status: "available",
+            executablePath: "/managed/2025.9.0/cloudflared",
+            source: "managed",
+            version: "2025.9.0",
+          } as const;
+          const pinnedClient = {
+            status: "available",
+            executablePath: "/managed/pinned/cloudflared",
+            source: "managed",
+            version: RelayClient.CLOUDFLARED_VERSION,
+          } as const;
+          let installed = false;
+          const releaseInstall = yield* Deferred.make<void>();
+          const pinnedAttempted = yield* Deferred.make<void>();
+          const fixture = yield* makeControllableSpawner({
+            failOnSpawnNumber: (spawnIndex) => {
+              if (spawnIndex >= 3) {
+                Deferred.doneUnsafe(pinnedAttempted, Effect.void);
+                return true;
+              }
+              return false;
+            },
+          });
+          const relayClientLayer = Layer.succeed(
+            RelayClient.RelayClient,
+            RelayClient.RelayClient.of({
+              resolve: Effect.sync(() => (installed ? pinnedClient : olderClient)),
+              install: Deferred.await(releaseInstall).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    installed = true;
+                    return pinnedClient;
+                  }),
+                ),
+              ),
+              installWithProgress: () => Effect.die("unused"),
+              pruneManagedVersions: Effect.void,
+            }),
+          );
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+            relayClientLayer,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          yield* first.register("quic");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          // Spawn unregistered B on HTTP/2 while A stays registered standby.
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const second = yield* fixture.takeSpawned;
+          expect(fixture.liveCount()).toBe(2);
+
+          // Trigger pinned binary switch (matches neither A nor B) whose spawn fails!
+          yield* Deferred.succeed(releaseInstall, undefined);
+          yield* Deferred.await(pinnedAttempted);
+          yield* Deferred.await(second.killed);
+          yield* TestClock.adjust(10);
+
+          expect(first.isAlive()).toBe(true);
+          expect(second.isAlive()).toBe(false);
+          expect(fixture.liveCount()).toBe(1);
+          expect(yield* runtime.inspectConnector).toMatchObject({ pid: first.pid });
+        }),
+    );
+
+    it.effect(
+      "preserves the same auto connector PID on repeated applyConfig after self-negotiating HTTP/2",
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* makeControllableSpawner();
+          const { runtime } = yield* buildWithSettings({ spawner: fixture.spawner });
+
+          const initial = yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          expect(initial).toMatchObject({ status: "running", pid: first.pid });
+
+          // Auto connector self-negotiates HTTP/2 and records http2Ref=true.
+          yield* first.register("http2");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          // Re-applying the same config must keep the exact same healthy PID without restarting.
+          const reapplied = yield* runtime.applyConfig(tunnelConfig);
+          expect(reapplied).toMatchObject({ status: "running", pid: first.pid });
+          expect(first.isAlive()).toBe(true);
+          expect(fixture.spawnCount()).toBe(1);
+          expect(fixture.liveCount()).toBe(1);
+        }),
+    );
+
+    it.effect(
+      "uses Make-Before-Break on repeated applyConfig after a failed forced HTTP/2 switch so consecutive spawn failures keep the healthy connector alive",
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* makeControllableSpawner({
+            failOnSpawnNumber: (spawnIndex) => spawnIndex >= 2,
+          });
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          yield* first.register("quic");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          // First forced switch attempt (#2) fails -> healthy A stays active.
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          yield* TestClock.adjust(10);
+          expect(first.isAlive()).toBe(true);
+          expect(yield* runtime.inspectConnector).toMatchObject({ pid: first.pid });
+
+          // Repeated applyConfig(sameConfig) attempts #3 (also fails) -> healthy A MUST remain alive!
+          const reapplied = yield* runtime.applyConfig(tunnelConfig);
+          expect(reapplied).toMatchObject({ status: "running", pid: first.pid });
+          expect(first.isAlive()).toBe(true);
+          expect(fixture.liveCount()).toBe(1);
+          expect(yield* runtime.inspectConnector).toMatchObject({ pid: first.pid });
+        }),
+    );
+
+    it.effect(
+      "serializes HTTP/2 fallback writes against clearHttp2Fallback on real filesystem so a paused rename cannot resurrect http2 on restart",
+      () =>
+        Effect.gen(function* () {
+          const realFs = yield* FileSystem.FileSystem;
+          const baseDir = yield* realFs.makeTempDirectoryScoped({
+            prefix: "t3-http2-fallback-race-",
+          });
+          const renameEntered = yield* Deferred.make<void>();
+          const releaseRename = yield* Deferred.make<void>();
+          let pausedOnce = false;
+
+          const gatingFsLayer = Layer.succeed(
+            FileSystem.FileSystem,
+            FileSystem.FileSystem.of({
+              ...realFs,
+              rename: (oldPath, newPath) =>
+                Effect.gen(function* () {
+                  if (!pausedOnce && newPath.endsWith("cloud-endpoint-http2-fallback.bin")) {
+                    pausedOnce = true;
+                    yield* Deferred.succeed(renameEntered, undefined);
+                    yield* Deferred.await(releaseRename);
+                  }
+                  return yield* realFs.rename(oldPath, newPath);
+                }),
+            }),
+          );
+
+          const serverConfigLayer = ServerConfig.layerTest(process.cwd(), baseDir);
+          const buildRuntimeWithRealSecrets = (
+            spawner: ReturnType<typeof ChildProcessSpawner.make>,
+            fsLayer: Layer.Layer<FileSystem.FileSystem>,
+            initialRelayForceHttp2 = false,
+          ) =>
+            Effect.gen(function* () {
+              const settingsContext = yield* Layer.build(
+                ServerSettings.layerTest({ relayForceHttp2: initialRelayForceHttp2 }).pipe(
+                  Layer.orDie,
+                ),
+              );
+              const settingsService = yield* Effect.service(
+                ServerSettings.ServerSettingsService,
+              ).pipe(Effect.provide(settingsContext));
+              const realSecretStoreLayer = ServerSecretStore.layer.pipe(
+                Layer.provide(serverConfigLayer),
+                Layer.provide(fsLayer),
+                Layer.provide(NodeServices.layer),
+                Layer.provide(NodeCrypto.layer),
+              );
+              const context = yield* Layer.build(
+                ManagedEndpointRuntime.layer.pipe(
+                  Layer.provide(serverConfigLayer),
+                  Layer.provide(
+                    Layer.mergeAll(
+                      ManagedPolicy.layerTest(),
+                      Layer.succeed(ServerSettings.ServerSettingsService, settingsService),
+                      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                      Layer.succeed(HttpClient.HttpClient, unusedHttpClient),
+                      layerRelayClientAvailable,
+                      realSecretStoreLayer,
+                      RelayClientLedger.layerTest,
+                    ),
+                  ),
+                  Layer.provide(NodeServices.layer),
+                  Layer.provide(NodeCrypto.layer),
+                ),
+              );
+              const runtime = yield* Effect.service(
+                ManagedEndpointRuntime.CloudManagedEndpointRuntime,
+              ).pipe(Effect.provide(context));
+              return { runtime, settingsService };
+            });
+
+          // First runtime: A self-negotiates HTTP/2 and pauses right before renaming fallback file.
+          yield* Effect.gen(function* () {
+            const fixture = yield* makeControllableSpawner();
+            const { runtime, settingsService } = yield* buildRuntimeWithRealSecrets(
+              fixture.spawner,
+              gatingFsLayer,
+              false,
+            );
+
+            yield* runtime.applyConfig(tunnelConfig);
+            const first = yield* fixture.takeSpawned;
+            expect(first.args).not.toContain("--protocol");
+
+            yield* first.register("http2");
+            yield* Deferred.await(renameEntered);
+
+            // Toggle ON then OFF while A's fallback rename is paused in flight.
+            yield* settingsService.updateSettings({ relayForceHttp2: true });
+            const second = yield* fixture.takeSpawned;
+            expect(second.args.slice(-3)).toEqual(["--protocol", "http2", "run"]);
+
+            yield* settingsService.updateSettings({ relayForceHttp2: false });
+            yield* TestClock.adjust(10);
+
+            // Release the paused rename; clearHttp2Fallback must serialize strictly AFTER it and delete it!
+            yield* Deferred.succeed(releaseRename, undefined);
+            yield* Deferred.await(second.killed);
+            expect(first.isAlive()).toBe(true);
+            expect(yield* runtime.inspectConnector).toMatchObject({ pid: first.pid });
+          }).pipe(Effect.scoped);
+
+          // Second (restarted) runtime against the exact same real secrets directory must start in `auto`!
+          yield* Effect.gen(function* () {
+            const fixture = yield* makeControllableSpawner();
+            const { runtime } = yield* buildRuntimeWithRealSecrets(
+              fixture.spawner,
+              Layer.succeed(FileSystem.FileSystem, realFs),
+              false,
+            );
+            yield* runtime.applyConfig(tunnelConfig);
+            const restarted = yield* fixture.takeSpawned;
+            expect(restarted.args).not.toContain("--protocol");
+          }).pipe(Effect.scoped);
+        }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    );
+
+    it.effect.each(["resolve", "spawn", "ledger"] as const)(
+      "does not leak standby ownership, unpublished scope, or ledger entries when retry applyConfig is interrupted during %s",
+      (pauseStage) =>
+        Effect.gen(function* () {
+          const pauseEntered = yield* Deferred.make<void>();
+          const releasePause = yield* Deferred.make<void>();
+          const trackedPids = new Set<number>();
+          let resolveCount = 0;
+          let trackCount = 0;
+
+          const fixture = yield* makeControllableSpawner({
+            failOnSpawnNumber: (spawnIndex) => spawnIndex === 2,
+            afterHandleAcquired: (spawnIndex) =>
+              pauseStage === "spawn" && spawnIndex === 3
+                ? Deferred.succeed(pauseEntered, undefined).pipe(
+                    Effect.andThen(Deferred.await(releasePause)),
+                  )
+                : Effect.void,
+          });
+          const relayClientLayer = Layer.succeed(
+            RelayClient.RelayClient,
+            RelayClient.RelayClient.of({
+              resolve: Effect.gen(function* () {
+                resolveCount += 1;
+                if (pauseStage === "resolve" && resolveCount === 3) {
+                  yield* Deferred.succeed(pauseEntered, undefined);
+                  yield* Deferred.await(releasePause);
+                }
+                return {
+                  status: "available" as const,
+                  executablePath: "cloudflared",
+                  source: "path" as const,
+                  version: RelayClient.CLOUDFLARED_VERSION,
+                };
+              }),
+              install: Effect.die("unused"),
+              installWithProgress: () => Effect.die("unused"),
+              pruneManagedVersions: Effect.void,
+            }),
+          );
+          const ledgerLayer = Layer.succeed(
+            RelayClientLedger.RelayClientLedger,
+            RelayClientLedger.RelayClientLedger.of({
+              track: (pid) =>
+                Effect.gen(function* () {
+                  trackCount += 1;
+                  if (pauseStage === "ledger" && trackCount === 2) {
+                    yield* Deferred.succeed(pauseEntered, undefined);
+                    yield* Deferred.await(releasePause);
+                  }
+                  trackedPids.add(pid);
+                  return Effect.sync(() => {
+                    trackedPids.delete(pid);
+                  });
+                }),
+            }),
+          );
+
+          yield* Effect.gen(function* () {
+            const { runtime, settingsService } = yield* buildWithSettings({
+              spawner: fixture.spawner,
+              relayClientLayer,
+              ledgerLayer,
+            });
+
+            // A registers -> toggle ON -> B (#2) spawn fails -> A stays active.
+            yield* runtime.applyConfig(tunnelConfig);
+            const first = yield* fixture.takeSpawned;
+            yield* first.register("quic");
+            yield* Stream.runHead(runtime.tunnelConnected);
+
+            yield* settingsService.updateSettings({ relayForceHttp2: true });
+            yield* TestClock.adjust(10);
+            expect(first.isAlive()).toBe(true);
+            expect(fixture.liveCount()).toBe(1);
+            expect(trackedPids.size).toBe(1);
+
+            // Re-apply same config (#3) and interrupt at the target async boundary.
+            const retryFiber = yield* Effect.forkChild(runtime.applyConfig(tunnelConfig));
+            yield* Deferred.await(pauseEntered);
+            const interrupting = yield* Effect.forkChild(Fiber.interrupt(retryFiber), {
+              startImmediately: true,
+            });
+            if (pauseStage === "ledger") {
+              // Ledger handoff is uninterruptible to guarantee ownership; release it while interrupt is pending.
+              yield* Deferred.succeed(releasePause, undefined);
+            }
+            yield* Fiber.join(interrupting);
+
+            // Disabling must stop every live connector and clear the ledger completely.
+            expect(yield* runtime.applyConfig(null)).toEqual({ status: "disabled" });
+            expect(fixture.liveCount()).toBe(0);
+            expect(trackedPids.size).toBe(0);
+
+            // Re-enabling and toggling must stay within the <= 2 concurrency cap.
+            yield* runtime.applyConfig(tunnelConfig);
+            const restarted = yield* fixture.takeSpawned;
+            yield* restarted.register("http2");
+            yield* settingsService.updateSettings({ relayForceHttp2: false });
+            const switched = yield* fixture.takeSpawned;
+            yield* switched.register("quic");
+            yield* Deferred.await(restarted.killed);
+            expect(fixture.maxConcurrentLive()).toBeLessThanOrEqual(2);
+          }).pipe(Effect.scoped);
+
+          // Closing runtimeScope leaves zero processes and zero ledger entries.
+          expect(fixture.liveCount()).toBe(0);
+          expect(trackedPids.size).toBe(0);
+        }),
+    );
+
+    it.effect(
+      "cleans up the unpublished scope and child handle when initial spawn is interrupted after acquiring a process",
+      () =>
+        Effect.gen(function* () {
+          const spawnAcquired = yield* Deferred.make<void>();
+          const releaseSpawn = yield* Deferred.make<void>();
+          const fixture = yield* makeControllableSpawner({
+            afterHandleAcquired: () =>
+              Deferred.succeed(spawnAcquired, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseSpawn)),
+              ),
+          });
+          const { runtime } = yield* buildWithSettings({ spawner: fixture.spawner });
+
+          const activation = yield* Effect.forkChild(runtime.applyConfig(tunnelConfig));
+          yield* Deferred.await(spawnAcquired);
+          expect(fixture.liveCount()).toBe(1);
+
+          yield* Fiber.interrupt(activation);
+          expect(fixture.liveCount()).toBe(0);
+          expect(yield* runtime.inspectConnector).toBeNull();
+        }),
+    );
+
+    it.effect(
+      "does not retire the only healthy connector when a buffered registration log arrives after the replacement exited",
+      () =>
+        Effect.gen(function* () {
+          const releaseBufferedLog = yield* Deferred.make<void>();
+          const fixture = yield* makeControllableSpawner({
+            failOnSpawnNumber: (spawnIndex) => spawnIndex === 3,
+            beforeOutputLine: (spawnIndex) =>
+              spawnIndex === 2 ? Deferred.await(releaseBufferedLog) : Effect.void,
+          });
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          yield* first.register("quic");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const second = yield* fixture.takeSpawned;
+          expect(fixture.liveCount()).toBe(2);
+
+          // B enqueues its registration log line and immediately exits before the log is processed.
+          yield* second.register("http2");
+          yield* second.crash(1);
+          // Now release the buffered registration line; healthy A must NOT be retired and retry C fails.
+          yield* Deferred.succeed(releaseBufferedLog, undefined);
+          yield* TestClock.adjust(10);
+
+          expect(first.isAlive()).toBe(true);
+          expect(fixture.liveCount()).toBe(1);
+          expect(yield* runtime.inspectConnector).toMatchObject({ pid: first.pid });
+        }),
+    );
+
+    it.effect(
+      "does not retire the only healthy connector when the registered replacement exits before handoff acquires the reconcile lock",
+      () =>
+        Effect.gen(function* () {
+          const lockHeld = yield* Deferred.make<void>();
+          const releaseLock = yield* Deferred.make<void>();
+          const fixture = yield* makeControllableSpawner({
+            failOnSpawnNumber: (spawnIndex) => spawnIndex === 3,
+          });
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          yield* first.register("quic");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const second = yield* fixture.takeSpawned;
+          expect(fixture.liveCount()).toBe(2);
+
+          // Hold reconcileSemaphore via restartConnector while B registers and then exits.
+          const lockHolder = yield* Effect.forkChild(
+            runtime.restartConnector(
+              second.pid,
+              Deferred.succeed(lockHeld, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseLock)),
+                Effect.as(false),
+              ),
+            ),
+          );
+          yield* Deferred.await(lockHeld);
+
+          // B registers (waking watchReplacementHandoff, which blocks on reconcileSemaphore) and then exits!
+          yield* second.register("http2");
+          yield* Stream.runHead(runtime.tunnelConnected);
+          yield* second.crash(1);
+          yield* TestClock.adjust(10);
+
+          // Release reconcileSemaphore: handoff must see B exited and preserve healthy A even though C fails!
+          yield* Deferred.succeed(releaseLock, undefined);
+          expect(yield* Fiber.join(lockHolder)).toBe(false);
+          yield* TestClock.adjust(10);
+
+          expect(first.isAlive()).toBe(true);
+          expect(fixture.liveCount()).toBe(1);
+          expect(yield* runtime.inspectConnector).toMatchObject({ pid: first.pid });
+        }),
+    );
+
+    it.effect.each(["registered", "timeout"] as const)(
+      "does not deadlock closing runtimeScope when watchReplacementHandoff (%s) queues behind reconcileSemaphore",
+      (handoffTrigger) =>
+        Effect.gen(function* () {
+          const lockHeld = yield* Deferred.make<void>();
+          const releaseLock = yield* Deferred.make<void>();
+          const trackedPids = new Set<number>();
+          const fixture = yield* makeControllableSpawner();
+          const ledgerLayer = Layer.succeed(
+            RelayClientLedger.RelayClientLedger,
+            RelayClientLedger.RelayClientLedger.of({
+              track: (pid) =>
+                Effect.sync(() => {
+                  trackedPids.add(pid);
+                  return Effect.sync(() => {
+                    trackedPids.delete(pid);
+                  });
+                }),
+            }),
+          );
+
+          const runtimeScope = yield* Scope.make();
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+            ledgerLayer,
+          }).pipe(Effect.provideService(Scope.Scope, runtimeScope));
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          yield* first.register("quic");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const second = yield* fixture.takeSpawned;
+          expect(fixture.liveCount()).toBe(2);
+          expect(trackedPids.size).toBe(2);
+
+          // Hold reconcileSemaphore while handoff queues behind it.
+          const lockHolder = yield* Effect.forkChild(
+            runtime.restartConnector(
+              second.pid,
+              Deferred.succeed(lockHeld, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseLock)),
+                Effect.as(false),
+              ),
+            ),
+          );
+          yield* Deferred.await(lockHeld);
+
+          if (handoffTrigger === "registered") {
+            yield* second.register("http2");
+            yield* Stream.runHead(runtime.tunnelConnected);
+          } else {
+            yield* TestClock.adjust(Duration.seconds(30));
+          }
+          yield* TestClock.adjust(10);
+
+          // Start closing runtimeScope while reconcileSemaphore is still held, then release the lock.
+          const closeFiber = yield* Effect.forkChild(Scope.close(runtimeScope, Exit.void), {
+            startImmediately: true,
+          });
+          yield* TestClock.adjust(10);
+          yield* Deferred.succeed(releaseLock, undefined);
+
+          expect(yield* Fiber.join(lockHolder)).toBe(false);
+          yield* Fiber.join(closeFiber);
+
+          expect(first.isAlive()).toBe(false);
+          expect(second.isAlive()).toBe(false);
+          expect(fixture.liveCount()).toBe(0);
+          expect(trackedPids.size).toBe(0);
+        }),
+    );
+
+    it.effect(
+      "stops both active and draining connectors cleanly when applyConfig(null) is interrupted during active async exit",
+      () =>
+        Effect.gen(function* () {
+          const secondKillEntered = yield* Deferred.make<void>();
+          const releaseSecondKill = yield* Deferred.make<void>();
+          const trackedPids = new Set<number>();
+          const fixture = yield* makeControllableSpawner({
+            beforeKillComplete: (spawnIndex) =>
+              spawnIndex === 2
+                ? Deferred.succeed(secondKillEntered, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseSecondKill)),
+                  )
+                : Effect.void,
+          });
+          const ledgerLayer = Layer.succeed(
+            RelayClientLedger.RelayClientLedger,
+            RelayClientLedger.RelayClientLedger.of({
+              track: (pid) =>
+                Effect.sync(() => {
+                  trackedPids.add(pid);
+                  return Effect.sync(() => {
+                    trackedPids.delete(pid);
+                  });
+                }),
+            }),
+          );
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+            ledgerLayer,
+          });
+
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          yield* first.register("quic");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const second = yield* fixture.takeSpawned;
+          expect(fixture.liveCount()).toBe(2);
+
+          // Interrupt applyConfig(null) while B is blocked in async exit.
+          const disableFiber = yield* Effect.forkChild(runtime.applyConfig(null));
+          yield* Deferred.await(secondKillEntered);
+          yield* Fiber.interrupt(disableFiber);
+
+          // Once B's async exit unblocks, BOTH A and B must be completely stopped with 0 ledger entries.
+          yield* Deferred.succeed(releaseSecondKill, undefined);
+          yield* Deferred.await(first.killed);
+          yield* Deferred.await(second.killed);
+          yield* TestClock.adjust(10);
+
+          expect(first.isAlive()).toBe(false);
+          expect(second.isAlive()).toBe(false);
+          expect(fixture.liveCount()).toBe(0);
+          expect(trackedPids.size).toBe(0);
+          expect(yield* runtime.inspectConnector).toBeNull();
+        }),
+    );
+
+    it.effect(
+      "stops both connectors when tunnel switch is interrupted during active async exit and never restores old tunnel across switch failure",
+      () =>
+        Effect.gen(function* () {
+          const secondKillEntered = yield* Deferred.make<void>();
+          const releaseSecondKill = yield* Deferred.make<void>();
+          const trackedPids = new Set<number>();
+          const tunnelConfig2: RelayManagedEndpointRuntimeConfig = {
+            providerKind: "cloudflare_tunnel",
+            connectorToken: "token-2",
+            tunnelId: "tunnel-2",
+            tunnelName: "t3-code-env-2",
+          };
+          const fixture = yield* makeControllableSpawner({
+            failOnSpawnNumber: (spawnIndex) => spawnIndex >= 3,
+            beforeKillComplete: (spawnIndex) =>
+              spawnIndex === 2
+                ? Deferred.succeed(secondKillEntered, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseSecondKill)),
+                  )
+                : Effect.void,
+          });
+          const ledgerLayer = Layer.succeed(
+            RelayClientLedger.RelayClientLedger,
+            RelayClientLedger.RelayClientLedger.of({
+              track: (pid) =>
+                Effect.sync(() => {
+                  trackedPids.add(pid);
+                  return Effect.sync(() => {
+                    trackedPids.delete(pid);
+                  });
+                }),
+            }),
+          );
+          const { runtime, settingsService } = yield* buildWithSettings({
+            spawner: fixture.spawner,
+            ledgerLayer,
+          });
+
+          // T1: A registered, B unregistered.
+          yield* runtime.applyConfig(tunnelConfig);
+          const first = yield* fixture.takeSpawned;
+          yield* first.register("quic");
+          yield* Stream.runHead(runtime.tunnelConnected);
+
+          yield* settingsService.updateSettings({ relayForceHttp2: true });
+          const second = yield* fixture.takeSpawned;
+          expect(fixture.liveCount()).toBe(2);
+
+          // Switch to T2 and interrupt while T1's B is blocked in async exit.
+          const switchFiber = yield* Effect.forkChild(runtime.applyConfig(tunnelConfig2));
+          yield* Deferred.await(secondKillEntered);
+          yield* Fiber.interrupt(switchFiber);
+
+          // Release B's exit: both T1 connectors A and B must exit completely.
+          yield* Deferred.succeed(releaseSecondKill, undefined);
+          yield* Deferred.await(first.killed);
+          yield* Deferred.await(second.killed);
+          yield* TestClock.adjust(10);
+
+          expect(first.isAlive()).toBe(false);
+          expect(second.isAlive()).toBe(false);
+          expect(fixture.liveCount()).toBe(0);
+          expect(trackedPids.size).toBe(0);
+
+          // Subsequent toggle / T2 retry spawn failure must NEVER resurrect T1's A.
+          yield* settingsService.updateSettings({ relayForceHttp2: false });
+          const retryStatus = yield* runtime.applyConfig(tunnelConfig2);
+          expect(retryStatus).toMatchObject({ status: "failed", failure: "spawn-failed" });
+          expect(first.isAlive()).toBe(false);
+          expect(fixture.liveCount()).toBe(0);
+          expect(trackedPids.size).toBe(0);
+          expect(yield* runtime.inspectConnector).toBeNull();
+        }),
+    );
+  });
 });

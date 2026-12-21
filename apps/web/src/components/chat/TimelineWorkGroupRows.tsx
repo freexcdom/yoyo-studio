@@ -15,7 +15,9 @@ import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { T, useGT, useMessages } from "gt-react";
 import { memo, use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
-import { workEntryDisplayIndicatesToolFailure } from "../../session-logic";
+import { workEntryDisplayIndicatesToolFailure, workLogEntryIsToolLike } from "../../session-logic";
+import { humanizeToolActivity } from "../../lib/commandHumanizer";
+import { HumanizedStepIcon } from "./HumanizedStepCard";
 import ChatMarkdown from "../ChatMarkdown";
 import { assetMediaActionsSource } from "./ChatMarkdownMedia";
 import { Minimize2Icon, XIcon } from "lucide-react";
@@ -43,6 +45,7 @@ import {
 } from "./timelineRowContext";
 import { ProviderStartingIcon } from "./ProviderStartingIcon";
 import { TimelineRowTimestamp, ActivityShimmerOverlay } from "./TimelineRowParts";
+import { TurnTokenBadge } from "./TurnTokenBadge";
 import {
   failedToolIconClassName,
   toolIconAcceptsTint,
@@ -63,6 +66,7 @@ import {
   workEntryIconName,
 } from "./TimelineWorkEntryRow.logic";
 import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
+import { useMcpServerIcon } from "./McpServerIconsContext";
 
 export const WorkGroupSection = memo(function WorkGroupSection({
   anchorKey,
@@ -350,7 +354,7 @@ function ExpandedWorkGroupEntries({
 const workEntryKey = (entry: TimelineWorkEntry) => entry.id;
 
 export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "working" }> }) {
-  const { isCompacting, isPreparingWorktree, backgroundWorktreeSetup } =
+  const { isCompacting, isPreparingWorktree, backgroundWorktreeSetup, activeRunTokenUsage } =
     use(TimelineRowActivityCtx);
   const compacting = row.compacting === true || isCompacting;
   const shimmer = isPreparingWorktree || compacting;
@@ -367,7 +371,7 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
   );
   return (
     <div className="border-b border-border/60 pb-2 pt-1">
-      <div className="flex h-6 min-w-0 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
+      <div className="flex h-6 min-w-0 items-center gap-1.5 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
         <span
           ref={shimmer ? observeVisibleAnimation : undefined}
           className="relative shrink-0 overflow-hidden whitespace-nowrap"
@@ -375,6 +379,9 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
           {label}
           {shimmer ? <ActivityShimmerOverlay>{label}</ActivityShimmerOverlay> : null}
         </span>
+        {!compacting && !isPreparingWorktree && activeRunTokenUsage != null ? (
+          <TurnTokenBadge summary={activeRunTokenUsage} />
+        ) : null}
         {backgroundWorktreeSetup ? (
           <BackgroundWorktreeSetupChip snapshot={backgroundWorktreeSetup} />
         ) : null}
@@ -617,6 +624,7 @@ export function LiveWorkEntryTimelineRow({
   row: Extract<TimelineRow, { kind: "work-live" }>;
 }) {
   const ctx = use(TimelineRowCtx);
+  const serverIcon = useMcpServerIcon(row.entry.toolSource?.key);
   const gt = useGT();
   const m = useMessages();
   const threadTarget = useThreadReadTarget(row.entry, ctx.activeThreadEnvironmentId);
@@ -629,6 +637,16 @@ export function LiveWorkEntryTimelineRow({
   if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
 
   const failed = workEntryDisplayIndicatesToolFailure(row.entry);
+  const isLiveCommandStep =
+    row.entry.projectedItem?.item.type !== "approval_request" &&
+    (row.entry.itemType === "command_execution" || Boolean(row.entry.command?.trim()));
+  const humanizedLiveStep =
+    row.entry.itemType !== "reasoning" &&
+    threadLabel === null &&
+    isLiveCommandStep &&
+    workLogEntryIsToolLike(row.entry)
+      ? humanizeToolActivity(row.entry, { workspaceRoot: ctx.workspaceRoot, resolve: m })
+      : null;
   const thoughtLine =
     row.thought && !row.expanded
       ? liveThoughtLine((row.thought.detail ?? "").slice(0, THOUGHT_PREVIEW_SOURCE_MAX_LENGTH))
@@ -645,7 +663,7 @@ export function LiveWorkEntryTimelineRow({
       aria-label={
         failed
           ? gt("{label}, tool call failed", {
-              label: `${thoughtLine ? `${thoughtLine} ` : ""}${threadLabel?.text ?? label}`,
+              label: `${thoughtLine ? `${thoughtLine} ` : ""}${humanizedLiveStep?.title ?? threadLabel?.text ?? label}`,
             })
           : undefined
       }
@@ -704,12 +722,27 @@ export function LiveWorkEntryTimelineRow({
               environmentId={ctx.activeThreadEnvironmentId}
               linked={false}
             />
+          ) : humanizedLiveStep ? (
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <span className="truncate font-medium">{humanizedLiveStep.title}</span>
+              {humanizedLiveStep.subtitle &&
+              humanizedLiveStep.subtitle !== humanizedLiveStep.title ? (
+                <span className="hidden truncate font-mono text-2xs text-muted-foreground sm:inline">
+                  {humanizedLiveStep.subtitle}
+                </span>
+              ) : null}
+            </span>
           ) : (
             label
           )
         }
         iconName={workEntryIconName(row.entry)}
-        toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon}
+        iconNode={
+          humanizedLiveStep && !(row.entry.toolIcon ?? row.entry.toolSource?.icon ?? serverIcon) ? (
+            <HumanizedStepIcon iconKey={humanizedLiveStep.iconKey} className="size-4" />
+          ) : undefined
+        }
+        toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon ?? serverIcon}
         failed={failed}
         active={row.active}
       />
@@ -723,11 +756,12 @@ export function WorkGroupToggleTimelineRow({
   row: Extract<TimelineRow, { kind: "work-toggle" }>;
 }) {
   const ctx = use(TimelineRowCtx);
+  const serverIcon = useMcpServerIcon(row.toolSourceKey);
   return (
     <WorkGroupHeader
       label={row.summary}
       iconName={row.toolSurface ?? toolGroupSummaryIconName(row.summaryKind)}
-      toolIcon={row.toolIcon}
+      toolIcon={row.toolIcon ?? serverIcon}
       failed={row.hasFailure}
       expanded={row.expanded}
       createdAt={row.createdAt}

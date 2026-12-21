@@ -9,6 +9,7 @@ import {
 import { AsyncResult } from "effect/reactivity";
 import * as Cause from "effect/Cause";
 import { msg } from "gt-react";
+import { useRef } from "react";
 
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { m } from "../i18n/messages";
@@ -124,7 +125,12 @@ export function useProjectPin() {
     readonly memberProjects: ReadonlyArray<ProjectGroupMember>;
     readonly pinned: boolean;
   };
-  const canPinProjectGroup = (group: PinnableGroup) =>
+  type ArchivableGroup = {
+    readonly memberProjects: ReadonlyArray<ProjectGroupMember>;
+    readonly displayName: string;
+  };
+  const archivingKeysRef = useRef(new Set<string>());
+  const canPinProjectGroup = (group: Pick<PinnableGroup, "memberProjects">) =>
     canOrganizeProjectGroup(group.memberProjects) &&
     group.memberProjects.every((member) => operableEnvironmentIds.has(member.environmentId));
   const setProjectGroupPinned = (group: PinnableGroup, pinned: boolean) => {
@@ -134,10 +140,48 @@ export function useProjectPin() {
       pinned ? m(msg("Failed to pin project")) : m(msg("Failed to unpin project")),
     );
   };
+  const setProjectGroupArchived = async (
+    group: ArchivableGroup,
+    archived: boolean,
+    options?: { readonly showUndoToast?: boolean },
+  ) => {
+    const key = group.memberProjects
+      .map((member) => `${member.environmentId}:${member.id}`)
+      .join(",");
+    if (archivingKeysRef.current.has(key)) return;
+    archivingKeysRef.current.add(key);
+    const result = await updateProjectGroup(
+      group.memberProjects,
+      { archived },
+      archived ? m(msg("Failed to archive project")) : m(msg("Failed to unarchive project")),
+    );
+    archivingKeysRef.current.delete(key);
+    if (result._tag === "Success" && archived && options?.showUndoToast) {
+      const toastId = toastManager.add({
+        type: "success",
+        title: m(msg("Archived {name}", { name: group.displayName })),
+        description: m(msg("Hidden from project pickers. Threads and files are kept.")),
+        actionProps: {
+          children: m(msg("Undo")),
+          onClick: () => {
+            toastManager.close(toastId);
+            void updateProjectGroup(
+              group.memberProjects,
+              { archived: false },
+              m(msg("Failed to unarchive project")),
+            );
+          },
+        },
+      });
+    }
+  };
   return {
     canPinProjectGroup,
     setProjectGroupPinned,
     toggleProjectGroupPin: (group: PinnableGroup) => setProjectGroupPinned(group, !group.pinned),
+    setProjectGroupArchived,
+    archiveProjectGroup: (group: ArchivableGroup) =>
+      setProjectGroupArchived(group, true, { showUndoToast: true }),
   };
 }
 

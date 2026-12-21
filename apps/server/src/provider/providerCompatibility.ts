@@ -1,3 +1,4 @@
+import { copySnapshotProvenance } from "@t3tools/provider-core/server/driver";
 import {
   ProviderSetupError,
   TrimmedNonEmptyString,
@@ -128,7 +129,7 @@ export function applyProviderCompatibility(
   fallback: ReadonlyArray<ProviderCompatibilityPolicy> | undefined,
 ): ServerProvider {
   const { compatibilityAdvisory: _previous, ...base } = snapshot;
-  if (!snapshot.enabled || !snapshot.installed) return base;
+  if (!snapshot.enabled || !snapshot.installed) return copySnapshotProvenance(snapshot, base);
   const resolve = (version: string | null) =>
     resolveProviderCompatibility(policies, snapshot.driver, version) ??
     resolveProviderCompatibility(fallback, snapshot.driver, version);
@@ -141,16 +142,19 @@ export function applyProviderCompatibility(
     updateCommand?.startsWith("brew upgrade ") &&
     (advisory?.status === "unsupported" || advisory?.status === "broken") &&
     (latestAdvisory?.status === "unsupported" || latestAdvisory?.status === "broken");
-  return advisory
-    ? {
-        ...base,
-        compatibilityAdvisory: {
-          ...advisory,
-          message: needsHomebrewRefresh
-            ? `${advisory.message} Homebrew's local package metadata may be stale. Run brew update && ${updateCommand} on this environment's host, then refresh provider status.`
-            : advisory.message,
-          ...(latestAdvisory ? { latestVersionStatus: latestAdvisory.status } : {}),
-        },
-      }
-    : base;
+  return copySnapshotProvenance(
+    snapshot,
+    advisory
+      ? {
+          ...base,
+          compatibilityAdvisory: {
+            ...advisory,
+            message: needsHomebrewRefresh
+              ? `${advisory.message} Homebrew's local package metadata may be stale. Run brew update && ${updateCommand} on this environment's host, then refresh provider status.`
+              : advisory.message,
+            ...(latestAdvisory ? { latestVersionStatus: latestAdvisory.status } : {}),
+          },
+        }
+      : base,
+  );
 }

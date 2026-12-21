@@ -119,3 +119,16 @@ export function createHighlightCacheKey(
 export function estimateHighlightedSize(html: string, cacheKey: string): number {
   return (cacheKey.length + html.length) * 2;
 }
+
+export const LONG_CODE_BLOCK_COLLAPSE_THRESHOLD_LINES = 48;
+
+export function countCodeBlockLines(code: string): number {
+  if (code.length === 0) return 0;
+  const trimmedTrailingNewline = code.replace(/(?:\r\n|\r|\n)$/, "");
+  if (trimmedTrailingNewline.length === 0) return 0;
+  return trimmedTrailingNewline.split(/\r\n|\r|\n/).length;
+}
+
+export function isCollapsibleCodeBlock(code: string, isStreaming: boolean): boolean {
+  return !isStreaming && countCodeBlockLines(code) >= LONG_CODE_BLOCK_COLLAPSE_THRESHOLD_LINES;
+}

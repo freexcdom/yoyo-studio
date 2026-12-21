@@ -1,3 +1,4 @@
+import { WORKSPACE_MISSING_ERROR_CODE } from "@t3tools/contracts";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -6,7 +7,6 @@ import {
   CommandId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   latestProviderTurnForAttempt,
-  withMessageSenderNote,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
@@ -69,7 +69,10 @@ import {
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as RoleProfileService from "../roles/RoleProfileService.ts";
+import * as WorkflowGraphService from "../workflows/WorkflowGraphService.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
@@ -80,6 +83,7 @@ import {
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import { isAutoLightenRun } from "./ThreadLighten.ts";
 import {
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
@@ -255,6 +259,7 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly willRetry?: boolean;
+    readonly distillRoleMemory?: boolean;
   }) => Effect.Effect<void, ProviderTurnStartError>;
   readonly failStartingRun: (input: {
     readonly threadId: ThreadId;
@@ -305,6 +310,10 @@ export const layer: Layer.Layer<
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const roleProfileService = yield* Effect.serviceOption(RoleProfileService.RoleProfileService);
+    const workflowGraphService = yield* Effect.serviceOption(
+      WorkflowGraphService.WorkflowGraphService,
+    );
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -544,6 +553,7 @@ export const layer: Layer.Layer<
         readonly threadId: ThreadId;
         readonly runId: RunId;
         readonly willRetry?: boolean;
+        readonly distillRoleMemory?: boolean;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
     ) {
@@ -683,6 +693,7 @@ export const layer: Layer.Layer<
           readonly title: string;
           readonly error: Error;
           readonly message?: string;
+          readonly code?: string;
         }) {
           yield* settleRunBeforeStart({
             run,
@@ -701,6 +712,7 @@ export const layer: Layer.Layer<
                 cause: failed.error,
                 message: failed.message ?? startFailureMessage(failed.error),
                 class: "provider_error",
+                code: failed.code,
               }),
             },
           });
@@ -990,11 +1002,15 @@ export const layer: Layer.Layer<
           "cause" in failure &&
           isProviderAdapterOpenSessionError(failure.cause) &&
           failure.cause.requiresSignIn === true;
-        if (input.willRetry === true && !requiresSignIn) return yield* failure;
+        const workspaceMissing = failure._tag === "ProviderWorkspaceMissingError";
+        if (input.willRetry === true && !requiresSignIn && !workspaceMissing) return yield* failure;
         yield* settleStartFailure({
           signal: "provider-session-open-failure",
           title: "Provider session failed to open",
-          error: sessionResult.failure,
+          error: failure,
+          ...(workspaceMissing
+            ? { code: WORKSPACE_MISSING_ERROR_CODE, message: failure.message }
+            : {}),
         });
         return;
       }
@@ -1017,24 +1033,24 @@ export const layer: Layer.Layer<
       });
       let effectiveHandoffs = handoffs;
       let resumeFellBack = false;
-      const messageText = withMessageSenderNote(
-        providerMessage,
-        projectComposerContextForProvider({
-          text: providerMessage.text,
-          records: providerMessage.context?.records ?? [],
-        }),
-      );
       const slashCommand = isSlashCommandMessage(providerMessage);
       const goalDriver =
         session.driver === "codex" ||
         session.driver === "claudeAgent" ||
         session.providerSession.capabilities.turns.supportsNativeGoals === true;
       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
+      const { promptText, promptAttachments, carriedSteerMessageIds } = yield* restartSteerPrompt({
+        attempt,
+        attempts: projection.attempts,
+        providerMessage,
+        manualResume,
+        supportsReceipts: session.supportsRestartSteerReceipts?.() === true,
+      }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
       const userText =
         run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)
-          ? messageText
-          : `${messageText}\n\n${outputInstructions(run.outputSchema)}`;
+          ? promptText
+          : `${promptText}\n\n${outputInstructions(run.outputSchema)}`;
       // The provider turn marks cancellation work delivered; restart continuations use their own text or resume natively.
       const noteContinuation = isRestartNoteContinuation(
         run,
@@ -1236,7 +1252,7 @@ export const layer: Layer.Layer<
               tokenCap,
               modelContextWindow,
               userText: restartNote === "" ? userText : `${restartNote}\n\n${userText}`,
-              attachments: providerMessage.attachments,
+              attachments: promptAttachments,
               providerThread: budgetProviderThread,
               nativeContextEstimate:
                 budgetProviderThread.contextUsage?.usedTokens === undefined
@@ -1902,6 +1918,63 @@ export const layer: Layer.Layer<
         legacyInputRunIds,
         budget,
       } = handoffContext;
+      const nativeThreadHasTurns =
+        nativeInputRunIds.size > 0 ||
+        (legacyInputRunIds.size > 0 &&
+          sameNativeThread &&
+          !acceptedAttempts.some((source) => source.nativeThreadId !== undefined));
+      const slashCommandMessageIds = compactionMessageIds();
+      const runsById = new Map(projection.runs.map((source) => [source.id, source]));
+      const hasPromptedPriorRun = (runIds: ReadonlySet<RunId>) => {
+        for (const priorRunId of runIds) {
+          const priorRun = runsById.get(priorRunId);
+          if (priorRun === undefined) return true;
+          if (!slashCommandMessageIds.has(priorRun.userMessageId)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      // Native slash commands (such as `/status`) cannot carry inline context, so defer
+      // role profile injection until the first prompted turn on this native thread.
+      const nativeThreadHasPromptedTurns =
+        hasPromptedPriorRun(nativeInputRunIds) ||
+        (sameNativeThread &&
+          !acceptedAttempts.some((source) => source.nativeThreadId !== undefined) &&
+          hasPromptedPriorRun(legacyInputRunIds));
+      const canInjectRoleProfile =
+        !nativeThreadHasPromptedTurns &&
+        !slashCommand &&
+        (!manualResume || unsentResumeMessage !== undefined) &&
+        Option.isSome(roleProfileService);
+      // EffectWorker runs provider-turn.start outside Orchestrator's threadLock and
+      // ServerSettings's settingsLock, so RoleProfileService's per-thread file lock never nests.
+      if (canInjectRoleProfile && input.distillRoleMemory === true && isAutoLightenRun(run)) {
+        yield* roleProfileService.value
+          .distillMemory({ threadId: projection.thread.id }, { requireExistingProfile: true })
+          .pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("auto-lighten role memory distillation skipped", {
+                threadId: projection.thread.id,
+                runId: run.id,
+                cause,
+              }),
+            ),
+          );
+      }
+      const roleProfileContext = canInjectRoleProfile
+        ? yield* roleProfileService.value.buildFreshSessionContextBlock(projection.thread.id)
+        : "";
+      const canInjectWorkflowSummary =
+        !nativeThreadHasPromptedTurns &&
+        !slashCommand &&
+        (!manualResume || unsentResumeMessage !== undefined) &&
+        Option.isSome(workflowGraphService);
+      const workflowSummaryContext = canInjectWorkflowSummary
+        ? yield* workflowGraphService.value.buildFreshSessionWorkflowSummary(
+            projection.thread.projectId,
+          )
+        : "";
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
       const carriesPendingContext =
         effectiveHandoffs.length > 0 ||
@@ -1909,7 +1982,9 @@ export const layer: Layer.Layer<
         retryHandoff.attachments.length > 0 ||
         sideChatHandoff !== undefined ||
         restartNote !== "" ||
-        noteContinuation;
+        noteContinuation ||
+        roleProfileContext !== "" ||
+        workflowSummaryContext !== "";
       // Pending context turns the resume into a prompted turn, which needs no native resume.
       if (
         manualResume &&
@@ -2135,7 +2210,15 @@ export const layer: Layer.Layer<
             ),
             ...(sideChatContext === "" || sideChatHandoff === undefined ? [] : [sideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, restartNote]
+          const roleContext = compact || slashCommand ? "" : roleProfileContext;
+          const workflowContext = compact || slashCommand ? "" : workflowSummaryContext;
+          const context = [
+            roleContext,
+            workflowContext,
+            delivery.context,
+            sideChatContext,
+            restartNote,
+          ]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -2268,11 +2351,7 @@ export const layer: Layer.Layer<
               .map((turn) => turn.ordinal),
           ) + 1,
         resume: manualResume && unsentResumeMessage === undefined,
-        nativeThreadHasTurns:
-          nativeInputRunIds.size > 0 ||
-          (legacyInputRunIds.size > 0 &&
-            sameNativeThread &&
-            !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
+        nativeThreadHasTurns,
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
@@ -2289,7 +2368,8 @@ export const layer: Layer.Layer<
         message: {
           messageId: message.id,
           text: userText,
-          attachments: providerMessage.attachments,
+          attachments: promptAttachments,
+          ...(carriedSteerMessageIds.length === 0 ? {} : { carriedSteerMessageIds }),
           createdBy: message.createdBy,
           creationSource: message.creationSource,
           ...(message.scheduledTaskId === undefined

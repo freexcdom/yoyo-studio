@@ -2,6 +2,7 @@ import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { normalizeTerminalOutput, TERMINAL_OUTPUT_TAIL_CHARS } from "./terminalOutput.ts";
 
 type CommandExecutionItem = Extract<OrchestrationV2TurnItem, { type: "command_execution" }>;
 
@@ -32,4 +33,24 @@ export function commandItemOutput(item: CommandExecutionItem): string | undefine
   const out = parsed.value.stdout.trim().length > 0 ? parsed.value.stdout : "";
   const err = parsed.value.stderr.trim().length > 0 ? parsed.value.stderr : "";
   return out.length > 0 && err.length > 0 && !out.endsWith("\n") ? `${out}\n${err}` : out + err;
+}
+
+/** Normalizes the source needed for a replacement frame without walking an entire command log. */
+export function commandOutputTail(output: string | undefined): {
+  readonly text: string;
+  readonly truncated: boolean;
+} {
+  if (output === undefined) return { text: "", truncated: false };
+  const maxSourceChars = TERMINAL_OUTPUT_TAIL_CHARS * 4;
+  let source = output;
+  if (output.length > maxSourceChars) {
+    source = output.slice(-maxSourceChars);
+    const newline = source.indexOf("\n");
+    if (newline !== -1 && newline + 1 < source.length) source = source.slice(newline + 1);
+  }
+  const normalized = normalizeTerminalOutput(source);
+  return {
+    text: normalized.text,
+    truncated: normalized.truncated || source.length !== output.length,
+  };
 }

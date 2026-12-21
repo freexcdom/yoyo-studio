@@ -2,19 +2,45 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
-import { AuthOrchestrationOperateScope, AuthSourceControlWriteScope } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthSourceControlWriteScope,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { act, render } from "../../test/render";
 import { CommandPalette } from "./CommandPalette";
 import { openCommandPalette } from "../commandPaletteBus";
+import {
+  createProjectDepartment,
+  getProjectDepartmentsSnapshot,
+  resetProjectDepartmentsForTests,
+} from "../state/departments/storage";
+import { filesystemEnvironment } from "../state/filesystem";
+import { projectEnvironment } from "../state/projects";
 import { primaryServerKeybindingsAtom } from "../state/server";
+import { openThreadWorkspaceDialog } from "../state/threadWorkspace";
+import { toastManager } from "./ui/toast";
 
 const scopes = vi.hoisted(() => ({
   denied: undefined as string | undefined,
   sourceControl: undefined as unknown,
+  hasRemote: false,
+  threadShell: undefined as { readonly projectId: ProjectId } | undefined,
+  browse: vi.fn().mockResolvedValue({ _tag: "Success", value: { entries: [] } }),
+  moveWorkspace: vi.fn().mockResolvedValue({ _tag: "Success" }),
+  addProject: vi.fn().mockResolvedValue({ _tag: "Success", value: { projectId: "project-added" } }),
 }));
 const setup = (deniedScope?: string, sourceControl?: unknown) => {
   scopes.denied = deniedScope;
   scopes.sourceControl = sourceControl;
+  scopes.hasRemote = false;
+  scopes.threadShell = undefined;
+  scopes.browse.mockClear();
+  scopes.moveWorkspace.mockReset().mockResolvedValue({ _tag: "Success" });
+  scopes.addProject.mockClear();
 };
 const githubAvailable = {
   versionControlSystems: [],
@@ -69,11 +95,16 @@ vi.mock("../hooks/useOpenPanelPullRequestUrl", () => ({ useOpenPanelPullRequestU
 vi.mock("../connection/useDesktopLocalBootstraps", () => ({ useDesktopLocalBootstraps: () => [] }));
 vi.mock("../state/use-atom-command", () => ({
   // The add-project destination step starts a clone and follows its project id.
-  useAtomCommand: () => async () => ({ _tag: "Success", value: { projectId: "project-cloned" } }),
+  useAtomCommand: (command: unknown) =>
+    command === projectEnvironment.create
+      ? scopes.addProject
+      : command === projectEnvironment.moveThreadWorkspace
+        ? scopes.moveWorkspace
+        : async () => ({ _tag: "Success", value: { projectId: "project-cloned" } }),
 }));
 vi.mock("../state/use-atom-query-runner", () => ({
   // Doubles as the add-project folder scan, which finds nothing to track.
-  useAtomQueryRunner: () => async () => ({ _tag: "Success", value: { folders: [] } }),
+  useAtomQueryRunner: () => scopes.browse,
 }));
 vi.mock("../state/environments", async (original) => ({
   ...(await original<typeof import("../state/environments")>()),
@@ -90,6 +121,20 @@ vi.mock("../state/environments", async (original) => ({
           newProjectsRoot: "/workspace/",
         },
       },
+      ...(scopes.hasRemote
+        ? [
+            {
+              environmentId: "remote",
+              label: "Build machine",
+              connection: { phase: "connected" },
+              entry: { target: { _tag: "BearerConnectionTarget", connectionId: "saved:remote" } },
+              serverConfig: {
+                environment: { platform: { os: "linux" }, capabilities: {} },
+                settings: { addProjectBaseDirectory: "/remote/" },
+              },
+            },
+          ]
+        : []),
     ],
   }),
   usePrimaryEnvironmentId: () => "local",
@@ -97,6 +142,7 @@ vi.mock("../state/environments", async (original) => ({
 }));
 vi.mock("../state/entities", async (original) => ({
   ...(await original<typeof import("../state/entities")>()),
+  readThreadShell: () => scopes.threadShell,
   useProjects: () => [],
   useThreadShells: () => [],
   useVisibleThreadShells: () => [],
@@ -125,11 +171,117 @@ vi.mock("../state/filesystem", async (original) => ({
 }));
 vi.mock("../state/query", async (original) => ({
   ...(await original<typeof import("../state/query")>()),
-  useEnvironmentQuery: () => ({ data: scopes.sourceControl, isLoading: false }),
+  useEnvironmentQuery: (atom: unknown) => {
+    const remoteBrowse = (partialPath: string) =>
+      filesystemEnvironment.browse({
+        environmentId: EnvironmentId.make("remote"),
+        input: { partialPath },
+      });
+    const data =
+      scopes.hasRemote && atom === remoteBrowse("/remote/")
+        ? { parentPath: "/remote", entries: [{ name: "app", fullPath: "/remote/app" }] }
+        : scopes.hasRemote && atom === remoteBrowse("/remote/app/")
+          ? { parentPath: "/remote/app", entries: [] }
+          : scopes.sourceControl;
+    return { data, isLoading: false };
+  },
 }));
 vi.mock("./settings/useAvailableSettingsSearchItems", () => ({
   useAvailableSettingsSearchItems: () => [],
 }));
+
+it("browses and updates the project on the thread's remote machine", async () => {
+  setup();
+  scopes.hasRemote = true;
+  const thread = scopeThreadRef(EnvironmentId.make("remote"), ThreadId.make("thread-to-repair"));
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await act(() => openThreadWorkspaceDialog(thread, "project-directory"));
+  const input = page.getByRole("combobox");
+  await expect.element(input).toHaveValue("/remote/");
+  await expect.element(page.getByRole("button", { name: /^Use folder/ })).toBeEnabled();
+  await page.getByText("app", { exact: true }).click();
+  await expect.element(input).toHaveValue("/remote/app/");
+  expect(scopes.browse).toHaveBeenCalledWith({
+    environmentId: thread.environmentId,
+    input: { partialPath: "/remote/app/" },
+  });
+  await userEvent.keyboard("{Enter}");
+  await expect.element(input).not.toBeInTheDocument();
+  expect(scopes.moveWorkspace).toHaveBeenCalledExactlyOnceWith({
+    environmentId: thread.environmentId,
+    input: {
+      threadId: thread.threadId,
+      target: { type: "project-directory", path: "/remote/app" },
+    },
+  });
+  expect(scopes.addProject).not.toHaveBeenCalled();
+});
+
+it("unbinds old project department when directory move targets another registered project and preserves it on same-project moves", async () => {
+  setup();
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => resetProjectDepartmentsForTests());
+  using toastSpy = vi.spyOn(toastManager, "add");
+
+  scopes.hasRemote = true;
+  const projectA = ProjectId.make("project-a");
+  const projectB = ProjectId.make("project-b");
+  const thread = scopeThreadRef(EnvironmentId.make("remote"), ThreadId.make("thread-dir-move"));
+  const threadKey = scopedThreadKey(thread);
+  const siblingKey = `${thread.environmentId}:sibling-thread`;
+  scopes.threadShell = { projectId: projectA };
+
+  const created = await createProjectDepartment({
+    projectKey: `${thread.environmentId}:${projectA}`,
+    name: "研发部",
+    threadKeys: [threadKey, siblingKey],
+  });
+  expect(created.ok).toBe(true);
+
+  // First: directory move returns the same projectId -> department binding is preserved.
+  scopes.moveWorkspace.mockResolvedValueOnce({
+    _tag: "Success",
+    value: { projectId: projectA, cwd: "/remote/app" },
+  });
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await act(() => openThreadWorkspaceDialog(thread, "directory"));
+  const input = page.getByRole("combobox");
+  await expect.element(input).toHaveValue("/remote/");
+  await page.getByText("app", { exact: true }).click();
+  await expect.element(input).toHaveValue("/remote/app/");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(input).not.toBeInTheDocument();
+  expect(getProjectDepartmentsSnapshot()[0]?.threadKeys).toEqual([threadKey, siblingKey]);
+
+  // Second: directory move selects registered Project B root (with a server warning) -> unbinds old Project A department and surfaces warning toast.
+  const warningText =
+    "The thread moved to the new workspace, but its scheduled tasks could not be updated.";
+  scopes.moveWorkspace.mockResolvedValueOnce({
+    _tag: "Success",
+    value: { projectId: projectB, cwd: "/remote/app", warning: warningText },
+  });
+  await act(() => openThreadWorkspaceDialog(thread, "directory"));
+  await expect.element(input).toHaveValue("/remote/");
+  await page.getByText("app", { exact: true }).click();
+  await expect.element(input).toHaveValue("/remote/app/");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(input).not.toBeInTheDocument();
+  expect(scopes.moveWorkspace).toHaveBeenLastCalledWith({
+    environmentId: thread.environmentId,
+    input: {
+      threadId: thread.threadId,
+      target: { type: "directory", path: "/remote/app" },
+    },
+  });
+  expect(getProjectDepartmentsSnapshot()[0]?.threadKeys).toEqual([siblingKey]);
+  expect(toastSpy).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      type: "warning",
+      title: "Thread moved with a warning",
+      description: warningText,
+    }),
+  );
+});
 
 // The real palette and Base UI input must agree that confirming composition is typing.
 describe.each(["repository", "folder", "destination"] as const)("add-project %s", (step) => {

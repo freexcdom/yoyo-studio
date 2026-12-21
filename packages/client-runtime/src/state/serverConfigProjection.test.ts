@@ -78,6 +78,247 @@ describe("applyServerConfigProjection settingsUpdated", () => {
     } as ServerConfigStreamEvent);
     expect(Option.getOrThrow(next).config).toBe(Option.getOrThrow(current).config);
   });
+
+  it("ignores an older settingsUpdated from the same bootId that would regress usageAccessRevocationGeneration, while accepting a new bootId after server restart", () => {
+    const deniedSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        antigravity: {
+          driver: "antigravity",
+          enabled: true,
+          usageAccess: "denied",
+          config: {},
+        },
+      },
+    };
+    const allowedSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        antigravity: {
+          driver: "antigravity",
+          enabled: true,
+          usageAccess: "allowed",
+          config: {},
+        },
+      },
+    };
+    const current = Option.some({
+      config: {
+        settings: deniedSettings,
+        usageAccessRevocationBootId: "boot-1",
+        usageAccessRevocationGeneration: 1,
+      } as unknown as ServerConfig,
+      latestEvent: {} as ServerConfigStreamEvent,
+      source: "live" as const,
+    });
+
+    // Older gen=0 from the same bootId must be ignored so the projection never regresses to allowed.
+    const afterStale = applyServerConfigProjection(current, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: {
+        settings: allowedSettings,
+        usageAccessRevocationBootId: "boot-1",
+        usageAccessRevocationGeneration: 0,
+      },
+    } as unknown as ServerConfigStreamEvent);
+    const staleConfig = Option.getOrThrow(afterStale).config;
+    expect(staleConfig).toBe(Option.getOrThrow(current).config);
+    expect(staleConfig.usageAccessRevocationGeneration).toBe(1);
+    expect(staleConfig.settings.providerInstances?.["antigravity" as never]?.usageAccess).toBe(
+      "denied",
+    );
+
+    // A new bootId (server restart) resets the generation namespace and is accepted.
+    const afterRestart = applyServerConfigProjection(afterStale, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: {
+        settings: allowedSettings,
+        usageAccessRevocationBootId: "boot-2",
+        usageAccessRevocationGeneration: 0,
+      },
+    } as unknown as ServerConfigStreamEvent);
+    const restartedConfig = Option.getOrThrow(afterRestart).config;
+    expect(restartedConfig.usageAccessRevocationBootId).toBe("boot-2");
+    expect(restartedConfig.usageAccessRevocationGeneration).toBe(0);
+    expect(restartedConfig.settings.providerInstances?.["antigravity" as never]?.usageAccess).toBe(
+      "allowed",
+    );
+  });
+
+  it("ignores older or equal settingsRevision from the same bootId even at the same revocation generation, while applying strictly newer revisions", () => {
+    const deniedSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        antigravity: {
+          driver: "antigravity",
+          enabled: true,
+          usageAccess: "denied",
+          config: {},
+        },
+      },
+    };
+    const allowedSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        antigravity: {
+          driver: "antigravity",
+          enabled: true,
+          usageAccess: "allowed",
+          config: {},
+        },
+      },
+    };
+    const nextAllowedSettings = {
+      ...allowedSettings,
+      defaultAutoPull: true,
+    };
+    const current = Option.some({
+      config: {
+        settings: allowedSettings,
+        usageAccessRevocationBootId: "boot-1",
+        usageAccessRevocationGeneration: 1,
+        settingsRevision: 2,
+      } as unknown as ServerConfig,
+      latestEvent: {} as ServerConfigStreamEvent,
+      source: "live" as const,
+    });
+
+    // Earlier same-generation denied event (rev=1 <= rev=2) must NOT overwrite the newer allowed snapshot.
+    const afterEarlierSameGen = applyServerConfigProjection(current, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: {
+        settings: deniedSettings,
+        usageAccessRevocationBootId: "boot-1",
+        usageAccessRevocationGeneration: 1,
+        settingsRevision: 1,
+      },
+    } as unknown as ServerConfigStreamEvent);
+    expect(Option.getOrThrow(afterEarlierSameGen).config).toBe(Option.getOrThrow(current).config);
+    expect(Option.getOrThrow(afterEarlierSameGen).config.settingsRevision).toBe(2);
+    expect(
+      Option.getOrThrow(afterEarlierSameGen).config.settings.providerInstances?.[
+        "antigravity" as never
+      ]?.usageAccess,
+    ).toBe("allowed");
+
+    // Duplicate same-revision event (rev=2 <= rev=2) is also ignored.
+    const afterEqualRev = applyServerConfigProjection(afterEarlierSameGen, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: {
+        settings: deniedSettings,
+        usageAccessRevocationBootId: "boot-1",
+        usageAccessRevocationGeneration: 1,
+        settingsRevision: 2,
+      },
+    } as unknown as ServerConfigStreamEvent);
+    expect(Option.getOrThrow(afterEqualRev).config).toBe(Option.getOrThrow(current).config);
+
+    // Strictly newer revision at the same generation (rev=3 > rev=2) applies cleanly.
+    const afterNewerRev = applyServerConfigProjection(afterEqualRev, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: {
+        settings: nextAllowedSettings,
+        usageAccessRevocationBootId: "boot-1",
+        usageAccessRevocationGeneration: 1,
+        settingsRevision: 3,
+      },
+    } as unknown as ServerConfigStreamEvent);
+    const updatedConfig = Option.getOrThrow(afterNewerRev).config;
+    expect(updatedConfig.settingsRevision).toBe(3);
+    expect(updatedConfig.usageAccessRevocationGeneration).toBe(1);
+    expect(updatedConfig.settings.defaultAutoPull).toBe(true);
+    expect(updatedConfig.settings.providerInstances?.["antigravity" as never]?.usageAccess).toBe(
+      "allowed",
+    );
+  });
+
+  it("preserves newer settings and settingsRevision when a same-bootId snapshot carries older settingsRevision, while adopting discovery fields and accepting new bootId", () => {
+    const newerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      defaultAutoPull: true,
+      providerInstances: {
+        antigravity: {
+          driver: "antigravity",
+          enabled: true,
+          usageAccess: "allowed",
+          config: {},
+        },
+      },
+    };
+    const olderSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      defaultAutoPull: false,
+      providerInstances: {
+        antigravity: {
+          driver: "antigravity",
+          enabled: true,
+          usageAccess: "denied",
+          config: {},
+        },
+      },
+    };
+    const current = Option.some({
+      config: {
+        availableEditors: [],
+        providers: [],
+        settings: newerSettings,
+        usageAccessRevocationBootId: "boot-1",
+        usageAccessRevocationGeneration: 1,
+        settingsRevision: 3,
+      } as unknown as ServerConfig,
+      latestEvent: {} as ServerConfigStreamEvent,
+      source: "live" as const,
+    });
+
+    // Late discovery snapshot on the same bootId carrying rev=2 must update availableEditors
+    // without regressing settings, settingsRevision=3, or usageAccessRevocationGeneration=1.
+    const afterLateSnapshot = applyServerConfigProjection(current, {
+      version: 1,
+      type: "snapshot",
+      config: {
+        availableEditors: ["vscode"],
+        providers: [],
+        settings: olderSettings,
+        usageAccessRevocationBootId: "boot-1",
+        usageAccessRevocationGeneration: 1,
+        settingsRevision: 2,
+      },
+    } as unknown as ServerConfigStreamEvent);
+    const mergedConfig = Option.getOrThrow(afterLateSnapshot).config;
+    expect(mergedConfig.availableEditors).toEqual(["vscode"]);
+    expect(mergedConfig.settings.defaultAutoPull).toBe(true);
+    expect(mergedConfig.settings.providerInstances?.["antigravity" as never]?.usageAccess).toBe(
+      "allowed",
+    );
+    expect(mergedConfig.settingsRevision).toBe(3);
+    expect(mergedConfig.usageAccessRevocationGeneration).toBe(1);
+    expect(mergedConfig.usageAccessRevocationBootId).toBe("boot-1");
+
+    // A snapshot from a new bootId (server restart) resets the revision namespace and is accepted.
+    const afterRestartSnapshot = applyServerConfigProjection(afterLateSnapshot, {
+      version: 1,
+      type: "snapshot",
+      config: {
+        availableEditors: ["cursor"],
+        providers: [],
+        settings: olderSettings,
+        usageAccessRevocationBootId: "boot-2",
+        usageAccessRevocationGeneration: 0,
+        settingsRevision: 0,
+      },
+    } as unknown as ServerConfigStreamEvent);
+    const restartedConfig = Option.getOrThrow(afterRestartSnapshot).config;
+    expect(restartedConfig.availableEditors).toEqual(["cursor"]);
+    expect(restartedConfig.settings.defaultAutoPull).toBe(false);
+    expect(restartedConfig.settingsRevision).toBe(0);
+    expect(restartedConfig.usageAccessRevocationGeneration).toBe(0);
+    expect(restartedConfig.usageAccessRevocationBootId).toBe("boot-2");
+  });
 });
 
 describe("applyServerConfigProjection provider catalogs", () => {

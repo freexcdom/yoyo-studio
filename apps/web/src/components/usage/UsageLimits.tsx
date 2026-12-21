@@ -3,6 +3,7 @@ import {
   type EnvironmentId,
   type ProviderConsumeResetCreditOutcome,
   ProviderConsumeResetCreditInput,
+  ProviderInstanceId,
   ServerProvider,
   ServerProviderResetCredits,
   ServerProviderUsageWindow,
@@ -14,6 +15,7 @@ import {
   type LimitPace,
   paceOf,
   paceRemainingPercent,
+  providersWithLimits,
   remainingPercent,
   type ResetCreditChoice,
 } from "@t3tools/shared/usageLimits";
@@ -39,6 +41,8 @@ import {
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { AntigravityUsageCard } from "./AntigravityUsageCard";
+import { CodexBoostCard, shouldShowCodexBoostControl } from "./CodexBoostControls";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
 import { formatResetsIn, resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
 import { PROVIDER_PRESENTATION } from "./usageProviders";
@@ -388,6 +392,39 @@ export function ResetCredits({
   );
 }
 
+const DEFAULT_ANTIGRAVITY_INSTANCE_ID = ProviderInstanceId.make("antigravity");
+
+// Resolves the single Antigravity instance shared by deduplication and AntigravityUsageCard's
+// manual quota RPC so display order vs. server config order can never diverge.
+export function resolveAntigravityTargetInstance(
+  providers: ReadonlyArray<ServerProvider>,
+  requestedInstanceId: ProviderInstanceId | null = null,
+): ServerProvider | undefined {
+  const antigravityProviders = providers.filter((provider) => provider.driver === "antigravity");
+  if (requestedInstanceId !== null) {
+    return antigravityProviders.find(
+      (provider) => provider.instanceId === requestedInstanceId && provider.enabled,
+    );
+  }
+  return (
+    antigravityProviders.find(
+      (provider) => provider.instanceId === DEFAULT_ANTIGRAVITY_INSTANCE_ID && provider.enabled,
+    ) ?? antigravityProviders.find((provider) => provider.enabled)
+  );
+}
+
+export function hasNativeOfficialLimitsForProvider(provider: ServerProvider | undefined): boolean {
+  if (provider === undefined) {
+    return false;
+  }
+  const liveProvider = providersWithLimits([provider])[0];
+  return (
+    liveProvider?.usageLimits !== undefined &&
+    liveProvider.usageLimits.unavailable === undefined &&
+    liveProvider.usageLimits.windows.length > 0
+  );
+}
+
 /** Advance now only on explicit refresh to avoid page repaints from ticking. */
 export function UsageLimitsSection({
   selectedEnvironmentIds,
@@ -428,5 +465,77 @@ export function UsageLimitsSection({
       ];
     }),
   );
-  return <UsageLimitsPooled presentations={selected} now={now} />;
+  const antigravityEnvironments = hiddenProviders.has("antigravity")
+    ? []
+    : [...presentations].flatMap(([id, presentation]) => {
+        if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
+        const providers = presentation.serverConfig?.providers ?? [];
+        const hasConfiguredAntigravity = providers.some(
+          (provider) =>
+            provider.driver === "antigravity" && (provider.enabled || provider.installed),
+        );
+        const hasAnyAntigravityEntry = providers.some(
+          (provider) => provider.driver === "antigravity",
+        );
+        if (!hasConfiguredAntigravity && !hasAnyAntigravityEntry) return [];
+        const targetProvider = resolveAntigravityTargetInstance(providers);
+        const hasNativeOfficialLimits = hasNativeOfficialLimitsForProvider(targetProvider);
+        return [
+          {
+            environmentId: id,
+            label: presentation.entry.target.label,
+            configured: hasConfiguredAntigravity,
+            targetInstanceId: targetProvider?.instanceId ?? null,
+            hasNativeOfficialLimits,
+          },
+        ];
+      });
+  const hasConfiguredAntigravity = antigravityEnvironments.some(
+    (environment) => environment.configured,
+  );
+  const codexBoostEnvironments = [...presentations].flatMap(([id, presentation]) => {
+    if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
+    const config = presentation.serverConfig;
+    if (config === null) return [];
+    const boostMode = config.settings?.codexBoostMode;
+    if (!boostMode?.enabled && hiddenProviders.has("codex")) return [];
+    if (!shouldShowCodexBoostControl(config.providers, boostMode)) return [];
+    return [
+      {
+        environmentId: id,
+        label: presentation.entry.target.label,
+        providers: config.providers,
+      },
+    ];
+  });
+  const showEnvironmentLabel = selected.size > 1;
+  return (
+    <div className="flex flex-col gap-8">
+      {codexBoostEnvironments.map((environment) => (
+        <CodexBoostCard
+          key={environment.environmentId}
+          environmentId={environment.environmentId}
+          environmentLabel={showEnvironmentLabel ? environment.label : undefined}
+          providers={environment.providers}
+          now={now}
+        />
+      ))}
+      {antigravityEnvironments.map((environment) => (
+        <AntigravityUsageCard
+          key={environment.environmentId}
+          environmentId={environment.environmentId}
+          environmentLabel={showEnvironmentLabel ? environment.label : undefined}
+          officialQuotaInstanceId={environment.targetInstanceId}
+          now={now}
+          hideWhenEmpty={!environment.configured}
+          hasNativeOfficialLimits={environment.hasNativeOfficialLimits}
+        />
+      ))}
+      <UsageLimitsPooled
+        presentations={selected}
+        now={now}
+        suppressEmptyNotice={hasConfiguredAntigravity || codexBoostEnvironments.length > 0}
+      />
+    </div>
+  );
 }

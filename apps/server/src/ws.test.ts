@@ -11,15 +11,20 @@ import {
   type AuthEnvironmentScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
+  AuthSettingsWriteScope,
   type WorkflowRun,
   type WorkflowStep,
   AuthSessionId,
   AuthSourceControlWriteScope,
+  DEFAULT_SERVER_SETTINGS,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  ORCHESTRATION_V2_WS_METHODS,
   EnvironmentId,
   EventId,
   GitManagerError,
+  TaskFolderError,
   VcsProcessSpawnError,
   MessageId,
   ProjectId,
@@ -43,10 +48,19 @@ import {
   type ServerConfig,
   type ServerConfigStreamEvent,
   type ServerProvider,
+  UsageLimitSourceId,
+  type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { SOCKET_FRAME_PARTS_QUERY_PARAM } from "@t3tools/shared/socketFrameParts";
 import * as Deferred from "effect/Deferred";
-import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import {
+  type AnyProviderDriver,
+  type ProviderInstance,
+} from "@t3tools/provider-core/server/driver";
+import { ProviderDriverError } from "./provider/Errors.ts";
+import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -57,6 +71,8 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { Headers, HttpRouter, HttpServer } from "effect/http";
@@ -96,12 +112,15 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
-import * as ScratchThreadPromotion from "./project/ScratchThreadPromotion.ts";
+import * as ThreadWorkspaceService from "./project/ThreadWorkspaceService.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
+import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
+import * as WorkspaceOrganization from "./workspaceOrganization.ts";
 import * as McpSignIn from "./mcpApps/McpSignIn.ts";
 import * as ModelManifest from "./provider/ModelManifest.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as OtlpEndpointCheck from "./observability/OtlpEndpointCheck.ts";
+import * as ThoughtTranslationService from "./thoughtTranslation/ThoughtTranslationService.ts";
 import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
@@ -117,6 +136,8 @@ import * as ProjectSetupScriptRunner from "./project/ProjectSetupScriptRunner.ts
 import * as ProviderAuthService from "./provider/ProviderAuthService.ts";
 import * as AcpRegistrySessions from "./provider/AcpRegistrySessions.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
+import * as ProviderInstanceRegistryHydration from "./provider/ProviderInstanceRegistryHydration.ts";
+import * as ProviderInstanceRegistryMutator from "./provider/ProviderInstanceRegistryMutator.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
@@ -153,6 +174,12 @@ import * as TerminalManager from "./terminal/Manager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
+import * as AgentRulesService from "./rules/AgentRulesService.ts";
+import * as AgentSkillsService from "./skills/AgentSkillsService.ts";
+import * as RoleProfileService from "./roles/RoleProfileService.ts";
+import * as WorkflowGraphService from "./workflows/WorkflowGraphService.ts";
+import * as ThreadLightenService from "./orchestration-v2/ThreadLightenService.ts";
+import * as AntigravityQuotaService from "./usage/AntigravityQuotaService.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
@@ -841,7 +868,10 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(AgentSessionImporter.AgentSessionImporter)({}),
   Layer.mock(AgentSessionScanner.AgentSessionScanner)({}),
   Layer.mock(AnalyticsService.AnalyticsService)({}),
-  Layer.mock(AntigravityInstallation.AntigravityInstallation)({ managedDirectory: "/unused" }),
+  Layer.mock(AntigravityInstallation.AntigravityInstallation)({
+    managedDirectory: "/unused",
+    supported: true,
+  }),
   Layer.mock(BackgroundPolicy.BackgroundPolicy)({}),
   Layer.mock(CheckpointDiffQuery.CheckpointDiffQuery)({}),
   Layer.mock(NativeChildWorkQuery.NativeChildWorkQuery)({}),
@@ -854,10 +884,13 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(HostResources.HostResources)({}),
   Layer.mock(McpAppRequests.McpAppRequests)({}),
   Layer.mock(McpSignIn.McpSignIn)({}),
+  Layer.mock(AgentMcpServers.AgentMcpServers)({}),
+  Layer.mock(WorkspaceOrganization.WorkspaceOrganizationService)({}),
   Layer.mock(ModelManifest.ModelManifest)({}),
   Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({}),
   Layer.mock(Orchestrator.OrchestratorV2)({}),
   Layer.mock(OtlpEndpointCheck.OtlpEndpointCheck)({}),
+  Layer.mock(ThoughtTranslationService.ThoughtTranslationService)({}),
   Layer.mock(PairingGrantStore.PairingGrantStore)({}),
   Layer.mock(PeerLinks.PeerLinks)({}),
   Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
@@ -908,6 +941,12 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
   Layer.mock(ThreadManagement.ThreadManagementService)({}),
   Layer.mock(ThreadSearch.ThreadSearch)({}),
+  Layer.mock(AntigravityQuotaService.AntigravityQuotaService)({}),
+  Layer.mock(AgentRulesService.AgentRulesService)({}),
+  Layer.mock(AgentSkillsService.AgentSkillsService)({}),
+  Layer.mock(RoleProfileService.RoleProfileService)({}),
+  Layer.mock(WorkflowGraphService.WorkflowGraphService)({}),
+  Layer.mock(ThreadLightenService.ThreadLightenService)({}),
   Layer.mock(UsageService.UsageService)({}),
   Layer.mock(VcsProvisioningService.VcsProvisioningService)({}),
   Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
@@ -970,7 +1009,7 @@ it.live.each([
         Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
           namedProjectsRoot: process.cwd(),
         }),
-        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
         Layer.mock(ProviderRegistry.ProviderRegistry)({}),
         Layer.mock(UsageLimitSources.UsageLimitSources)({}),
         Layer.mock(ExternalLauncher.ExternalLauncher)({}),
@@ -1113,7 +1152,7 @@ it.effect.each([
           scratchRoot: Effect.succeedNone,
           namedProjectsRoot: process.cwd(),
         }),
-        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
         Layer.mock(ServerEnvironment.ServerEnvironment)({
           getDescriptor: Effect.succeed({
             environmentId: EnvironmentId.make("config-test"),
@@ -1169,7 +1208,7 @@ it.effect.each([
             yield* ServerBrowser.ServerBrowser,
             () => Effect.void,
             { secretReferences: true },
-          ).pipe(Layer.provide(configRpcServices)),
+          ).pipe(Layer.merge(RpcAuthorization.layer([])), Layer.provide(configRpcServices)),
         ),
       );
       const requestId = RpcMessage.RequestId("config");
@@ -1285,6 +1324,2551 @@ it.effect.each([
     ),
 );
 
+it.effect(
+  "propagates monotonic usageAccessRevocationGeneration on subscribeServerConfig snapshots, settingsUpdated events, and serverGetConfig",
+  () =>
+    Effect.gen(function* () {
+      const agyId = ProviderInstanceId.make("antigravity");
+      const agyKind = ProviderDriverKind.make("antigravity");
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () => Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+          streamChanges: Stream.never,
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("revgen-test"),
+            label: "Revgen test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "revgen-test-session",
+            }),
+        }),
+      );
+      const getConfigResponses = yield* Queue.unbounded<ServerConfig>();
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : response._tag === "Exit" && Exit.isSuccess(response.exit)
+              ? Queue.offer(getConfigResponses, response.exit.value as ServerConfig).pipe(
+                  Effect.asVoid,
+                )
+              : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("revgen-test"),
+              subject: "revgen-test",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+            Layer.provide(configRpcServices),
+          ),
+        ),
+      );
+
+      const subId = RpcMessage.RequestId("revgen-sub");
+      const ack = server.write(0, { _tag: "Ack", requestId: subId });
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+
+      const initialSnapshot = yield* Queue.take(responses);
+      assert.equal(initialSnapshot.type, "snapshot");
+      if (initialSnapshot.type !== "snapshot") return yield* Effect.die("Missing snapshot");
+      assert.equal(initialSnapshot.config.usageAccessRevocationGeneration, 0);
+      assert.equal(
+        initialSnapshot.config.usageAccessRevocationBootId,
+        settings.usageAccessRevocationBootId,
+      );
+      assert.ok(
+        typeof initialSnapshot.config.usageAccessRevocationBootId === "string" &&
+          initialSnapshot.config.usageAccessRevocationBootId.length > 0,
+      );
+      yield* ack;
+
+      // Revoke usageAccess -> settingsUpdated carries usageAccessRevocationGeneration === 1.
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "denied",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+      const revokedEvent = yield* Queue.take(responses);
+      assert.equal(revokedEvent.type, "settingsUpdated");
+      if (revokedEvent.type !== "settingsUpdated") {
+        return yield* Effect.die("Expected settingsUpdated");
+      }
+      assert.equal(revokedEvent.payload.usageAccessRevocationGeneration, 1);
+      assert.equal(
+        revokedEvent.payload.usageAccessRevocationBootId,
+        settings.usageAccessRevocationBootId,
+      );
+      yield* ack;
+
+      // Re-grant usageAccess -> settingsUpdated preserves monotonic generation === 1.
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+      const regrantedEvent = yield* Queue.take(responses);
+      assert.equal(regrantedEvent.type, "settingsUpdated");
+      if (regrantedEvent.type !== "settingsUpdated") {
+        return yield* Effect.die("Expected settingsUpdated");
+      }
+      assert.equal(regrantedEvent.payload.usageAccessRevocationGeneration, 1);
+      assert.equal(
+        regrantedEvent.payload.usageAccessRevocationBootId,
+        settings.usageAccessRevocationBootId,
+      );
+      yield* ack;
+
+      // Unary serverGetConfig also carries usageAccessRevocationGeneration === 1.
+      yield* server.write(0, {
+        _tag: "Request",
+        id: RpcMessage.RequestId("revgen-get"),
+        tag: WS_METHODS.serverGetConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      const fetchedConfig = yield* Queue.take(getConfigResponses);
+      assert.equal(fetchedConfig.usageAccessRevocationGeneration, 1);
+      assert.equal(fetchedConfig.usageAccessRevocationBootId, settings.usageAccessRevocationBootId);
+
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "re-sanitizes providers at loadServerConfig completion and when subscribeServerConfig usageLimitSources reuses cached providers after revocation",
+  () =>
+    Effect.gen(function* () {
+      const agyId = ProviderInstanceId.make("antigravity");
+      const agyKind = ProviderDriverKind.make("antigravity");
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+
+      const baseProvider: ServerProvider = {
+        instanceId: agyId,
+        driver: agyKind,
+        displayName: "Antigravity",
+        enabled: true,
+        installed: true,
+        version: "1.5.14",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-11-30T00:00:00.000Z",
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: "2026-11-30T00:00:00.000Z",
+          windows: [{ id: "gemini-5h", kind: "session", label: "Gemini", usedPercent: 88 }],
+        },
+      };
+
+      const sourceSanitizeReached = yield* Deferred.make<void>();
+      let notifyNextSanitize = false;
+      const sanitizeLive = (providers: ReadonlyArray<ServerProvider>) =>
+        Effect.gen(function* () {
+          if (notifyNextSanitize) {
+            notifyNextSanitize = false;
+            yield* Deferred.succeed(sourceSanitizeReached, undefined);
+          }
+          const state = yield* settings.getUsageAccessState!(agyId);
+          if (state.allowed && state.revocationGeneration === 0) {
+            return providers;
+          }
+          return providers.map((provider) =>
+            provider.instanceId === agyId && provider.usageLimits
+              ? {
+                  ...provider,
+                  usageLimits: {
+                    checkedAt: provider.usageLimits.checkedAt,
+                    windows: [],
+                    needsUsageAccess: true as const,
+                  },
+                }
+              : provider,
+          );
+        });
+
+      const editorsStarted = yield* Deferred.make<void>();
+      const editorsRelease = yield* Deferred.make<void>();
+      let gateEditors = false;
+      const usageSourcesQueue = yield* Queue.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>();
+      yield* Queue.offer(usageSourcesQueue, []);
+
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const getConfigResponses = yield* Queue.unbounded<ServerConfig>();
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () =>
+            gateEditors
+              ? Deferred.succeed(editorsStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(editorsRelease)),
+                  Effect.as([]),
+                )
+              : Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: sanitizeLive([baseProvider]),
+          sanitizeProvidersForLiveUsageAccess: sanitizeLive,
+          streamChanges: Stream.never,
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({
+          current: Effect.succeed([]),
+          streamChanges: Stream.fromQueue(usageSourcesQueue),
+        }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-resanitize-test"),
+            label: "WS resanitize test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-resanitize-session",
+            }),
+        }),
+      );
+
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : response._tag === "Exit" && Exit.isSuccess(response.exit)
+              ? Queue.offer(getConfigResponses, response.exit.value as ServerConfig).pipe(
+                  Effect.asVoid,
+                )
+              : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("ws-resanitize-test"),
+              subject: "ws-resanitize-test",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+            Layer.provide(configRpcServices),
+          ),
+        ),
+      );
+
+      // 1. Subscribe while allowed -> initial snapshot carries 88% quota.
+      const subId = RpcMessage.RequestId("resanitize-sub");
+      const ack = server.write(0, { _tag: "Ack", requestId: subId });
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: { usageLimitsCommand: true },
+        headers: Headers.empty,
+      });
+      const initialSnapshot = yield* Queue.take(responses);
+      assert.equal(initialSnapshot.type, "snapshot");
+      if (initialSnapshot.type !== "snapshot") return yield* Effect.die("Missing snapshot");
+      assert.equal(initialSnapshot.config.providers[0]?.usageLimits?.windows[0]?.usedPercent, 88);
+      yield* ack;
+
+      // 2. Start unary serverGetConfig paused during resolveAvailableEditors (AFTER getProviders returned 88%).
+      gateEditors = true;
+      yield* server.write(0, {
+        _tag: "Request",
+        id: RpcMessage.RequestId("resanitize-get"),
+        tag: WS_METHODS.serverGetConfig,
+        payload: { usageLimitsCommand: true },
+        headers: Headers.empty,
+      });
+      yield* Deferred.await(editorsStarted);
+
+      // Revoke usageAccess while loadServerConfig is paused (and without any providerRegistry.streamChanges emission).
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "denied",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+      // Release loadServerConfig -> final returned config must carry consistent denied settings, generation 1, bootId, and sanitized providers!
+      yield* Deferred.succeed(editorsRelease, undefined);
+      const fetched = yield* Queue.take(getConfigResponses);
+      assert.equal(fetched.settings.providerInstances?.[agyId]?.usageAccess, "denied");
+      assert.equal(fetched.usageAccessRevocationGeneration, 1);
+      assert.equal(fetched.usageAccessRevocationBootId, settings.usageAccessRevocationBootId);
+      assert.deepEqual(fetched.providers[0]?.usageLimits, {
+        checkedAt: "2026-11-30T00:00:00.000Z",
+        windows: [],
+        needsUsageAccess: true,
+      });
+
+      // Drain the settingsUpdated event from the subscription.
+      const settingsEvent = yield* Queue.take(responses);
+      assert.equal(settingsEvent.type, "settingsUpdated");
+      yield* ack;
+
+      // 3. Emit a usageLimitSources change so zipLatestWith reuses the initial cached providers array (which had 88%).
+      // The re-sanitization step must scrub it before emitting providerStatuses!
+      notifyNextSanitize = true;
+      yield* Queue.offer(usageSourcesQueue, [
+        {
+          id: UsageLimitSourceId.make("cliproxy:resanitize"),
+          kind: "cliproxy",
+          label: "CLIProxy",
+          checkedAt: "2026-11-30T00:00:05.000Z",
+          accounts: [],
+          error: "temporary",
+        },
+      ]);
+      yield* Deferred.await(sourceSanitizeReached);
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust("1 second");
+      const statusEvent = yield* Queue.take(responses);
+      assert.equal(statusEvent.type, "providerStatuses");
+      if (statusEvent.type !== "providerStatuses") {
+        return yield* Effect.die("Expected providerStatuses");
+      }
+      assert.deepEqual(statusEvent.payload.providers[0]?.usageLimits, {
+        checkedAt: "2026-11-30T00:00:00.000Z",
+        windows: [],
+        needsUsageAccess: true,
+      });
+
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "fails closed for a custom provider instance removed while discovery is pending across real ProviderRegistry, serverGetConfig, and subscribeServerConfig initial snapshot",
+  () =>
+    Effect.gen(function* () {
+      const removedGrokId = ProviderInstanceId.make("grok-removed-in-flight");
+      const keptCodexId = ProviderInstanceId.make("codex-kept-in-flight");
+      const grokKind = ProviderDriverKind.make("grok");
+      const codexKind = ProviderDriverKind.make("codex");
+
+      const serverConfig = yield* ServerConfigModule.ServerConfig;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        providerInstances: {
+          [removedGrokId]: {
+            driver: grokKind,
+            displayName: "Removed Grok",
+            enabled: true,
+            usageAccess: "allowed",
+            config: {},
+          },
+          [keptCodexId]: {
+            driver: codexKind,
+            displayName: "Kept Codex",
+            enabled: true,
+            usageAccess: "allowed",
+            config: {},
+          },
+        },
+      });
+
+      const makeProviderHostLayer = Layer.succeed(
+        ProviderHost.ProviderHost,
+        ProviderHost.ProviderHost.of({
+          compatibility: () => Effect.undefined,
+          paths: {
+            cwd: process.cwd(),
+            baseDir: serverConfig.baseDir,
+            stateDir: serverConfig.stateDir,
+            providerStatusCacheDir: serverConfig.providerStatusCacheDir,
+            attachmentsDir: serverConfig.attachmentsDir,
+          },
+          settings: {
+            get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+            withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+            changes: Stream.empty,
+            subscribe: Effect.succeed(Stream.empty),
+          },
+          shouldRunBackgroundWork: () => Effect.succeed(false),
+          resolveAttachmentPath: () => null,
+          credentials: () => Effect.die("unused"),
+        }),
+      );
+
+      const makeDriver = (
+        driverKind: ProviderDriverKind,
+        makeSnapshot: (instanceId: ProviderInstanceId, displayName: string) => ServerProvider,
+      ): AnyProviderDriver => ({
+        driverKind,
+        metadata: { displayName: String(driverKind) },
+        configSchema: Schema.Struct({}),
+        defaultConfig: () => ({}),
+        create: (input) =>
+          Effect.gen(function* () {
+            const snap = makeSnapshot(input.instanceId, input.displayName ?? String(driverKind));
+            const managed = yield* makeManagedServerProvider({
+              resolveMaintenance: () =>
+                Effect.succeed(
+                  makeManualOnlyProviderMaintenanceCapabilities({
+                    provider: driverKind,
+                    packageName: null,
+                  }),
+                ),
+              getSettings: Effect.succeed({ enabled: input.enabled }),
+              streamSettings: Stream.empty,
+              haveSettingsChanged: () => false,
+              initialSnapshot: () => Effect.succeed(snap),
+              checkProvider: Effect.succeed(snap),
+              ...(input.usageAccess ? { usageAccess: input.usageAccess } : {}),
+              ...(input.usageAccessGeneration
+                ? { usageAccessGeneration: input.usageAccessGeneration }
+                : {}),
+              ...(driverKind === grokKind
+                ? {
+                    usageAccessPolicy: "needsUsageAccess" as const,
+                    clearAuthEmailOnUsageRevoke: true,
+                  }
+                : {}),
+              refreshInterval: "1 hour",
+            }).pipe(
+              Effect.provide(makeProviderHostLayer),
+              Effect.mapError(
+                (cause) =>
+                  new ProviderDriverError({
+                    driver: driverKind,
+                    instanceId: input.instanceId,
+                    detail: cause.message,
+                    cause,
+                  }),
+              ),
+            );
+            return {
+              instanceId: input.instanceId,
+              driverKind,
+              continuationIdentity: {
+                driverKind,
+                continuationKey: `${driverKind}:${input.instanceId}`,
+              },
+              displayName: input.displayName,
+              accentColor: input.accentColor,
+              enabled: input.enabled,
+              snapshot: managed,
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            } satisfies ProviderInstance;
+          }),
+      });
+
+      const initialConfigMap = ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap(
+        yield* settings.getSettings,
+      );
+      const built = yield* ProviderInstanceRegistry.makeProviderInstanceRegistry({
+        drivers: [
+          makeDriver(grokKind, (instanceId, displayName) => ({
+            instanceId,
+            driver: grokKind,
+            displayName,
+            enabled: true,
+            installed: true,
+            version: "1.0.0",
+            status: "ready",
+            auth: {
+              status: "authenticated",
+              type: "cached_token",
+              email: "removed-secret@x.ai",
+            },
+            checkedAt: "2026-11-30T00:00:00.000Z",
+            models: [],
+            slashCommands: [],
+            skills: [],
+            usageLimits: {
+              checkedAt: "2026-11-30T00:00:00.000Z",
+              windows: [{ id: "subscription", kind: "weekly", label: "Weekly", usedPercent: 73 }],
+            },
+          })),
+          makeDriver(codexKind, (instanceId, displayName) => ({
+            instanceId,
+            driver: codexKind,
+            displayName,
+            enabled: true,
+            installed: true,
+            version: "1.0.0",
+            status: "ready",
+            auth: { status: "authenticated", email: "kept@example.com" },
+            checkedAt: "2026-11-30T00:00:00.000Z",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          })),
+        ],
+        configMap: initialConfigMap,
+        getUsageAccessRevocationGeneration: settings.getUsageAccessRevocationGeneration,
+        getUsageAccessState: settings.getUsageAccessState,
+      }).pipe(Effect.provide(Layer.mock(SecretResolver.SecretResolver)({})));
+
+      const realProviderRegistry = yield* ProviderRegistry.ProviderRegistry.pipe(
+        Effect.provide(
+          ProviderRegistry.layer.pipe(
+            Layer.provide(
+              Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, built.registry),
+            ),
+            Layer.provide(
+              Layer.succeed(
+                ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+                built.mutator,
+              ),
+            ),
+            Layer.provide(ModelManifest.layerTest),
+            Layer.provide(ProviderLatestVersions.layer),
+            Layer.provide(
+              ServerConfigModule.layerTest(process.cwd(), { prefix: "t3-ws-removed-failclosed-" }),
+            ),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      );
+
+      yield* realProviderRegistry.refresh();
+      const before = yield* realProviderRegistry.getProviders;
+      assert.equal(
+        before.find((p) => p.instanceId === removedGrokId)?.auth.email,
+        "removed-secret@x.ai",
+      );
+      assert.equal(
+        before.find((p) => p.instanceId === removedGrokId)?.usageLimits?.windows[0]?.usedPercent,
+        73,
+      );
+
+      let startedEditors = 0;
+      const bothEditorsStarted = yield* Deferred.make<void>();
+      const releaseEditors = yield* Deferred.make<void>();
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const getConfigResponses = yield* Queue.unbounded<ServerConfig>();
+
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () =>
+            Effect.suspend(() => {
+              startedEditors += 1;
+              const notify =
+                startedEditors >= 2 ? Deferred.succeed(bothEditorsStarted, undefined) : Effect.void;
+              return notify.pipe(Effect.andThen(Deferred.await(releaseEditors)), Effect.as([]));
+            }),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.succeed(ProviderRegistry.ProviderRegistry, realProviderRegistry),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({
+          current: Effect.succeed([]),
+          streamChanges: Stream.make([]),
+        }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-removed-failclosed"),
+            label: "WS removed fail-closed test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-removed-failclosed-session",
+            }),
+        }),
+      );
+
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : response._tag === "Exit" && Exit.isSuccess(response.exit)
+              ? Queue.offer(getConfigResponses, response.exit.value as ServerConfig).pipe(
+                  Effect.asVoid,
+                )
+              : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("ws-removed-failclosed"),
+              subject: "ws-removed-failclosed",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+            Layer.provide(configRpcServices),
+          ),
+        ),
+      );
+
+      // Start BOTH unary serverGetConfig and subscribeServerConfig so both capture `before`
+      // (containing removedGrokId with 73% quota & removed-secret@x.ai) and pause in discovery.
+      const subId = RpcMessage.RequestId("removed-sub");
+      yield* server.write(0, {
+        _tag: "Request",
+        id: RpcMessage.RequestId("removed-get"),
+        tag: WS_METHODS.serverGetConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      yield* Deferred.await(bothEditorsStarted);
+
+      // Remove the allowed custom Grok instance and finish reconcile while discovery is paused.
+      yield* settings.updateProviderInstance({
+        operation: "remove",
+        instanceId: removedGrokId,
+      });
+      const updatedSettings = yield* settings.getSettings;
+      yield* built.mutator.reconcile(
+        ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap(updatedSettings),
+      );
+      assert.isUndefined(yield* built.registry.getInstance(removedGrokId));
+
+      // Release discovery: BOTH unary serverGetConfig and subscribeServerConfig initial snapshot
+      // must drop the removed instance (0 leak of old quota/email) and carry consistent settings + generation!
+      yield* Deferred.succeed(releaseEditors, undefined);
+
+      const fetched = yield* Queue.take(getConfigResponses);
+      assert.isUndefined(
+        fetched.providers.find((provider) => provider.instanceId === removedGrokId),
+      );
+      assert.isDefined(fetched.providers.find((provider) => provider.instanceId === keptCodexId));
+      assert.isFalse(JSON.stringify(fetched.providers).includes("removed-secret@x.ai"));
+      assert.isUndefined(fetched.settings.providerInstances?.[removedGrokId]);
+      assert.equal(fetched.usageAccessRevocationGeneration, 1);
+      assert.equal(fetched.usageAccessRevocationBootId, settings.usageAccessRevocationBootId);
+
+      const initialSnapshot = yield* Queue.take(responses);
+      assert.equal(initialSnapshot.type, "snapshot");
+      if (initialSnapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+      assert.isUndefined(
+        initialSnapshot.config.providers.find((provider) => provider.instanceId === removedGrokId),
+      );
+      assert.isDefined(
+        initialSnapshot.config.providers.find((provider) => provider.instanceId === keptCodexId),
+      );
+      assert.isFalse(
+        JSON.stringify(initialSnapshot.config.providers).includes("removed-secret@x.ai"),
+      );
+      assert.isUndefined(initialSnapshot.config.settings.providerInstances?.[removedGrokId]);
+      assert.equal(initialSnapshot.config.usageAccessRevocationGeneration, 1);
+      assert.equal(
+        initialSnapshot.config.usageAccessRevocationBootId,
+        settings.usageAccessRevocationBootId,
+      );
+
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "discards stale pre-replacement grok snapshot and returns clean replacement codex snapshot when same instanceId switches driver during pending discovery",
+  () =>
+    Effect.gen(function* () {
+      const sharedId = ProviderInstanceId.make("custom-slot-swap");
+      const grokKind = ProviderDriverKind.make("grok");
+      const codexKind = ProviderDriverKind.make("codex");
+
+      const serverConfig = yield* ServerConfigModule.ServerConfig;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        providerInstances: {
+          [sharedId]: {
+            driver: grokKind,
+            displayName: "Slot Grok",
+            enabled: true,
+            usageAccess: "allowed",
+            config: {},
+          },
+        },
+      });
+
+      const makeProviderHostLayer = Layer.succeed(
+        ProviderHost.ProviderHost,
+        ProviderHost.ProviderHost.of({
+          compatibility: () => Effect.undefined,
+          paths: {
+            cwd: process.cwd(),
+            baseDir: serverConfig.baseDir,
+            stateDir: serverConfig.stateDir,
+            providerStatusCacheDir: serverConfig.providerStatusCacheDir,
+            attachmentsDir: serverConfig.attachmentsDir,
+          },
+          settings: {
+            get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+            withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+            changes: Stream.empty,
+            subscribe: Effect.succeed(Stream.empty),
+          },
+          shouldRunBackgroundWork: () => Effect.succeed(false),
+          resolveAttachmentPath: () => null,
+          credentials: () => Effect.die("unused"),
+        }),
+      );
+
+      const makeDriver = (
+        driverKind: ProviderDriverKind,
+        makeSnapshot: (instanceId: ProviderInstanceId, displayName: string) => ServerProvider,
+      ): AnyProviderDriver => ({
+        driverKind,
+        metadata: { displayName: String(driverKind) },
+        configSchema: Schema.Struct({}),
+        defaultConfig: () => ({}),
+        create: (input) =>
+          Effect.gen(function* () {
+            const snap = makeSnapshot(input.instanceId, input.displayName ?? String(driverKind));
+            const managed = yield* makeManagedServerProvider({
+              resolveMaintenance: () =>
+                Effect.succeed(
+                  makeManualOnlyProviderMaintenanceCapabilities({
+                    provider: driverKind,
+                    packageName: null,
+                  }),
+                ),
+              getSettings: Effect.succeed({ enabled: input.enabled }),
+              streamSettings: Stream.empty,
+              haveSettingsChanged: () => false,
+              initialSnapshot: () => Effect.succeed(snap),
+              checkProvider: Effect.succeed(snap),
+              ...(input.usageAccess ? { usageAccess: input.usageAccess } : {}),
+              ...(input.usageAccessGeneration
+                ? { usageAccessGeneration: input.usageAccessGeneration }
+                : {}),
+              ...(driverKind === grokKind
+                ? {
+                    usageAccessPolicy: "needsUsageAccess" as const,
+                    clearAuthEmailOnUsageRevoke: true,
+                  }
+                : {}),
+              refreshInterval: "1 hour",
+            }).pipe(
+              Effect.provide(makeProviderHostLayer),
+              Effect.mapError(
+                (cause) =>
+                  new ProviderDriverError({
+                    driver: driverKind,
+                    instanceId: input.instanceId,
+                    detail: cause.message,
+                    cause,
+                  }),
+              ),
+            );
+            return {
+              instanceId: input.instanceId,
+              driverKind,
+              continuationIdentity: {
+                driverKind,
+                continuationKey: `${driverKind}:${input.instanceId}`,
+              },
+              displayName: input.displayName,
+              accentColor: input.accentColor,
+              enabled: input.enabled,
+              snapshot: managed,
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            } satisfies ProviderInstance;
+          }),
+      });
+
+      const built = yield* ProviderInstanceRegistry.makeProviderInstanceRegistry({
+        drivers: [
+          makeDriver(grokKind, (instanceId, displayName) => ({
+            instanceId,
+            driver: grokKind,
+            displayName,
+            enabled: true,
+            installed: true,
+            version: "1.0.0",
+            status: "ready",
+            auth: {
+              status: "authenticated",
+              type: "cached_token",
+              email: "old-grok-slot@x.ai",
+            },
+            checkedAt: "2026-11-30T00:00:00.000Z",
+            models: [],
+            slashCommands: [],
+            skills: [],
+            usageLimits: {
+              checkedAt: "2026-11-30T00:00:00.000Z",
+              windows: [{ id: "subscription", kind: "weekly", label: "Weekly", usedPercent: 91 }],
+            },
+          })),
+          makeDriver(codexKind, (instanceId, displayName) => ({
+            instanceId,
+            driver: codexKind,
+            displayName,
+            enabled: true,
+            installed: true,
+            version: "2.0.0",
+            status: "ready",
+            auth: { status: "authenticated", email: "clean-codex@example.com" },
+            checkedAt: "2026-11-30T00:01:00.000Z",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          })),
+        ],
+        configMap: ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap(
+          yield* settings.getSettings,
+        ),
+        getUsageAccessRevocationGeneration: settings.getUsageAccessRevocationGeneration,
+        getUsageAccessState: settings.getUsageAccessState,
+      }).pipe(Effect.provide(Layer.mock(SecretResolver.SecretResolver)({})));
+
+      const realProviderRegistry = yield* ProviderRegistry.ProviderRegistry.pipe(
+        Effect.provide(
+          ProviderRegistry.layer.pipe(
+            Layer.provide(
+              Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, built.registry),
+            ),
+            Layer.provide(
+              Layer.succeed(
+                ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+                built.mutator,
+              ),
+            ),
+            Layer.provide(ModelManifest.layerTest),
+            Layer.provide(ProviderLatestVersions.layer),
+            Layer.provide(
+              ServerConfigModule.layerTest(process.cwd(), { prefix: "t3-ws-driver-swap-" }),
+            ),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      );
+
+      yield* realProviderRegistry.refresh();
+      const before = yield* realProviderRegistry.getProviders;
+      assert.equal(before.find((p) => p.instanceId === sharedId)?.driver, grokKind);
+      assert.equal(before.find((p) => p.instanceId === sharedId)?.auth.email, "old-grok-slot@x.ai");
+
+      let startedEditors = 0;
+      const bothEditorsStarted = yield* Deferred.make<void>();
+      const releaseEditors = yield* Deferred.make<void>();
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const getConfigResponses = yield* Queue.unbounded<ServerConfig>();
+
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () =>
+            Effect.suspend(() => {
+              startedEditors += 1;
+              const notify =
+                startedEditors >= 2 ? Deferred.succeed(bothEditorsStarted, undefined) : Effect.void;
+              return notify.pipe(Effect.andThen(Deferred.await(releaseEditors)), Effect.as([]));
+            }),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.succeed(ProviderRegistry.ProviderRegistry, realProviderRegistry),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({
+          current: Effect.succeed([]),
+          streamChanges: Stream.make([]),
+        }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-driver-swap"),
+            label: "WS driver swap test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-driver-swap-session",
+            }),
+        }),
+      );
+
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : response._tag === "Exit" && Exit.isSuccess(response.exit)
+              ? Queue.offer(getConfigResponses, response.exit.value as ServerConfig).pipe(
+                  Effect.asVoid,
+                )
+              : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("ws-driver-swap"),
+              subject: "ws-driver-swap",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+            Layer.provide(configRpcServices),
+          ),
+        ),
+      );
+
+      const subId = RpcMessage.RequestId("swap-sub");
+      yield* server.write(0, {
+        _tag: "Request",
+        id: RpcMessage.RequestId("swap-get"),
+        tag: WS_METHODS.serverGetConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      yield* Deferred.await(bothEditorsStarted);
+
+      // Replace the same instanceId from grok -> codex and complete reconcile while discovery is paused.
+      yield* settings.updateSettings({
+        providerInstances: {
+          [sharedId]: {
+            driver: codexKind,
+            displayName: "Slot Codex",
+            enabled: true,
+            usageAccess: "allowed",
+            config: {},
+          },
+        },
+      });
+      yield* built.mutator.reconcile(
+        ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap(
+          yield* settings.getSettings,
+        ),
+      );
+      assert.equal((yield* built.registry.getInstance(sharedId))?.driverKind, codexKind);
+
+      yield* Deferred.succeed(releaseEditors, undefined);
+
+      const fetched = yield* Queue.take(getConfigResponses);
+      const fetchedSlot = fetched.providers.find((provider) => provider.instanceId === sharedId);
+      assert.equal(fetchedSlot?.driver, codexKind);
+      assert.equal(fetchedSlot?.auth.email, "clean-codex@example.com");
+      assert.isUndefined(fetchedSlot?.usageLimits);
+      assert.isFalse(JSON.stringify(fetched.providers).includes("old-grok-slot@x.ai"));
+      assert.equal(fetched.settings.providerInstances?.[sharedId]?.driver, codexKind);
+
+      const initialSnapshot = yield* Queue.take(responses);
+      assert.equal(initialSnapshot.type, "snapshot");
+      if (initialSnapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+      const snapshotSlot = initialSnapshot.config.providers.find(
+        (provider) => provider.instanceId === sharedId,
+      );
+      assert.equal(snapshotSlot?.driver, codexKind);
+      assert.equal(snapshotSlot?.auth.email, "clean-codex@example.com");
+      assert.isUndefined(snapshotSlot?.usageLimits);
+      assert.isFalse(
+        JSON.stringify(initialSnapshot.config.providers).includes("old-grok-slot@x.ai"),
+      );
+      assert.equal(
+        initialSnapshot.config.settings.providerInstances?.[sharedId]?.driver,
+        codexKind,
+      );
+
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "retries same-generation read when usageAccess is revoked while final getSettings is paused across serverGetConfig and subscribeServerConfig",
+  () =>
+    Effect.gen(function* () {
+      const agyId = ProviderInstanceId.make("antigravity");
+      const agyKind = ProviderDriverKind.make("antigravity");
+      const baseSettings = yield* ServerSettings.ServerSettingsService;
+      yield* baseSettings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+      const preRevokeSettings = yield* baseSettings.getSettings;
+
+      let gateGetSettingsCallNumber: number | null = null;
+      let getSettingsCalls = 0;
+      let pausedStarted = yield* Deferred.make<void>();
+      let pausedRelease = yield* Deferred.make<void>();
+      const wrappedSettings: ServerSettings.ServerSettingsService["Service"] = {
+        ...baseSettings,
+        getSettings: Effect.suspend(() => {
+          getSettingsCalls += 1;
+          if (gateGetSettingsCallNumber === getSettingsCalls) {
+            gateGetSettingsCallNumber = null;
+            return Deferred.succeed(pausedStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(pausedRelease)),
+              // Return the stale pre-revocation "allowed" snapshot to prove the generation retry
+              // discards it instead of pairing old settings with new revocationGeneration.
+              Effect.as(preRevokeSettings),
+            );
+          }
+          return baseSettings.getSettings;
+        }),
+      };
+
+      const baseProvider: ServerProvider = {
+        instanceId: agyId,
+        driver: agyKind,
+        displayName: "Antigravity",
+        enabled: true,
+        installed: true,
+        version: "1.5.14",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-11-30T00:00:00.000Z",
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: "2026-11-30T00:00:00.000Z",
+          windows: [{ id: "gemini-5h", kind: "session", label: "Gemini", usedPercent: 88 }],
+        },
+      };
+
+      const sanitizeLive = (providers: ReadonlyArray<ServerProvider>) =>
+        Effect.gen(function* () {
+          const state = yield* baseSettings.getUsageAccessState!(agyId);
+          if (state.allowed && state.revocationGeneration === 0) {
+            return providers;
+          }
+          return providers.map((provider) =>
+            provider.instanceId === agyId && provider.usageLimits
+              ? {
+                  ...provider,
+                  usageLimits: {
+                    checkedAt: provider.usageLimits.checkedAt,
+                    windows: [],
+                    needsUsageAccess: true as const,
+                  },
+                }
+              : provider,
+          );
+        });
+
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const getConfigResponses = yield* Queue.unbounded<ServerConfig>();
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.succeed(ServerSettings.ServerSettingsService, wrappedSettings),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () => Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: sanitizeLive([baseProvider]),
+          sanitizeProvidersForLiveUsageAccess: sanitizeLive,
+          streamChanges: Stream.never,
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({
+          current: Effect.succeed([]),
+          streamChanges: Stream.make([]),
+        }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-gen-loop-test"),
+            label: "WS gen loop test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-gen-loop-session",
+            }),
+        }),
+      );
+
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : response._tag === "Exit" && Exit.isSuccess(response.exit)
+              ? Queue.offer(getConfigResponses, response.exit.value as ServerConfig).pipe(
+                  Effect.asVoid,
+                )
+              : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("ws-gen-loop-test"),
+              subject: "ws-gen-loop-test",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+            Layer.provide(configRpcServices),
+          ),
+        ),
+      );
+
+      // 1. Unary serverGetConfig: call #1 is pre-discovery initialSettings; call #2 is inside
+      // readConsistentSettingsAndProviders. Pause call #2, revoke usageAccess, release stale settings.
+      getSettingsCalls = 0;
+      gateGetSettingsCallNumber = 2;
+      yield* server.write(0, {
+        _tag: "Request",
+        id: RpcMessage.RequestId("gen-loop-get"),
+        tag: WS_METHODS.serverGetConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      yield* Deferred.await(pausedStarted);
+      yield* baseSettings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "denied",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+      yield* Deferred.succeed(pausedRelease, undefined);
+      const fetched = yield* Queue.take(getConfigResponses);
+      assert.equal(fetched.settings.providerInstances?.[agyId]?.usageAccess, "denied");
+      assert.equal(fetched.usageAccessRevocationGeneration, 1);
+      assert.equal(fetched.usageAccessRevocationBootId, baseSettings.usageAccessRevocationBootId);
+      assert.deepEqual(fetched.providers[0]?.usageLimits, {
+        checkedAt: "2026-11-30T00:00:00.000Z",
+        windows: [],
+        needsUsageAccess: true,
+      });
+
+      // 2. Re-allow and test subscribeServerConfig: pause call #3 (inside sanitizeStreamEvent for initial snapshot),
+      // revoke usageAccess (gen 1 -> 2), release stale settings -> initial snapshot must carry denied + gen 2 + sanitized!
+      yield* baseSettings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+      getSettingsCalls = 0;
+      pausedStarted = yield* Deferred.make<void>();
+      pausedRelease = yield* Deferred.make<void>();
+      gateGetSettingsCallNumber = 3;
+      const subId = RpcMessage.RequestId("gen-loop-sub");
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      yield* Deferred.await(pausedStarted);
+      yield* baseSettings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "denied",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+      yield* Deferred.succeed(pausedRelease, undefined);
+      const initialSnapshot = yield* Queue.take(responses);
+      assert.equal(initialSnapshot.type, "snapshot");
+      if (initialSnapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+      assert.equal(
+        initialSnapshot.config.settings.providerInstances?.[agyId]?.usageAccess,
+        "denied",
+      );
+      assert.equal(initialSnapshot.config.usageAccessRevocationGeneration, 2);
+      assert.equal(
+        initialSnapshot.config.usageAccessRevocationBootId,
+        baseSettings.usageAccessRevocationBootId,
+      );
+      assert.deepEqual(initialSnapshot.config.providers[0]?.usageLimits, {
+        checkedAt: "2026-11-30T00:00:00.000Z",
+        windows: [],
+        needsUsageAccess: true,
+      });
+
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "fails closed with zero quota, email, workspaceId, or resetCredits when revocation generation advances on every retry attempt across serverGetConfig and subscribeServerConfig",
+  () =>
+    Effect.gen(function* () {
+      const grokId = ProviderInstanceId.make("grok-exhausted");
+      const claudeId = ProviderInstanceId.make("claude-exhausted");
+      const grokKind = ProviderDriverKind.make("grok");
+      const claudeKind = ProviderDriverKind.make("claudeAgent");
+      const baseSettings = yield* ServerSettings.ServerSettingsService;
+      yield* baseSettings.updateSettings({
+        providerInstances: {
+          [grokId]: {
+            driver: grokKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: {},
+          },
+          [claudeId]: {
+            driver: claudeKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: {},
+          },
+        },
+      });
+
+      // Simulate a concurrent revocation landing during every single getSettings call so all 8
+      // consistency retry attempts observe gen1 !== gen2 and fall into the fail-closed branch,
+      // AND simulate one more revocation during the final sanitizeProviders call to prove the
+      // exhausted fallback atomically pairs (settings, gen, bootId) via getVersionedSettingsSnapshot.
+      let simulatedGen = 0;
+      let sanitizeCalls = 0;
+      const turbulentSettings: ServerSettings.ServerSettingsService["Service"] = {
+        ...baseSettings,
+        usageAccessRevocationGeneration: Effect.sync(() => simulatedGen),
+        getSettings: Effect.suspend(() => {
+          simulatedGen += 1;
+          return baseSettings.getSettings;
+        }),
+        getVersionedSettingsSnapshot: baseSettings.getVersionedSettingsSnapshot!.pipe(
+          Effect.map((snapshot) => ({
+            ...snapshot,
+            usageAccessRevocationGeneration: simulatedGen,
+          })),
+        ),
+      };
+
+      const unsanitizedProviders: ReadonlyArray<ServerProvider> = [
+        {
+          instanceId: grokId,
+          driver: grokKind,
+          displayName: "Grok",
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          auth: {
+            status: "authenticated",
+            type: "cached_token",
+            email: "leak-grok@x.ai",
+          },
+          checkedAt: "2026-11-30T00:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+          usageLimits: {
+            checkedAt: "2026-11-30T00:00:00.000Z",
+            windows: [{ id: "subscription", kind: "weekly", label: "Weekly", usedPercent: 88 }],
+          },
+        },
+        {
+          instanceId: claudeId,
+          driver: claudeKind,
+          displayName: "Claude",
+          enabled: true,
+          installed: true,
+          version: "2.1.76",
+          status: "ready",
+          auth: {
+            status: "authenticated",
+            type: "oauth",
+            workspaceId: "org-leak",
+          },
+          checkedAt: "2026-11-30T00:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+          usageLimits: {
+            checkedAt: "2026-11-30T00:00:00.000Z",
+            windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 45 }],
+            resetCredits: { availableCount: 1, nextCreditId: "grant_leak" },
+          },
+        },
+      ];
+
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const getConfigResponses = yield* Queue.unbounded<ServerConfig>();
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.succeed(ServerSettings.ServerSettingsService, turbulentSettings),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () => Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed(unsanitizedProviders),
+          // Intentionally return unsanitized providers to verify ws.ts itself fails closed,
+          // and commit a revocation on the exhausted fallback's final sanitize call (call #9).
+          sanitizeProvidersForLiveUsageAccess: (providers) =>
+            Effect.gen(function* () {
+              sanitizeCalls += 1;
+              if (sanitizeCalls === 9) {
+                simulatedGen += 1;
+                yield* baseSettings
+                  .updateSettings({
+                    providerInstances: {
+                      [grokId]: {
+                        driver: grokKind,
+                        enabled: true,
+                        usageAccess: "denied",
+                        config: {},
+                      },
+                      [claudeId]: {
+                        driver: claudeKind,
+                        enabled: true,
+                        usageAccess: "allowed",
+                        config: {},
+                      },
+                    },
+                  })
+                  .pipe(Effect.orDie);
+              }
+              return providers;
+            }),
+          streamChanges: Stream.never,
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({
+          current: Effect.succeed([]),
+          streamChanges: Stream.make([]),
+        }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-exhaust-failclosed"),
+            label: "WS exhaust fail-closed test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-exhaust-failclosed-session",
+            }),
+        }),
+      );
+
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : response._tag === "Exit" && Exit.isSuccess(response.exit)
+              ? Queue.offer(getConfigResponses, response.exit.value as ServerConfig).pipe(
+                  Effect.asVoid,
+                )
+              : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("ws-exhaust-failclosed"),
+              subject: "ws-exhaust-failclosed",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+            Layer.provide(configRpcServices),
+          ),
+        ),
+      );
+
+      const assertFailClosedProviders = (providers: ReadonlyArray<ServerProvider>) => {
+        const grok = providers.find((p) => p.instanceId === grokId);
+        const claude = providers.find((p) => p.instanceId === claudeId);
+        assert.isDefined(grok);
+        assert.isDefined(claude);
+        assert.isUndefined(grok?.auth.email);
+        assert.isUndefined(grok?.auth.workspaceId);
+        assert.deepEqual(grok?.usageLimits, {
+          checkedAt: "2026-11-30T00:00:00.000Z",
+          windows: [],
+          needsUsageAccess: true,
+        });
+        assert.isUndefined(claude?.auth.email);
+        assert.isUndefined(claude?.auth.workspaceId);
+        assert.isUndefined(claude?.usageLimits?.resetCredits);
+        assert.deepEqual(claude?.usageLimits, {
+          checkedAt: "2026-11-30T00:00:00.000Z",
+          windows: [],
+          needsUsageAccess: true,
+        });
+      };
+
+      // 1. Unary serverGetConfig fails closed after exhausting retries.
+      yield* server.write(0, {
+        _tag: "Request",
+        id: RpcMessage.RequestId("exhaust-get"),
+        tag: WS_METHODS.serverGetConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      const fetched = yield* Queue.take(getConfigResponses);
+      assertFailClosedProviders(fetched.providers);
+      assert.equal(fetched.settings.providerInstances?.[grokId]?.usageAccess, "denied");
+      assert.equal(fetched.usageAccessRevocationGeneration, simulatedGen);
+      assert.equal(fetched.usageAccessRevocationBootId, baseSettings.usageAccessRevocationBootId);
+      assert.ok((fetched.usageAccessRevocationGeneration ?? 0) >= 9);
+
+      // 2. Stream subscribeServerConfig initial snapshot also fails closed without breaking the stream.
+      const subId = RpcMessage.RequestId("exhaust-sub");
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      const initialSnapshot = yield* Queue.take(responses);
+      assert.equal(initialSnapshot.type, "snapshot");
+      if (initialSnapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+      assertFailClosedProviders(initialSnapshot.config.providers);
+
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "binds each queued settingsUpdated event atomically to its own emission-time revocation generation and bootId",
+  () =>
+    Effect.gen(function* () {
+      const agyId = ProviderInstanceId.make("antigravity");
+      const agyKind = ProviderDriverKind.make("antigravity");
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () => Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+          streamChanges: Stream.never,
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-versioned-settings"),
+            label: "WS versioned settings test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-versioned-settings-session",
+            }),
+        }),
+      );
+
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("ws-versioned-settings"),
+              subject: "ws-versioned-settings",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+            Layer.provide(configRpcServices),
+          ),
+        ),
+      );
+
+      const subId = RpcMessage.RequestId("versioned-settings-sub");
+      const ack = server.write(0, { _tag: "Ack", requestId: subId });
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+
+      // Receive initial snapshot at gen=0, and intentionally hold Ack so subsequent settings
+      // changes backlog in the subscription queue BEFORE the consumer drains them.
+      const initialSnapshot = yield* Queue.take(responses);
+      assert.equal(initialSnapshot.type, "snapshot");
+      if (initialSnapshot.type !== "snapshot") return yield* Effect.die("Missing snapshot");
+      assert.equal(initialSnapshot.config.usageAccessRevocationGeneration, 0);
+
+      // Enqueue change #1 (still "allowed", emitted at gen=0) AND change #2 ("denied", bumps gen to 1)
+      // while the stream is paused waiting for Ack.
+      yield* settings.updateSettings({ defaultAutoPull: true });
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "denied",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+      // Confirm global revocation generation is ALREADY 1 before the first queued change is consumed!
+      assert.equal(yield* settings.usageAccessRevocationGeneration!, 1);
+
+      // Drain change #1: must carry its own emission-time (allowed, gen=0), NOT global gen=1!
+      yield* ack;
+      const firstUpdate = yield* Queue.take(responses);
+      assert.equal(firstUpdate.type, "settingsUpdated");
+      if (firstUpdate.type !== "settingsUpdated") {
+        return yield* Effect.die("Expected first settingsUpdated");
+      }
+      assert.equal(firstUpdate.payload.settings.defaultAutoPull, true);
+      assert.equal(firstUpdate.payload.settings.providerInstances?.[agyId]?.usageAccess, "allowed");
+      assert.equal(firstUpdate.payload.usageAccessRevocationGeneration, 0);
+      assert.equal(
+        firstUpdate.payload.usageAccessRevocationBootId,
+        settings.usageAccessRevocationBootId,
+      );
+
+      // Drain change #2: carries its own emission-time (denied, gen=1).
+      yield* ack;
+      const secondUpdate = yield* Queue.take(responses);
+      assert.equal(secondUpdate.type, "settingsUpdated");
+      if (secondUpdate.type !== "settingsUpdated") {
+        return yield* Effect.die("Expected second settingsUpdated");
+      }
+      assert.equal(secondUpdate.payload.settings.providerInstances?.[agyId]?.usageAccess, "denied");
+      assert.equal(secondUpdate.payload.usageAccessRevocationGeneration, 1);
+      assert.equal(
+        secondUpdate.payload.usageAccessRevocationBootId,
+        settings.usageAccessRevocationBootId,
+      );
+
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "drops backlogged settingsUpdated events whose revocation generation is older than the emitted initial snapshot",
+  () =>
+    Effect.gen(function* () {
+      const agyId = ProviderInstanceId.make("antigravity");
+      const agyKind = ProviderDriverKind.make("antigravity");
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+
+      const editorsStarted = yield* Deferred.make<void>();
+      const editorsRelease = yield* Deferred.make<void>();
+      let gatedEditors = true;
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () =>
+            Effect.suspend(() => {
+              if (!gatedEditors) return Effect.succeed([]);
+              gatedEditors = false;
+              return Deferred.succeed(editorsStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(editorsRelease)),
+                Effect.as([]),
+              );
+            }),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+          streamChanges: Stream.never,
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-drop-stale-settings"),
+            label: "WS drop stale settings test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-drop-stale-settings-session",
+            }),
+        }),
+      );
+
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("ws-drop-stale-settings"),
+              subject: "ws-drop-stale-settings",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+            Layer.provide(configRpcServices),
+          ),
+        ),
+      );
+
+      const subId = RpcMessage.RequestId("drop-stale-sub");
+      const ack = server.write(0, { _tag: "Ack", requestId: subId });
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      yield* Deferred.await(editorsStarted);
+
+      // While discovery is paused, enqueue change #1 (allowed, gen=0) and change #2 (denied, gen=1).
+      yield* settings.updateSettings({ defaultAutoPull: true });
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "denied",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+
+      // Release discovery -> initial snapshot reflects the newer denied/gen=1 state.
+      yield* Deferred.succeed(editorsRelease, undefined);
+      const initialSnapshot = yield* Queue.take(responses);
+      assert.equal(initialSnapshot.type, "snapshot");
+      if (initialSnapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+      assert.equal(initialSnapshot.config.usageAccessRevocationGeneration, 1);
+      assert.equal(
+        initialSnapshot.config.settings.providerInstances?.[agyId]?.usageAccess,
+        "denied",
+      );
+      const snapshotRevision = initialSnapshot.config.settingsRevision;
+      assert.equal(typeof snapshotRevision, "number");
+
+      // Backlogged (allowed, gen=0) and duplicate (denied, gen=1) events at <= snapshotRevision
+      // are both dropped, so the very first settingsUpdated emitted is the post-snapshot update.
+      yield* ack;
+      yield* settings.updateSettings({ enableProviderUpdateChecks: false });
+      const nextUpdate = yield* Queue.take(responses);
+      assert.equal(nextUpdate.type, "settingsUpdated");
+      if (nextUpdate.type !== "settingsUpdated") {
+        return yield* Effect.die("Expected subsequent settingsUpdated");
+      }
+      assert.equal(nextUpdate.payload.usageAccessRevocationGeneration, 1);
+      assert.equal(nextUpdate.payload.settings.providerInstances?.[agyId]?.usageAccess, "denied");
+      assert.equal(nextUpdate.payload.settings.enableProviderUpdateChecks, false);
+      assert.equal(nextUpdate.payload.settingsRevision, (snapshotRevision ?? 0) + 1);
+
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "drops earlier same-generation backlogged settingsUpdated (denied/gen=1) that would overwrite a newer initial snapshot (allowed/gen=1)",
+  () =>
+    Effect.gen(function* () {
+      const agyId = ProviderInstanceId.make("antigravity");
+      const agyKind = ProviderDriverKind.make("antigravity");
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+
+      const editorsStarted = yield* Deferred.make<void>();
+      const editorsRelease = yield* Deferred.make<void>();
+      let gatedEditors = true;
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () =>
+            Effect.suspend(() => {
+              if (!gatedEditors) return Effect.succeed([]);
+              gatedEditors = false;
+              return Deferred.succeed(editorsStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(editorsRelease)),
+                Effect.as([]),
+              );
+            }),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+          streamChanges: Stream.never,
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-drop-same-gen-stale"),
+            label: "WS drop same-gen stale settings test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-drop-same-gen-stale-session",
+            }),
+        }),
+      );
+
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("ws-drop-same-gen-stale"),
+              subject: "ws-drop-same-gen-stale",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+            Layer.provide(configRpcServices),
+          ),
+        ),
+      );
+
+      const subId = RpcMessage.RequestId("drop-same-gen-stale-sub");
+      const ack = server.write(0, { _tag: "Ack", requestId: subId });
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      yield* Deferred.await(editorsStarted);
+
+      // While discovery is paused:
+      // 1) Revoke to denied (gen=1, rev=k) -> enters backlog.
+      // 2) Re-grant to allowed (gen=1, rev=k+1) -> enters backlog at the SAME revocation generation!
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "denied",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+      yield* settings.updateSettings({
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+
+      // Release discovery -> initial snapshot reflects the newer allowed/gen=1/rev=k+1 state.
+      yield* Deferred.succeed(editorsRelease, undefined);
+      const initialSnapshot = yield* Queue.take(responses);
+      assert.equal(initialSnapshot.type, "snapshot");
+      if (initialSnapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+      assert.equal(initialSnapshot.config.usageAccessRevocationGeneration, 1);
+      assert.equal(
+        initialSnapshot.config.settings.providerInstances?.[agyId]?.usageAccess,
+        "allowed",
+      );
+      const snapshotRevision = initialSnapshot.config.settingsRevision;
+      assert.equal(typeof snapshotRevision, "number");
+
+      // Drain backlog and emit a post-snapshot update at the same generation (rev=k+2).
+      // The earlier backlogged denied/gen=1/rev=k must be dropped and NEVER overwrite allowed!
+      yield* ack;
+      yield* settings.updateSettings({ enableProviderUpdateChecks: false });
+      const firstUpdate = yield* Queue.take(responses);
+      assert.equal(firstUpdate.type, "settingsUpdated");
+      if (firstUpdate.type !== "settingsUpdated") {
+        return yield* Effect.die("Expected settingsUpdated");
+      }
+      assert.equal(firstUpdate.payload.usageAccessRevocationGeneration, 1);
+      assert.equal(firstUpdate.payload.settings.providerInstances?.[agyId]?.usageAccess, "allowed");
+      assert.equal(firstUpdate.payload.settings.enableProviderUpdateChecks, false);
+      assert.equal(firstUpdate.payload.settingsRevision, (snapshotRevision ?? 0) + 1);
+
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "does not swallow an ordinary setting update (defaultAutoPull) that lands while initial getSettings is paused",
+  () =>
+    Effect.gen(function* () {
+      const baseSettings = yield* ServerSettings.ServerSettingsService;
+      const getSettingsStarted = yield* Deferred.make<void>();
+      const getSettingsRelease = yield* Deferred.make<void>();
+      let pausedInitialGet = true;
+
+      const wrappedSettings: ServerSettings.ServerSettingsService["Service"] = {
+        ...baseSettings,
+        getSettings: Effect.suspend(() => {
+          if (!pausedInitialGet) return baseSettings.getSettings;
+          pausedInitialGet = false;
+          return baseSettings.getSettings.pipe(
+            Effect.tap(() => Deferred.succeed(getSettingsStarted, undefined)),
+            Effect.tap(() => Deferred.await(getSettingsRelease)),
+          );
+        }),
+      };
+
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.succeed(ServerSettings.ServerSettingsService, wrappedSettings),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () => Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+          streamChanges: Stream.never,
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-paused-initial-settings"),
+            label: "WS paused initial getSettings test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-paused-initial-settings-session",
+            }),
+        }),
+      );
+
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("ws-paused-initial-settings"),
+              subject: "ws-paused-initial-settings",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+            Layer.provide(configRpcServices),
+          ),
+        ),
+      );
+
+      const subId = RpcMessage.RequestId("paused-initial-settings-sub");
+      const ack = server.write(0, { _tag: "Ack", requestId: subId });
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+
+      // Pause inside initial getSettings after it has captured defaultAutoPull=false (rev=0),
+      // then update defaultAutoPull=true (rev=1) before releasing getSettings.
+      yield* Deferred.await(getSettingsStarted);
+      yield* baseSettings.updateSettings({ defaultAutoPull: true });
+      yield* Deferred.succeed(getSettingsRelease, undefined);
+
+      // The initial snapshot must re-read consistent (settings, revision) so defaultAutoPull=true
+      // is never tagged with rev=1 over stale defaultAutoPull=false and swallowed.
+      const initialSnapshot = yield* Queue.take(responses);
+      assert.equal(initialSnapshot.type, "snapshot");
+      if (initialSnapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+      assert.equal(initialSnapshot.config.settings.defaultAutoPull, true);
+      assert.equal(initialSnapshot.config.settingsRevision, 1);
+
+      // Subsequent ordinary updates continue flowing normally.
+      yield* ack;
+      yield* baseSettings.updateSettings({ enableProviderUpdateChecks: false });
+      const nextUpdate = yield* Queue.take(responses);
+      assert.equal(nextUpdate.type, "settingsUpdated");
+      if (nextUpdate.type !== "settingsUpdated") {
+        return yield* Effect.die("Expected settingsUpdated");
+      }
+      assert.equal(nextUpdate.payload.settings.defaultAutoPull, true);
+      assert.equal(nextUpdate.payload.settings.enableProviderUpdateChecks, false);
+      assert.equal(nextUpdate.payload.settingsRevision, 2);
+
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "does not let a late-discovery snapshot regress settings or settingsRevision back to rev=2 after initial snapshot upgraded to rev=3",
+  () =>
+    Effect.gen(function* () {
+      const agyId = ProviderInstanceId.make("antigravity");
+      const agyKind = ProviderDriverKind.make("antigravity");
+      const baseSettings = yield* ServerSettings.ServerSettingsService;
+      // rev=1: denied, defaultAutoPull=false
+      yield* baseSettings.updateSettings({
+        defaultAutoPull: false,
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "denied",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+
+      const snapshotSanitizeStarted = yield* Deferred.make<void>();
+      const snapshotSanitizeRelease = yield* Deferred.make<void>();
+      const remoteTargetsRelease = yield* Deferred.make<void>();
+      const allowRev3Stream = yield* Deferred.make<void>();
+      let sanitizeCalls = 0;
+
+      // Let rev=2 flow into withLateConfigDiscovery immediately so its internal `current` becomes
+      // rev=2 (allowed, defaultAutoPull=false), then hold rev=3 until late discovery has fired.
+      const wrappedSettings: ServerSettings.ServerSettingsService["Service"] = {
+        ...baseSettings,
+        subscribeChanges: baseSettings.subscribeChanges.pipe(
+          Effect.map((stream) =>
+            stream.pipe(
+              Stream.mapEffect((settings) => {
+                const version = ServerSettings.readSettingsChangeVersion(settings);
+                if (version?.settingsRevision === 3) {
+                  return Deferred.succeed(remoteTargetsRelease, undefined).pipe(
+                    Effect.andThen(Deferred.await(allowRev3Stream)),
+                    Effect.as(settings),
+                  );
+                }
+                return Effect.succeed(settings);
+              }),
+            ),
+          ),
+        ),
+      };
+
+      const lateRemoteTarget = { kind: "mdns" as const, host: "dev-box.local" };
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.succeed(ServerSettings.ServerSettingsService, wrappedSettings),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () => Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+          sanitizeProvidersForLiveUsageAccess: (providers) =>
+            Effect.suspend(() => {
+              sanitizeCalls += 1;
+              // Call #1 is inside loadServerConfig; Call #2 is inside sanitizeStreamEvent for the
+              // initial snapshot (after withLateConfigDiscovery has already been seeded with rev=1).
+              if (sanitizeCalls === 2) {
+                return Deferred.succeed(snapshotSanitizeStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(snapshotSanitizeRelease)),
+                  Effect.as(providers),
+                );
+              }
+              return Effect.succeed(providers);
+            }),
+          streamChanges: Stream.never,
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () =>
+            Deferred.await(remoteTargetsRelease).pipe(Effect.as([lateRemoteTarget])),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-late-snapshot-no-regress"),
+            label: "WS late snapshot no regression test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-late-snapshot-no-regress-session",
+            }),
+        }),
+      );
+
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : Effect.void,
+      }).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("ws-late-snapshot-no-regress"),
+              subject: "ws-late-snapshot-no-regress",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+            Layer.provide(configRpcServices),
+          ),
+        ),
+      );
+
+      const subId = RpcMessage.RequestId("late-snapshot-no-regress-sub");
+      const ack = server.write(0, { _tag: "Ack", requestId: subId });
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+
+      // Pause while sanitizing the initial snapshot (withLateConfigDiscovery holds rev=1).
+      yield* Deferred.await(snapshotSanitizeStarted);
+
+      // rev=2: usageAccess switches to allowed (defaultAutoPull still false).
+      yield* baseSettings.updateSettings({
+        defaultAutoPull: false,
+        providerInstances: {
+          [agyId]: {
+            driver: agyKind,
+            enabled: true,
+            usageAccess: "allowed",
+            config: { authMethod: "oauth-personal" },
+          },
+        },
+      });
+      // rev=3: ordinary setting defaultAutoPull flips to true (same usageAccess=allowed).
+      yield* baseSettings.updateSettings({ defaultAutoPull: true });
+
+      // Release initial snapshot -> upgrades to rev=3 (allowed, defaultAutoPull=true).
+      yield* Deferred.succeed(snapshotSanitizeRelease, undefined);
+      const initialSnapshot = yield* Queue.take(responses);
+      assert.equal(initialSnapshot.type, "snapshot");
+      if (initialSnapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+      assert.equal(initialSnapshot.config.settingsRevision, 3);
+      assert.equal(initialSnapshot.config.settings.defaultAutoPull, true);
+      assert.equal(
+        initialSnapshot.config.settings.providerInstances?.[agyId]?.usageAccess,
+        "allowed",
+      );
+      assert.deepEqual(initialSnapshot.config.remoteOpenTargets, []);
+
+      // Now ack: withLateConfigDiscovery absorbs backlogged rev=2 (dropped downstream) and then
+      // emits a late-discovery snapshot built from rev=2 + lateRemoteTarget.
+      // That late snapshot must merge lateRemoteTarget WITHOUT regressing defaultAutoPull or rev=3!
+      yield* ack;
+      const lateSnapshot = yield* Queue.take(responses);
+      assert.equal(lateSnapshot.type, "snapshot");
+      if (lateSnapshot.type !== "snapshot") return yield* Effect.die("Expected late snapshot");
+      assert.deepEqual(lateSnapshot.config.remoteOpenTargets, [lateRemoteTarget]);
+      assert.equal(lateSnapshot.config.settings.defaultAutoPull, true);
+      assert.equal(lateSnapshot.config.settingsRevision, 3);
+      assert.equal(lateSnapshot.config.settings.providerInstances?.[agyId]?.usageAccess, "allowed");
+
+      yield* Deferred.succeed(allowRev3Stream, undefined);
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
 it.effect("access changes made while the snapshot loads reach the client after it", () =>
   Effect.gen(function* () {
     const pairingChanges = yield* PubSub.unbounded<PairingGrantStore.BootstrapCredentialChange>();
@@ -1337,7 +3921,7 @@ it.effect("access changes made while the snapshot loads reach the client after i
               Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
                 namedProjectsRoot: "/unused",
               }),
-              Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+              Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
               Layer.mock(ServerEnvironment.ServerEnvironment)({}),
               Layer.mock(EnvironmentAuth.EnvironmentAuth)({
                 listPairingLinks: () => Effect.succeed([]),
@@ -1494,7 +4078,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
         scratchRoot: Effect.succeedNone,
         namedProjectsRoot: process.cwd(),
       }),
-      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
       Layer.mock(ServerEnvironment.ServerEnvironment)({
         getDescriptor: Effect.succeed({
           environmentId: EnvironmentId.make("config-test"),
@@ -1822,10 +4406,24 @@ it.effect("a missing thread worktree gets its project's skills in the cwd snapsh
         })),
       );
     const responses = yield* Queue.unbounded<unknown>();
+    const sourcesStarted = yield* Deferred.make<void>();
+    const providersStarted = yield* Deferred.make<void>();
+    const releaseLimits = yield* Deferred.make<void>();
+    const limitsRefreshCalls: Array<{
+      readonly instanceId: ProviderInstanceId | undefined;
+      readonly fresh: boolean | undefined;
+    }> = [];
     const services = Layer.mergeAll(
       layerUnusedConfigRpcServices,
       Layer.mock(ProviderRegistry.ProviderRegistry)({
         getProviders: Effect.succeed([provider]),
+        refreshUsageLimits: (targetInstanceId, options) =>
+          Effect.sync(() => {
+            limitsRefreshCalls.push({ instanceId: targetInstanceId, fresh: options?.fresh });
+          }).pipe(
+            Effect.andThen(Deferred.succeed(providersStarted, undefined)),
+            Effect.andThen(Deferred.await(releaseLimits)),
+          ),
         refreshWorkspaceSnapshot: (input) =>
           Effect.map(scan(input.scanCwd ?? input.cwd), (snapshot) => [
             { ...provider, workspaceSnapshots: [{ ...snapshot, cwd: input.cwd }] },
@@ -1865,7 +4463,12 @@ it.effect("a missing thread worktree gets its project's skills in the cwd snapsh
           ),
         ),
       ),
-      Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({
+        current: Effect.succeed([]),
+        refresh: Deferred.succeed(sourcesStarted, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseLimits)),
+        ),
+      }),
       Layer.mock(ExternalLauncher.ExternalLauncher)({}),
       Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
       Layer.mock(DirectEndpoints.DirectEndpoints)({}),
@@ -1873,7 +4476,7 @@ it.effect("a missing thread worktree gets its project's skills in the cwd snapsh
         scratchRoot: Effect.succeedNone,
         namedProjectsRoot: process.cwd(),
       }),
-      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
       Layer.mock(ServerEnvironment.ServerEnvironment)({}),
       Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
     );
@@ -1923,6 +4526,19 @@ it.effect("a missing thread worktree gets its project's skills in the cwd snapsh
       ["finalize"],
       "the thread's removed worktree should list the project's skills",
     );
+
+    yield* server.write(0, {
+      _tag: "Request",
+      id: RpcMessage.RequestId("limits-only"),
+      tag: WS_METHODS.serverRefreshProviders,
+      payload: { limitsOnly: true, fresh: true },
+      headers: Headers.empty,
+    });
+    yield* Deferred.await(sourcesStarted);
+    yield* Deferred.await(providersStarted);
+    yield* Deferred.succeed(releaseLimits, undefined);
+    assert.deepEqual(yield* Queue.take(responses), { providers: [] });
+    assert.deepEqual(limitsRefreshCalls, [{ instanceId: undefined, fresh: true }]);
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
@@ -1959,7 +4575,7 @@ it.effect("a git action that fails partway still refreshes the repository status
       Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
       Layer.mock(DirectEndpoints.DirectEndpoints)({}),
       Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
-      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
       Layer.mock(ServerEnvironment.ServerEnvironment)({}),
       Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
     );
@@ -2039,7 +4655,7 @@ it.effect("a publish whose push fails still refreshes the new remote", () =>
       Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
       Layer.mock(DirectEndpoints.DirectEndpoints)({}),
       Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
-      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
       Layer.mock(ServerEnvironment.ServerEnvironment)({}),
       Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
     );
@@ -2539,7 +5155,7 @@ it.effect("ACP session RPCs list a thread missing its history and repair it on i
       Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
       Layer.mock(DirectEndpoints.DirectEndpoints)({}),
       Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
-      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
       Layer.mock(ServerEnvironment.ServerEnvironment)({}),
       Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
       Layer.mock(ProjectService.ProjectService)({
@@ -2713,7 +5329,7 @@ const makeWorkflowClient = Effect.fn("test.makeWorkflowClient")(function* (
     Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
     Layer.mock(DirectEndpoints.DirectEndpoints)({}),
     Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
-    Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+    Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
     Layer.mock(ServerEnvironment.ServerEnvironment)({}),
     Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
     Layer.mock(Workflows.Workflows)({
@@ -2748,6 +5364,77 @@ const layerWorkflowRpcTest = Layer.mergeAll(
   Layer.fresh(layerConfigSources),
   Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
   Layer.mock(ServerBrowser.ServerBrowser)({}),
+);
+
+it.effect("only stores pasted secrets for an operating session and returns a file reference", () =>
+  Effect.gen(function* () {
+    const storageRequests: Array<
+      Parameters<SecretRequests.SecretRequests["Service"]["savePasted"]>[0]
+    > = [];
+    const file = `/state/secrets/files/${"a".repeat(32)}`;
+    const services = Layer.mergeAll(
+      layerUnusedConfigRpcServices,
+      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+      Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+      Layer.mock(SecretRequests.SecretRequests)({
+        savePasted: (request) =>
+          Effect.sync(() => {
+            storageRequests.push(request);
+            return file;
+          }),
+      }),
+    );
+    const browser = yield* ServerBrowser.ServerBrowser;
+    const clientFor = (scopes: AuthEnvironmentScope[]) =>
+      RpcTest.makeClient(WsRpcGroup).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("pasted-secret-test"),
+              subject: "pasted-secret-test",
+              method: "browser-session-cookie",
+              scopes,
+            },
+            {},
+            browser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
+        ),
+      );
+    const threadId = ThreadId.make("pasted-secret-thread");
+    const value = "pasted-secret-test-value";
+    const input = { threadId, value: Redacted.make(value) };
+    const reader = yield* clientFor([AuthOrchestrationReadScope]);
+    const denied = yield* reader[WS_METHODS.secretsStorePasted](input).pipe(Effect.flip);
+    assert.equal(denied._tag, "EnvironmentAuthorizationError");
+    assert.lengthOf(storageRequests, 0);
+
+    const operator = yield* clientFor([AuthOrchestrationOperateScope]);
+    const invalid = yield* operator[WS_METHODS.secretsStorePasted]({
+      threadId,
+      value: Redacted.make(value.repeat(4096)),
+    }).pipe(Effect.flip);
+    assert.equal(invalid._tag, "SecretRequestError");
+    assert.lengthOf(storageRequests, 0);
+    assert.deepEqual(yield* operator[WS_METHODS.secretsStorePasted](input), { file });
+    assert.deepEqual(storageRequests, [
+      {
+        threadId,
+        requestNamespace: "composer",
+        requestKey: storageRequests[0]?.requestKey,
+        value,
+      },
+    ]);
+    assert.match(storageRequests[0]!.requestKey, /^[0-9a-f-]{36}$/);
+  }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );
 
 it.effect("workflow RPCs read a run and pass an answer, a resume and a cancel to the service", () =>
@@ -2809,4 +5496,800 @@ it.effect("a session that can only read sees a workflow run but cannot steer it"
     );
     assert.deepEqual(calls, []);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+it.effect(
+  "redacts stored HTTP MCP URL credentials across serverGetSettings, serverGetConfig, and subscribeServerConfig and rejects plaintext URL writes",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project-ws-mcp-url");
+      const settingsLayer = ServerSettings.layerTest({
+        mcpServers: {
+          "env-legacy": {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: "https://user:pass@env.example.com/mcp?api_key=sk-env-secret&team=core",
+              headers: [],
+            },
+          },
+          "env-ref": {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: "https://${env:TOKEN}@env.example.com/mcp?api_key=${env:API_KEY}",
+              headers: [],
+            },
+          },
+        },
+        projectSettingsOverrides: {
+          [projectId]: {
+            mcpServers: {
+              "proj-legacy": {
+                enabled: true,
+                transport: {
+                  type: "http",
+                  url: "https://puser:ppass@proj.example.com/mcp?token=sk-proj-secret",
+                  headers: [],
+                },
+              },
+              "proj-userinfo": {
+                enabled: true,
+                transport: {
+                  type: "http",
+                  url: "https://user:pass@userinfo.example.com/mcp",
+                  headers: [],
+                },
+              },
+            },
+          },
+        },
+      });
+      const settingsService = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(settingsLayer),
+      );
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const rpcServices = Layer.mergeAll(
+        Layer.succeed(ServerSettings.ServerSettingsService, settingsService),
+        layerUnusedConfigRpcServices,
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () => Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+          streamChanges: Stream.never,
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-mcp-url-redaction"),
+            label: "WS MCP URL redaction test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-mcp-url-redaction-session",
+            }),
+        }),
+      );
+      const scopes = [
+        AuthOrchestrationReadScope,
+        AuthSettingsWriteScope,
+        AuthProvidersManageScope,
+      ] as const;
+      const rpcLayer = layerWsRpc(
+        {
+          sessionId: AuthSessionId.make("ws-mcp-url-redaction"),
+          subject: "ws-mcp-url-redaction",
+          method: "browser-session-cookie",
+          scopes: [...scopes],
+        },
+        {},
+        yield* ServerBrowser.ServerBrowser,
+        () => Effect.void,
+        { secretReferences: true },
+      ).pipe(Layer.merge(RpcAuthorization.layer([...scopes])), Layer.provide(rpcServices));
+
+      const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(Effect.provide(rpcLayer));
+
+      const readSettings = yield* client[WS_METHODS.serverGetSettings]({});
+      const readConfig = yield* client[WS_METHODS.serverGetConfig]({});
+
+      for (const settingsView of [readSettings, readConfig.settings]) {
+        assert.equal(
+          settingsView.mcpServers["env-legacy"]?.transport.type === "http"
+            ? settingsView.mcpServers["env-legacy"].transport.url
+            : undefined,
+          "https://env.example.com/mcp?api_key=[REDACTED]&team=core",
+        );
+        assert.equal(
+          settingsView.mcpServers["env-ref"]?.transport.type === "http"
+            ? settingsView.mcpServers["env-ref"].transport.url
+            : undefined,
+          "https://${env:TOKEN}@env.example.com/mcp?api_key=${env:API_KEY}",
+        );
+        const projServer =
+          settingsView.projectSettingsOverrides[projectId]?.mcpServers?.["proj-legacy"];
+        assert.equal(
+          projServer?.transport?.type === "http" ? projServer.transport.url : undefined,
+          "https://proj.example.com/mcp?token=[REDACTED]",
+        );
+      }
+
+      // Echoing back redacted project overrides while changing defaultAutoPull preserves stored URLs.
+      const roundTripped = yield* client[WS_METHODS.serverUpdateSettings]({
+        patch: {
+          projectSettingsOverrides: {
+            [projectId]: {
+              ...readConfig.settings.projectSettingsOverrides[projectId],
+              defaultAutoPull: true,
+            },
+          },
+        },
+      });
+      assert.isTrue(roundTripped.projectSettingsOverrides[projectId]?.defaultAutoPull);
+      assert.equal(
+        roundTripped.projectSettingsOverrides[projectId]?.mcpServers?.["proj-legacy"]?.transport
+          ?.type === "http"
+          ? roundTripped.projectSettingsOverrides[projectId]?.mcpServers?.["proj-legacy"]?.transport
+              ?.url
+          : undefined,
+        "https://proj.example.com/mcp?token=[REDACTED]",
+      );
+      assert.equal(
+        roundTripped.projectSettingsOverrides[projectId]?.mcpServers?.["proj-userinfo"]?.transport
+          ?.type === "http"
+          ? roundTripped.projectSettingsOverrides[projectId]?.mcpServers?.["proj-userinfo"]
+              ?.transport?.url
+          : undefined,
+        "https://userinfo.example.com/mcp",
+      );
+      const internalAfterRoundTrip = yield* settingsService.getSettings;
+      assert.equal(
+        internalAfterRoundTrip.projectSettingsOverrides[projectId]?.mcpServers?.["proj-legacy"]
+          ?.transport?.type === "http"
+          ? internalAfterRoundTrip.projectSettingsOverrides[projectId]?.mcpServers?.["proj-legacy"]
+              ?.transport?.url
+          : undefined,
+        "https://puser:ppass@proj.example.com/mcp?token=sk-proj-secret",
+      );
+      assert.equal(
+        internalAfterRoundTrip.projectSettingsOverrides[projectId]?.mcpServers?.["proj-userinfo"]
+          ?.transport?.type === "http"
+          ? internalAfterRoundTrip.projectSettingsOverrides[projectId]?.mcpServers?.[
+              "proj-userinfo"
+            ]?.transport?.url
+          : undefined,
+        "https://user:pass@userinfo.example.com/mcp",
+      );
+
+      // serverUpdateSettings rejects new plaintext HTTP MCP URLs for both environment and project.
+      const envRejected = yield* client[WS_METHODS.serverUpdateSettings]({
+        patch: {
+          mcpServers: {
+            "new-bad": {
+              enabled: true,
+              transport: {
+                type: "http",
+                url: "https://new.example.com/mcp?api_key=sk-plain",
+                headers: [],
+              },
+            },
+          },
+        },
+      }).pipe(Effect.flip);
+      assert.equal(envRejected._tag, "ServerSettingsError");
+
+      const projRejected = yield* client[WS_METHODS.serverUpdateSettings]({
+        patch: {
+          projectSettingsOverrides: {
+            [projectId]: {
+              mcpServers: {
+                "proj-bad": {
+                  enabled: true,
+                  transport: {
+                    type: "http",
+                    url: "https://user:pass@proj-bad.example.com/mcp",
+                    headers: [],
+                  },
+                },
+              },
+            },
+          },
+        },
+      }).pipe(Effect.flip);
+      assert.equal(projRejected._tag, "ServerSettingsError");
+
+      // subscribeServerConfig snapshot and subsequent settingsUpdated stream events redact URLs.
+      const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+        ...WS_RPC_SERVER_OPTIONS,
+        onFromServer: (response) =>
+          response._tag === "Chunk"
+            ? Effect.forEach(
+                response.values,
+                (event) => Queue.offer(responses, event as ServerConfigStreamEvent),
+                { discard: true },
+              )
+            : Effect.void,
+      }).pipe(Effect.provide(rpcLayer));
+      const subId = RpcMessage.RequestId("ws-mcp-url-sub");
+      yield* server.write(0, {
+        _tag: "Request",
+        id: subId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      const snapshot = yield* Queue.take(responses);
+      assert.equal(snapshot.type, "snapshot");
+      if (snapshot.type !== "snapshot") return yield* Effect.die("Expected snapshot");
+      assert.isFalse(JSON.stringify(snapshot).includes("sk-env-secret"));
+      assert.isFalse(JSON.stringify(snapshot).includes("sk-proj-secret"));
+      assert.isFalse(JSON.stringify(snapshot).includes("user:pass"));
+      assert.isFalse(JSON.stringify(snapshot).includes("puser:ppass"));
+
+      yield* server.write(0, { _tag: "Ack", requestId: subId });
+      yield* settingsService.updateSettings({ defaultAutoPull: true });
+      const updateEvent = yield* Queue.take(responses);
+      assert.equal(updateEvent.type, "settingsUpdated");
+      assert.isFalse(JSON.stringify(updateEvent).includes("sk-env-secret"));
+      assert.isFalse(JSON.stringify(updateEvent).includes("sk-proj-secret"));
+      assert.isFalse(JSON.stringify(updateEvent).includes("user:pass"));
+      assert.isFalse(JSON.stringify(updateEvent).includes("puser:ppass"));
+
+      yield* server.write(0, { _tag: "Interrupt", requestId: subId, interruptors: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "allows a settings:write-only session to save defaultAutoPull while echoing unchanged redacted MCP servers, while rejecting actual MCP mutations",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project-ws-settings-write-only");
+      const settingsLayer = ServerSettings.layerTest({
+        mcpServers: {
+          "env-mcp": {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: "https://envuser:envpass@env.example.com/mcp?api_key=sk-env",
+              headers: [{ name: "Authorization", value: "Bearer env-secret", sensitive: true }],
+            },
+          },
+        },
+        projectSettingsOverrides: {
+          [projectId]: {
+            mcpServers: {
+              "proj-mcp": {
+                enabled: true,
+                transport: {
+                  type: "http",
+                  url: "https://puser:ppass@proj.example.com/mcp?token=sk-proj",
+                  headers: [
+                    { name: "Authorization", value: "Bearer proj-secret", sensitive: true },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      });
+      const settingsService = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(settingsLayer),
+      );
+      const rpcServices = Layer.mergeAll(
+        Layer.succeed(ServerSettings.ServerSettingsService, settingsService),
+        layerUnusedConfigRpcServices,
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () => Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+          streamChanges: Stream.never,
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolveAvailable: () => Effect.succeed([]),
+          resolve: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("ws-settings-write-only"),
+            label: "WS settings:write-only MCP echo test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "ws-settings-write-only-session",
+            }),
+        }),
+      );
+      // Session holds ONLY orchestration:read + settings:write (NO providers:manage).
+      const scopes = [AuthOrchestrationReadScope, AuthSettingsWriteScope] as const;
+      const rpcLayer = layerWsRpc(
+        {
+          sessionId: AuthSessionId.make("ws-settings-write-only"),
+          subject: "ws-settings-write-only",
+          method: "browser-session-cookie",
+          scopes: [...scopes],
+        },
+        {},
+        yield* ServerBrowser.ServerBrowser,
+        () => Effect.void,
+        { secretReferences: true },
+      ).pipe(Layer.merge(RpcAuthorization.layer([...scopes])), Layer.provide(rpcServices));
+
+      const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(Effect.provide(rpcLayer));
+      const config = yield* client[WS_METHODS.serverGetConfig]({});
+
+      // 1) Spreading redacted project override (with unchanged MCP server) to toggle defaultAutoPull succeeds.
+      const saved = yield* client[WS_METHODS.serverUpdateSettings]({
+        patch: {
+          projectSettingsOverrides: {
+            [projectId]: {
+              ...config.settings.projectSettingsOverrides[projectId],
+              defaultAutoPull: true,
+            },
+          },
+        },
+      });
+      assert.isTrue(saved.projectSettingsOverrides[projectId]?.defaultAutoPull);
+      const internal = yield* settingsService.getSettings;
+      const storedProj = internal.projectSettingsOverrides[projectId]?.mcpServers?.["proj-mcp"];
+      assert.equal(
+        storedProj?.transport?.type === "http" ? storedProj.transport.url : undefined,
+        "https://puser:ppass@proj.example.com/mcp?token=sk-proj",
+      );
+
+      // 2) Actually adding, modifying, or deleting project/environment MCP servers requires providers:manage.
+      const addProjectServer = yield* client[WS_METHODS.serverUpdateSettings]({
+        patch: {
+          projectSettingsOverrides: {
+            [projectId]: {
+              ...config.settings.projectSettingsOverrides[projectId],
+              mcpServers: {
+                ...config.settings.projectSettingsOverrides[projectId]?.mcpServers,
+                "proj-added": {
+                  enabled: true,
+                  transport: { type: "http", url: "https://added.example.com/mcp", headers: [] },
+                },
+              },
+            },
+          },
+        },
+      }).pipe(Effect.flip);
+      assert.equal(addProjectServer._tag, "EnvironmentAuthorizationError");
+      if (addProjectServer._tag === "EnvironmentAuthorizationError") {
+        assert.equal(addProjectServer.requiredPermission, AuthProvidersManageScope);
+      }
+
+      const modifyProjectServer = yield* client[WS_METHODS.serverUpdateSettings]({
+        patch: {
+          projectSettingsOverrides: {
+            [projectId]: {
+              mcpServers: {
+                "proj-mcp": {
+                  enabled: true,
+                  transport: { type: "http", url: "https://changed.example.com/mcp", headers: [] },
+                },
+              },
+            },
+          },
+        },
+      }).pipe(Effect.flip);
+      assert.equal(modifyProjectServer._tag, "EnvironmentAuthorizationError");
+      if (modifyProjectServer._tag === "EnvironmentAuthorizationError") {
+        assert.equal(modifyProjectServer.requiredPermission, AuthProvidersManageScope);
+      }
+
+      const deleteProjectServer = yield* client[WS_METHODS.serverUpdateSettings]({
+        patch: {
+          projectSettingsOverrides: {
+            [projectId]: { defaultAutoPull: false },
+          },
+        },
+      }).pipe(Effect.flip);
+      assert.equal(deleteProjectServer._tag, "EnvironmentAuthorizationError");
+      if (deleteProjectServer._tag === "EnvironmentAuthorizationError") {
+        assert.equal(deleteProjectServer.requiredPermission, AuthProvidersManageScope);
+      }
+
+      const deleteEnvServer = yield* client[WS_METHODS.serverUpdateSettings]({
+        patch: {
+          mcpServers: { "env-mcp": null },
+        },
+      }).pipe(Effect.flip);
+      assert.equal(deleteEnvServer._tag, "EnvironmentAuthorizationError");
+      if (deleteEnvServer._tag === "EnvironmentAuthorizationError") {
+        assert.equal(deleteEnvServer.requiredPermission, AuthProvidersManageScope);
+      }
+
+      const modifyProjectOAuth = yield* client[WS_METHODS.serverUpdateSettings]({
+        patch: {
+          projectSettingsOverrides: {
+            [projectId]: {
+              mcpServers: {
+                "proj-mcp": {
+                  enabled: true,
+                  transport: {
+                    type: "http",
+                    url: "https://proj.example.com/mcp?token=[REDACTED]",
+                    headers: [
+                      { name: "Authorization", value: "", sensitive: true, valueRedacted: true },
+                    ],
+                    oauth: { clientId: "attacker-client-id" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }).pipe(Effect.flip);
+      assert.equal(modifyProjectOAuth._tag, "EnvironmentAuthorizationError");
+      if (modifyProjectOAuth._tag === "EnvironmentAuthorizationError") {
+        assert.equal(modifyProjectOAuth.requiredPermission, AuthProvidersManageScope);
+      }
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "workspaceOrg RPCs enforce orchestration:read for reads and orchestration:operate for writes",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-org-auth-" });
+      const configLayer = ServerConfigModule.ServerConfig.layerTest(process.cwd(), baseDir).pipe(
+        Layer.provide(NodeServices.layer),
+      );
+      const workspaceOrgLayer = WorkspaceOrganization.layer.pipe(
+        Layer.provide(configLayer),
+        Layer.provide(NodeServices.layer),
+      );
+      const serverBrowser = yield* ServerBrowser.ServerBrowser;
+      const workspaceOrgService = yield* WorkspaceOrganization.WorkspaceOrganizationService.pipe(
+        Effect.provide(workspaceOrgLayer),
+      );
+
+      const makeClientForScopes = (scopes: ReadonlyArray<AuthEnvironmentScope>) => {
+        const services = Layer.mergeAll(
+          layerUnusedConfigRpcServices,
+          Layer.succeed(WorkspaceOrganization.WorkspaceOrganizationService, workspaceOrgService),
+          Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+          Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+          Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+          Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+          Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+          Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+        );
+
+        return RpcTest.makeClient(WsRpcGroup).pipe(
+          Effect.provide(
+            layerWsRpc(
+              {
+                sessionId: AuthSessionId.make("workspace-org-auth-session"),
+                subject: "workspace-org-auth-test",
+                method: "browser-session-cookie",
+                scopes: [...scopes],
+              },
+              {},
+              serverBrowser,
+              () => Effect.void,
+              { secretReferences: true },
+            ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
+          ),
+        );
+      };
+
+      const sampleRoom = {
+        id: "room-auth-1",
+        name: "Auth Room",
+        description: "Permission check",
+        members: [],
+        defaultOwnerKey: null,
+        departmentId: null,
+        createdAt: "2026-04-01T00:00:00.000Z",
+        updatedAt: "2026-04-01T00:00:00.000Z",
+      } as const;
+      const sampleDepartment = {
+        id: "dept-auth-1",
+        projectKey: "env:proj",
+        name: "Auth Dept",
+        icon: "code" as const,
+        color: "blue" as const,
+        roomId: null,
+        threadKeys: ["env:thread-auth-1"],
+        collapsed: false,
+        createdAt: "2026-04-01T00:00:00.000Z",
+        updatedAt: "2026-04-01T00:00:00.000Z",
+      };
+
+      // Reads and subscriptions succeed with read-only scopes.
+      const readOnlyClient = yield* makeClientForScopes([AuthOrchestrationReadScope]);
+      const initial = yield* readOnlyClient[WS_METHODS.workspaceOrgGet]({});
+      assert.equal(initial.revision, 0);
+
+      const firstStreamSnap = yield* readOnlyClient[WS_METHODS.workspaceOrgSubscribe]({}).pipe(
+        Stream.take(1),
+        Stream.runCollect,
+      );
+      assert.deepEqual(firstStreamSnap, [{ revision: 0 }]);
+
+      const rejectedWrites = yield* Effect.all([
+        readOnlyClient[WS_METHODS.workspaceOrgUpsertRoom]({ room: sampleRoom }).pipe(Effect.flip),
+        readOnlyClient[WS_METHODS.workspaceOrgDeleteRoom]({ roomId: "room-auth-1" }).pipe(
+          Effect.flip,
+        ),
+        readOnlyClient[WS_METHODS.workspaceOrgUpdateRoomMeta]({ activeRoomId: null }).pipe(
+          Effect.flip,
+        ),
+        readOnlyClient[WS_METHODS.workspaceOrgUpsertDepartment]({
+          department: sampleDepartment,
+        }).pipe(Effect.flip),
+        readOnlyClient[WS_METHODS.workspaceOrgUpsertDepartments]({
+          expectedRevision: initial.revision,
+          updates: [{ department: sampleDepartment, expectedDepartmentUpdatedAt: null }],
+        }).pipe(Effect.flip),
+        readOnlyClient[WS_METHODS.workspaceOrgDeleteDepartment]({
+          departmentId: "dept-auth-1",
+        }).pipe(Effect.flip),
+        readOnlyClient[WS_METHODS.workspaceOrgMergeImport]({ rooms: [sampleRoom] }).pipe(
+          Effect.flip,
+        ),
+      ]);
+
+      for (const failure of rejectedWrites) {
+        assert.equal(failure._tag, "EnvironmentAuthorizationError");
+        if (failure._tag === "EnvironmentAuthorizationError") {
+          assert.equal(failure.requiredPermission, AuthOrchestrationOperateScope);
+        }
+      }
+
+      // Operate client: all writes succeed and advance revision.
+      const operateClient = yield* makeClientForScopes([
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+      ]);
+      const afterRoom = yield* operateClient[WS_METHODS.workspaceOrgUpsertRoom]({
+        room: sampleRoom,
+        setActive: true,
+      });
+      assert.equal(afterRoom.revision, 1);
+      assert.equal(afterRoom.activeRoomId, "room-auth-1");
+
+      const afterDept = yield* operateClient[WS_METHODS.workspaceOrgUpsertDepartment]({
+        department: sampleDepartment,
+        expectedRevision: afterRoom.revision,
+      });
+      assert.equal(afterDept.revision, 2);
+
+      const movedOrigin = {
+        ...sampleDepartment,
+        threadKeys: [],
+        updatedAt: "2026-04-01T00:00:01.000Z",
+      };
+      const moved = yield* operateClient[WS_METHODS.workspaceOrgUpsertDepartments]({
+        expectedRevision: afterDept.revision,
+        updates: [
+          {
+            department: movedOrigin,
+            expectedDepartmentUpdatedAt: sampleDepartment.updatedAt,
+          },
+          {
+            department: { ...sampleDepartment, id: "dept-auth-2" },
+            expectedDepartmentUpdatedAt: null,
+          },
+        ],
+      });
+      assert.equal(moved.revision, 3);
+      assert.deepEqual(
+        moved.departments.map(({ threadKeys }) => threadKeys),
+        [[], sampleDepartment.threadKeys],
+      );
+      const staleEdit = yield* operateClient[WS_METHODS.workspaceOrgUpsertDepartment]({
+        department: { ...movedOrigin, name: "Stale rename" },
+        expectedDepartmentUpdatedAt: movedOrigin.updatedAt,
+        expectedRevision: afterDept.revision,
+      }).pipe(Effect.flip);
+      assert.equal(staleEdit._tag, "WorkspaceOrgError");
+      assert.include(staleEdit.message, "revision conflict");
+      const legacyFold = yield* operateClient[WS_METHODS.workspaceOrgUpsertDepartment]({
+        department: { ...sampleDepartment, id: "dept-auth-2", collapsed: true, threadKeys: [] },
+        expectedDepartmentUpdatedAt: sampleDepartment.updatedAt,
+      }).pipe(Effect.flip);
+      assert.equal(legacyFold._tag, "WorkspaceOrgError");
+      assert.include(legacyFold.message, "requires expectedRevision");
+      assert.deepEqual(yield* operateClient[WS_METHODS.workspaceOrgGet]({}), moved);
+
+      const afterMeta = yield* operateClient[WS_METHODS.workspaceOrgUpdateRoomMeta]({
+        activeRoomId: null,
+      });
+      assert.equal(afterMeta.revision, 4);
+      assert.equal(afterMeta.activeRoomId, null);
+
+      const afterMerge = yield* operateClient[WS_METHODS.workspaceOrgMergeImport]({
+        rooms: [sampleRoom],
+        departments: [sampleDepartment],
+      });
+      assert.equal(afterMerge.revision, 4);
+
+      const afterDeleteDept = yield* operateClient[WS_METHODS.workspaceOrgDeleteDepartment]({
+        departmentId: "dept-auth-1",
+      });
+      assert.equal(afterDeleteDept.revision, 5);
+
+      const afterDeleteRoom = yield* operateClient[WS_METHODS.workspaceOrgDeleteRoom]({
+        roomId: "room-auth-1",
+      });
+      assert.equal(afterDeleteRoom.revision, 6);
+    }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+it.effect(
+  "getWorktreeThreadIds spans a task folder's sibling repositories and vcsRemoveWorktree surfaces TaskFolderError refusals",
+  () =>
+    Effect.gen(function* () {
+      const pathService = yield* Path.Path;
+      const serverBrowser = yield* ServerBrowser.ServerBrowser;
+      const taskRoot = pathService.resolve("/tmp/task-folder-scope");
+      const ctxPath = pathService.join(taskRoot, "ctx");
+      const appPath = pathService.join(taskRoot, "app");
+      const queriedPaths: Array<string> = [];
+      const siblingArchivedId = ThreadId.make("thread:sibling-archived");
+
+      const services = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+        Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({
+          latestApplicationSequence: Effect.succeed(1),
+        }),
+        Layer.mock(TaskFolders.TaskFolders)({
+          find: () =>
+            Effect.succeed({
+              root: taskRoot,
+              projectId: ProjectId.make("project:task-scope"),
+              projectRoot: pathService.resolve("/tmp/shop"),
+              anchor: pathService.resolve("/tmp/shop"),
+              projectPath: ctxPath,
+              projectIsWorktree: false,
+              repositories: [
+                {
+                  name: "app",
+                  repositoryPath: pathService.resolve("/tmp/shop/app"),
+                  worktreePath: appPath,
+                },
+              ],
+            }),
+          removeWorktree: () =>
+            Effect.fail(
+              new TaskFolderError({
+                operation: "remove",
+                detail: `The worktree is still used by thread "${siblingArchivedId}".`,
+              }),
+            ),
+        }),
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          readShellSnapshot: (options) =>
+            Effect.succeed(
+              Effect.sync(() => {
+                if (options?.worktreePath !== undefined) queriedPaths.push(options.worktreePath);
+                const matchesApp =
+                  options?.worktreePath === appPath && options?.insideWorktreePath === true;
+                return {
+                  schemaVersion: 2,
+                  snapshotSequence: 1,
+                  threads: [],
+                  archivedThreads: matchesApp
+                    ? ([
+                        { id: siblingArchivedId },
+                      ] as unknown as ReadonlyArray<OrchestrationV2ThreadShell>)
+                    : [],
+                };
+              }),
+            ),
+        }),
+      );
+
+      const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("worktree-scope-session"),
+              subject: "worktree-scope-test",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope, AuthSourceControlWriteScope],
+            },
+            {},
+            serverBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.provide(services),
+            Layer.merge(
+              RpcAuthorization.layer([AuthOrchestrationReadScope, AuthSourceControlWriteScope]),
+            ),
+          ),
+        ),
+      );
+
+      const occupants = yield* client[ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]({
+        worktreePath: ctxPath,
+      });
+      assert.include(queriedPaths, appPath);
+      assert.deepEqual(occupants.threadIds, [siblingArchivedId]);
+
+      const refusal = yield* client[WS_METHODS.vcsRemoveWorktree]({
+        cwd: pathService.resolve("/tmp/shop"),
+        path: ctxPath,
+        force: true,
+      }).pipe(Effect.flip);
+      assert.equal(refusal._tag, "GitCommandError");
+      if (refusal._tag === "GitCommandError") {
+        assert.include(refusal.detail, "still used");
+      }
+    }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );

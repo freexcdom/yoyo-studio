@@ -16,6 +16,7 @@ import { useIncrementalTimelineEntries } from "~/hooks/useIncrementalTimelineEnt
 import { SideThreadsOpenContext } from "~/hooks/useSideThreadTrigger";
 import { useTheme } from "~/hooks/useTheme";
 import { deriveActiveWorkStartedAt, derivePhase } from "~/session-logic";
+import { deriveTurnTokenBadgesByRunId } from "~/lib/turnTokenBadge";
 import type { ChatFileAttachment } from "~/types";
 
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
@@ -76,6 +77,12 @@ export function ReadOnlyThreadTimeline(props: {
   const workStartedAt =
     deriveActiveWorkStartedAt(activityRun, runtime, null) ?? runlessWorkStartedAt;
   const runningRunId = runtime?.activeRunId ?? null;
+  const turnTokenUsageByRunId = deriveTurnTokenBadgesByRunId({
+    runs: projection.runs,
+    attempts: projection.attempts,
+    nodes: projection.nodes,
+    providerTurns: projection.providerTurns,
+  });
   const follow = useTimelineFollow({
     legendListRef: listRef,
     composerTimelineInset: 0,
@@ -104,6 +111,7 @@ export function ReadOnlyThreadTimeline(props: {
             runningRunId={runningRunId}
             turnDiffSummaries={NO_TURN_DIFFS}
             runs={projection.runs}
+            turnTokenUsageByRunId={turnTokenUsageByRunId}
             routeThreadKey={threadKey}
             onOpenThread={ignore}
             supportsConversationRollback={false}

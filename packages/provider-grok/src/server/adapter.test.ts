@@ -297,3 +297,119 @@ it.effect("a steer reaches Grok as an interjection that carries its images", () 
     assert.strictEqual(refused._tag, "AcpRequestError");
   }),
 );
+
+it.live("does not inject global computeMode instructions into Grok ACP prompts", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-grok-cm-" });
+    const agentPath = yield* path.fromFileUrl(
+      new URL("./testFixtures/grok-model-selection-agent.mjs", import.meta.url),
+    );
+    const prompts: Array<Parameters<AcpSessionRuntime.AcpSessionRuntime["Service"]["prompt"]>[0]> =
+      [];
+    const adapter = yield* makeGrokAdapterV2({
+      instanceId,
+      settings: DEFAULT_GROK_SETTINGS,
+      environment: {},
+      hostPlatform: yield* HostProcess.Platform,
+      selfInvocation: yield* resolveSelfInvocation(),
+      makeRuntime: (runtimeInput) =>
+        Effect.gen(function* () {
+          const context = yield* Layer.build(
+            AcpSessionRuntime.layer({
+              ...runtimeInput,
+              spawn: {
+                command: process.execPath,
+                args: [agentPath],
+                cwd: runtimeInput.cwd,
+                env: { T3_GROK_MOCK_PROTOCOL: "2" },
+              },
+              authMethodId: "cached_token",
+            }),
+          );
+          const runtime = yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
+            Effect.provide(context),
+          );
+          return {
+            ...runtime,
+            prompt: (request) => {
+              prompts.push(request);
+              return runtime.prompt(request);
+            },
+          };
+        }),
+    });
+    const threadId = ThreadId.make("grok-compute-mode-thread");
+    const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      cwd: directory,
+    });
+    const modelSelection = select("grok-4.6", "high");
+    const session = yield* adapter.openSession({
+      threadId,
+      providerSessionId: ProviderSessionId.make("grok-compute-mode-session"),
+      modelSelection,
+      runtimePolicy,
+    });
+    const providerThread = yield* session.ensureThread({
+      threadId,
+      modelSelection,
+      runtimePolicy,
+    });
+    const now = yield* DateTime.now;
+    yield* session.startTurn({
+      appThread: {
+        createdBy: "user",
+        creationSource: "web",
+        id: threadId,
+        projectId: ProjectId.make("project-grok-cm"),
+        title: "Grok compute mode",
+        providerInstanceId: instanceId,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: providerThread.id,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+      },
+      threadId,
+      runId: RunId.make("run:grok-cm:1"),
+      runOrdinal: 1,
+      providerTurnOrdinal: 1,
+      attemptId: RunAttemptId.make("attempt:grok-cm:1"),
+      rootNodeId: NodeId.make("node:grok-cm:1"),
+      providerThread,
+      message: {
+        createdBy: "user",
+        creationSource: "web",
+        messageId: MessageId.make("message:grok-cm:1"),
+        text: "hello grok",
+        attachments: [],
+      },
+      modelSelection,
+      runtimePolicy,
+      computeMode: "google_only",
+    });
+    yield* session.events.pipe(
+      Stream.filter((event) => event.type === "turn.terminal"),
+      Stream.runHead,
+    );
+
+    assert.equal(prompts.length, 1);
+    const sentText = (prompts[0]?.prompt ?? [])
+      .flatMap((block) => (block.type === "text" ? [block.text] : []))
+      .join("\n");
+    assert.notInclude(sentText, "<compute_mode");
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
+);

@@ -18,7 +18,11 @@ import {
   threadUndoClaimsShortcut,
   undoLatestThreadAction,
 } from "../hooks/showThreadUndoNotice";
-import { getLocalStorageItem, removeLocalStorageItem } from "../hooks/useLocalStorage";
+import {
+  getLocalStorageItem,
+  removeLocalStorageItem,
+  setLocalStorageItem,
+} from "../hooks/useLocalStorage";
 import {
   isRichTextBoldShortcut,
   isSidebarToggleShortcut,
@@ -41,10 +45,17 @@ import {
 } from "../panelAnimations";
 import { BackgroundThreadAnnouncer } from "./BackgroundThreadAnnouncer";
 import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
+import { RecentThreadSwitcher } from "./recentThreads/RecentThreadSwitcher";
 import ThreadSidebar from "./Sidebar";
 import { SidebarBrandWidthProbe } from "./sidebar/SidebarChrome";
+import { PROJECT_RAIL_WIDTH, useProjectRailEnabled } from "./sidebar/projectRailPreference";
 import { isAppModalPage } from "./sidebar/mainAppLocation";
 import type { SidebarRouteReveal } from "./sidebar/routeReveal";
+import {
+  isLatchedStandaloneRoomsWindow,
+  isRoomsPathname,
+  isStandaloneRoomsLocation,
+} from "./rooms/roomsEntrance";
 import { useSidebarStageBackdropVariant } from "./SidebarStageBackdrop";
 import {
   clampThreadSidebarWidth,
@@ -235,7 +246,9 @@ function registerThreadUndoCommands(
   router: AnyRouter,
   readSidebarVisible: () => boolean,
 ): () => void {
-  const threadSidebarShown = () => !isAppModalPage(router.state.location.pathname);
+  const threadSidebarShown = () =>
+    !isAppModalPage(router.state.location.pathname) &&
+    !isRoomsPathname(router.state.location.pathname);
   const unregister = registerCommands(
     {},
     {
@@ -294,27 +307,39 @@ function registerThreadUndoCommands(
 
 /** Keyboard and menu commands that live as long as the app shell. */
 function registerAppShellCommands(router: AnyRouter, shellElement: Element): () => void {
+  const isStandalone = () =>
+    isLatchedStandaloneRoomsWindow() ||
+    isStandaloneRoomsLocation(router.state.location.pathname, router.state.location.search);
   // The provider mirrors the visibility it renders onto its wrapper, so the
   // committed state is readable when a key arrives.
-  const readSidebarVisible = () =>
-    shellElement.closest('[data-slot="sidebar-wrapper"]')?.getAttribute("data-sidebar-state") ===
-    "expanded";
+  const readSidebarVisible = () => {
+    const wrapper = shellElement.closest('[data-slot="sidebar-wrapper"]');
+    return (
+      wrapper?.getAttribute("data-sidebar-hidden") !== "true" &&
+      wrapper?.getAttribute("data-sidebar-state") === "expanded"
+    );
+  };
   const disposers = [
-    registerThreadUndoCommands(router, readSidebarVisible),
-    registerNavigationHistoryCommands(router),
     registerWorkspaceFocusCommands(router),
-    registerPullRequestsEscapeCommand(router),
-    registerMenuAction("open-settings", () => {
-      if (!/^\/settings(\/|$)/.test(router.state.location.pathname))
-        void router.navigate({ to: "/settings" });
-    }),
+    ...(isStandalone()
+      ? []
+      : [
+          registerThreadUndoCommands(router, readSidebarVisible),
+          registerNavigationHistoryCommands(router),
+          registerPullRequestsEscapeCommand(router),
+          registerMenuAction("open-settings", () => {
+            if (isStandalone()) return;
+            if (!/^\/settings(\/|$)/.test(router.state.location.pathname))
+              void router.navigate({ to: "/settings" });
+          }),
+        ]),
   ];
   return () => {
     for (const dispose of disposers) dispose();
   };
 }
 
-function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
+function SidebarControl() {
   const gt = useGT();
   const router = useRouter();
   const usagePageOpen = useLocation({ select: (location) => location.pathname === "/usage" });
@@ -330,8 +355,6 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window keydown listener that toggles the sidebar on its shortcut
   useEffect(() => {
-    // A hidden sidebar would still save the toggle, so the shortcut does nothing without one.
-    if (!showSidebar) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
       if (
@@ -374,45 +397,35 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
       window.removeEventListener("keydown", onKeyDown, true);
       unsubscribe?.();
     };
-  }, [keybindings, router, showSidebar, toggleSidebar, usagePageOpen]);
-
-  // The control lives as long as the shell, so it carries the shell's commands. Created
-  // once so re-renders never re-register them.
-  const [appShellCommandsRef] = useState(
-    () => (node: HTMLDivElement | null) =>
-      node === null ? undefined : registerAppShellCommands(router, node),
-  );
+  }, [keybindings, router, toggleSidebar, usagePageOpen]);
 
   return (
     <div
-      ref={appShellCommandsRef}
       className={cn(
         "pointer-events-none fixed left-[var(--workspace-controls-left)] top-[var(--workspace-controls-top)] z-50 ml-px flex h-[var(--workspace-topbar-height)] items-center",
         mobileSidebarSheetMounted && "hidden",
       )}
       data-sidebar-control=""
     >
-      {showSidebar ? (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <SidebarTrigger
-                variant={isSidebarVisible && stageBackdropVariant ? "media-navigation" : "ghost"}
-                className={cn(
-                  "pointer-events-auto",
-                  isSidebarVisible && stageBackdropVariant && "relative top-auto translate-y-0",
-                )}
-                aria-label={gt("Toggle main sidebar")}
-              />
-            }
-          />
-          <TooltipPopup side="bottom">
-            {shortcutLabel
-              ? gt("Toggle main sidebar ({shortcut})", { shortcut: shortcutLabel })
-              : gt("Toggle main sidebar")}
-          </TooltipPopup>
-        </Tooltip>
-      ) : null}
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <SidebarTrigger
+              variant={isSidebarVisible && stageBackdropVariant ? "media-navigation" : "ghost"}
+              className={cn(
+                "pointer-events-auto",
+                isSidebarVisible && stageBackdropVariant && "relative top-auto translate-y-0",
+              )}
+              aria-label={gt("Toggle main sidebar")}
+            />
+          }
+        />
+        <TooltipPopup side="bottom">
+          {shortcutLabel
+            ? gt("Toggle main sidebar ({shortcut})", { shortcut: shortcutLabel })
+            : gt("Toggle main sidebar")}
+        </TooltipPopup>
+      </Tooltip>
     </div>
   );
 }
@@ -425,30 +438,69 @@ export function AppSidebarLayout({
   showSidebar?: boolean;
 }) {
   const gt = useGT();
+  const router = useRouter();
   const sidebarArea = workspaceAreaProps("sidebar", 0, gt("Threads"));
   const [sidebarRouteReveal] = useState<SidebarRouteReveal>(() => ({
     observedKey: null,
     pendingKey: null,
   }));
+  const [appShellCommandsRef] = useState(
+    () => (node: HTMLDivElement | null) =>
+      node === null ? undefined : registerAppShellCommands(router, node),
+  );
   const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
     usePanelAnimationSettings();
   const pathname = useLocation({ select: (location) => location.pathname });
+  const isStandaloneRooms = useLocation({
+    select: (location) =>
+      isLatchedStandaloneRoomsWindow() ||
+      isStandaloneRoomsLocation(location.pathname, location.search),
+  });
+  const effectiveShowSidebar = showSidebar && !isStandaloneRooms && !isRoomsPathname(pathname);
   const panelAnimationsSuppressed = usePanelNavigationSuppression(pathname);
   const routePanelAnimationsActive = panelAnimationsActive && !panelAnimationsSuppressed;
   const isMacosDesktop = isElectron && isMacPlatform(navigator.platform);
-  const [sidebarWidth, setSidebarWidth] = useState(readInitialThreadSidebarWidth);
+  const projectRailEnabled = useProjectRailEnabled();
+  // Persist and track the thread-list column width independently of the 48px project rail
+  // so toggling the rail (or refreshing after a cross-tab toggle) never shifts the thread list.
+  const [threadListWidth, setThreadListWidth] = useState(readInitialThreadSidebarWidth);
   // A clamped drag may not change width, so viewport changes need a separate subscription.
   const viewportWidth = useSyncExternalStore(subscribeToViewportWidth, readViewportWidth);
+  const projectRailOffset = projectRailEnabled && viewportWidth >= 768 ? PROJECT_RAIL_WIDTH : 0;
+  const desktopRailReserve = viewportWidth >= 768 ? PROJECT_RAIL_WIDTH : 0;
   const [brandWidth, setBrandWidth] = useState(0);
-  const sidebarMinimumWidth = resolveThreadSidebarMinimumWidth(brandWidth);
-  const sidebarMaximumWidth = resolveThreadSidebarMaximumWidth(viewportWidth, sidebarMinimumWidth);
+  const threadListMinimumWidth = resolveThreadSidebarMinimumWidth(brandWidth);
+  const threadListMaximumWidth = resolveThreadSidebarMaximumWidth(
+    viewportWidth - desktopRailReserve,
+    threadListMinimumWidth,
+  );
+  const clampedThreadListWidth = clampThreadSidebarWidth(
+    threadListWidth,
+    threadListMinimumWidth,
+    threadListMaximumWidth,
+  );
+  const sidebarMinimumWidth = threadListMinimumWidth + projectRailOffset;
+  const sidebarMaximumWidth = threadListMaximumWidth + projectRailOffset;
+  const handleSidebarResize = (nextTotalWidth: number) => {
+    const nextThreadListWidth = clampThreadSidebarWidth(
+      nextTotalWidth - projectRailOffset,
+      threadListMinimumWidth,
+      threadListMaximumWidth,
+    );
+    setThreadListWidth(nextThreadListWidth);
+    try {
+      setLocalStorageItem(THREAD_SIDEBAR_WIDTH_STORAGE_KEY, nextThreadListWidth, Schema.Finite);
+    } catch (error) {
+      console.error("Could not persist thread sidebar width.", error);
+    }
+  };
   const resetSidebarWidth = () => {
     try {
       removeLocalStorageItem(THREAD_SIDEBAR_WIDTH_STORAGE_KEY);
     } catch (error) {
       console.error("Could not clear persisted thread sidebar width.", error);
     }
-    setSidebarWidth(resolveInitialThreadSidebarWidth(null));
+    setThreadListWidth(resolveInitialThreadSidebarWidth(null));
   };
   const isWindowFullscreen = useSyncExternalStore(
     subscribeToWindowFullscreen,
@@ -460,20 +512,30 @@ export function AppSidebarLayout({
       : {}
   ) as CSSProperties;
   const sidebarProviderStyle = {
-    "--sidebar-width": `${clampThreadSidebarWidth(sidebarWidth, sidebarMinimumWidth, sidebarMaximumWidth)}px`,
+    "--sidebar-width": `${clampedThreadListWidth + projectRailOffset}px`,
     "--panel-animation-duration": `${panelAnimationDurationMs}ms`,
     ...windowControlsInsetStyle,
+    ...(!effectiveShowSidebar
+      ? {
+          "--workspace-titlebar-content-left":
+            isMacosDesktop && !isWindowFullscreen
+              ? MACOS_TRAFFIC_LIGHTS_LEFT_INSET
+              : "var(--workspace-gutter-start)",
+        }
+      : {}),
   } as CSSProperties;
 
   return (
     <PanelAnimationSuppressionProvider value={panelAnimationsSuppressed}>
       <SidebarProvider
+        ref={appShellCommandsRef}
         className="h-dvh! min-h-0!"
         data-panel-animations={routePanelAnimationsActive ? "true" : "false"}
+        data-sidebar-hidden={effectiveShowSidebar ? undefined : "true"}
         storageKey="chat_thread_sidebar_open"
         style={sidebarProviderStyle}
       >
-        {showSidebar ? (
+        {effectiveShowSidebar ? (
           <>
             <SidebarBrandWidthProbe isElectron={isElectron} onWidthChange={setBrandWidth} />
             <Sidebar
@@ -488,9 +550,9 @@ export function AppSidebarLayout({
                 minWidth: sidebarMinimumWidth,
                 shouldAcceptWidth: ({ currentWidth, nextWidth, wrapper }) =>
                   nextWidth <= currentWidth ||
-                  wrapper.clientWidth - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
-                storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
-                onResize: setSidebarWidth,
+                  wrapper.clientWidth - (nextWidth - projectRailOffset) - desktopRailReserve >=
+                    THREAD_MAIN_CONTENT_MIN_WIDTH,
+                onResize: handleSidebarResize,
               }}
               style={windowControlsInsetStyle}
             >
@@ -501,8 +563,9 @@ export function AppSidebarLayout({
         ) : null}
         {children}
         <BackgroundThreadAnnouncer />
-        <SidebarControl showSidebar={showSidebar} />
-        {isElectron ? <HistorySwipeNavigation /> : null}
+        {!isStandaloneRooms ? <RecentThreadSwitcher /> : null}
+        {effectiveShowSidebar ? <SidebarControl /> : null}
+        {isElectron && !isStandaloneRooms ? <HistorySwipeNavigation /> : null}
       </SidebarProvider>
     </PanelAnimationSuppressionProvider>
   );

@@ -27,6 +27,18 @@ const DesktopSettingsPatch = Schema.Struct({
     ),
   ),
   mainWindowMaximized: Schema.optionalKey(Schema.Boolean),
+  roomsWindowBounds: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        x: Schema.Number,
+        y: Schema.Number,
+        width: Schema.Number,
+        height: Schema.Number,
+      }),
+    ),
+  ),
+  roomsWindowMaximized: Schema.optionalKey(Schema.Boolean),
+  roomsWindowAlwaysOnTop: Schema.optionalKey(Schema.Boolean),
   serverExposureMode: Schema.optionalKey(Schema.Literals(["local-only", "network-accessible"])),
   tailscaleServeEnabled: Schema.optionalKey(Schema.Boolean),
   tailscaleServePort: Schema.optionalKey(Schema.Number),
@@ -227,6 +239,9 @@ describe("DesktopSettings", () => {
           localEnvironmentEnabled: true,
           mainWindowBounds: { x: 120, y: 80, width: 1280, height: 900 },
           mainWindowMaximized: false,
+          roomsWindowBounds: null,
+          roomsWindowMaximized: false,
+          roomsWindowAlwaysOnTop: false,
           serverExposureMode: "network-accessible",
           tailscaleServeEnabled: true,
           tailscaleServePort: 8443,
@@ -380,6 +395,9 @@ describe("DesktopSettings", () => {
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
           mainWindowMaximized: false,
+          roomsWindowBounds: null,
+          roomsWindowMaximized: false,
+          roomsWindowAlwaysOnTop: false,
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,
@@ -409,6 +427,9 @@ describe("DesktopSettings", () => {
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
           mainWindowMaximized: false,
+          roomsWindowBounds: null,
+          roomsWindowMaximized: false,
+          roomsWindowAlwaysOnTop: false,
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,
@@ -496,5 +517,101 @@ describe("DesktopSettings", () => {
         assert.equal(loaded.wslDistro, "Ubuntu-22.04");
       }),
     ),
+  );
+
+  it.effect(
+    "persists, normalizes, and reloads standalone rooms window bounds and always-on-top preference",
+    () =>
+      withSettings(
+        Effect.gen(function* () {
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+
+          const boundsResult = yield* settings.setRoomsWindowBounds(
+            { x: 140, y: 90, width: 960, height: 740 },
+            true,
+          );
+          assert.isTrue(boundsResult.changed);
+          assert.deepEqual(boundsResult.settings.roomsWindowBounds, {
+            x: 140,
+            y: 90,
+            width: 960,
+            height: 740,
+          });
+          assert.isTrue(boundsResult.settings.roomsWindowMaximized);
+
+          const unchangedBounds = yield* settings.setRoomsWindowBounds(
+            { x: 140, y: 90, width: 960, height: 740 },
+            true,
+          );
+          assert.isFalse(unchangedBounds.changed);
+
+          const pinOn = yield* settings.setRoomsWindowAlwaysOnTop(true);
+          assert.isTrue(pinOn.changed);
+          assert.isTrue(pinOn.settings.roomsWindowAlwaysOnTop);
+
+          const pinSame = yield* settings.setRoomsWindowAlwaysOnTop(true);
+          assert.isFalse(pinSame.changed);
+
+          const persisted = yield* decodeDesktopSettingsPatch(
+            yield* fileSystem.readFileString(environment.desktopSettingsPath),
+          );
+          assert.deepEqual(persisted, {
+            roomsWindowBounds: { x: 140, y: 90, width: 960, height: 740 },
+            roomsWindowMaximized: true,
+            roomsWindowAlwaysOnTop: true,
+          } satisfies typeof DesktopSettingsPatch.Type);
+
+          const reloaded = yield* Effect.gen(function* () {
+            const fresh = yield* DesktopAppSettings.DesktopAppSettings;
+            return yield* fresh.load;
+          }).pipe(Effect.provide(DesktopAppSettings.layer));
+          assert.deepEqual(reloaded.roomsWindowBounds, { x: 140, y: 90, width: 960, height: 740 });
+          assert.isTrue(reloaded.roomsWindowMaximized);
+          assert.isTrue(reloaded.roomsWindowAlwaysOnTop);
+
+          const pinOff = yield* settings.setRoomsWindowAlwaysOnTop(false);
+          assert.isTrue(pinOff.changed);
+          assert.isFalse(pinOff.settings.roomsWindowAlwaysOnTop);
+          const persistedAfterUnpin = yield* decodeDesktopSettingsPatch(
+            yield* fileSystem.readFileString(environment.desktopSettingsPath),
+          );
+          assert.isUndefined(persistedAfterUnpin.roomsWindowAlwaysOnTop);
+        }),
+      ),
+  );
+
+  it.effect(
+    "rejects invalid rooms window bounds below minimum dimensions without dropping other settings",
+    () =>
+      withSettings(
+        Effect.gen(function* () {
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          for (const bounds of [
+            { x: 10.5, y: 20, width: 520, height: 480 },
+            { x: 10, y: 20, width: 519, height: 480 },
+            { x: 10, y: 20, width: 520, height: 479 },
+          ]) {
+            yield* writeSettingsPatch({
+              roomsWindowBounds: bounds,
+              roomsWindowMaximized: true,
+              roomsWindowAlwaysOnTop: true,
+            });
+
+            const loaded = yield* settings.load;
+            assert.isNull(loaded.roomsWindowBounds);
+            assert.isFalse(loaded.roomsWindowMaximized);
+            assert.isTrue(loaded.roomsWindowAlwaysOnTop);
+          }
+
+          const rejectedWrite = yield* settings.setRoomsWindowBounds(
+            { x: 10, y: 20, width: 400, height: 360 },
+            false,
+          );
+          assert.isFalse(rejectedWrite.changed);
+          assert.isNull(rejectedWrite.settings.roomsWindowBounds);
+        }),
+      ),
   );
 });

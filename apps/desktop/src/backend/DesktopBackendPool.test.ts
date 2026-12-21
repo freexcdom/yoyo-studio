@@ -220,6 +220,12 @@ function layerPool(
           runMainContentsCommand:
             options.onMainContentsCommand ?? (() => Effect.die("unexpected main contents command")),
           syncAppearance: Effect.void,
+          openRoomsWindow: () => Effect.die("unexpected rooms window open"),
+          closeRoomsWindow: Effect.void,
+          dockRoomsToMainWindow: () => Effect.die("unexpected rooms window dock"),
+          openRouteInMainWindow: () => Effect.die("unexpected route handoff"),
+          setRoomsWindowAlwaysOnTop: () => Effect.die("unexpected rooms window pin"),
+          getRoomsWindowState: Effect.succeed({ open: false, alwaysOnTop: false }),
         } satisfies DesktopWindow.DesktopWindow["Service"]),
       ),
     ),

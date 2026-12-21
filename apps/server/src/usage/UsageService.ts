@@ -1,6 +1,8 @@
 import {
-  type ProviderInstanceConfig,
+  defaultInstanceIdForDriver,
   ProviderInstanceId,
+  resolveProviderInstanceEnabled,
+  type UsageAccessRequest,
   USAGE_CONTRACT_VERSION,
   type ServerSettings as ServerSettingsValue,
   type UsageProviderKind,
@@ -25,6 +27,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -350,7 +353,83 @@ export const make = Effect.gen(function* () {
     Effect.withSpan("UsageService.refreshRates"),
   );
 
+  const allowedUsageInstanceIds = (settings: ServerSettingsValue): Set<string> => {
+    const allowed = new Set<string>();
+    for (const driver of BUILT_IN_USAGE_DRIVERS) {
+      if (driver.usage === undefined) continue;
+      const entries = Object.entries(settings.providerInstances).filter(
+        ([, instance]) => instance.driver === driver.driverKind,
+      );
+      const defaultId = defaultInstanceIdForDriver(driver.driverKind);
+      if (
+        driver.metadata.hasDefaultInstance !== false &&
+        !Object.hasOwn(settings.providerInstances, defaultId)
+      ) {
+        entries.push([defaultId, { driver: driver.driverKind }]);
+      }
+      for (const [id, instance] of entries) {
+        if (resolveProviderInstanceEnabled(instance) && instance.usageAccess === "allowed") {
+          allowed.add(id);
+        }
+      }
+    }
+    return allowed;
+  };
+
+  let usageAccessVersion = 0;
+  let lastAllowedInstanceIds: Set<string> | null = null;
+  const inflightScans = new Map<
+    string,
+    {
+      readonly version: number;
+      readonly deferred: Deferred.Deferred<UsageSummary, UsageReadError>;
+    }
+  >();
+
+  const readRevocationGeneration = settingsService.usageAccessRevocationGeneration
+    ? settingsService.usageAccessRevocationGeneration
+    : Effect.succeed(0);
+
+  const currentAuthVersion = () =>
+    readRevocationGeneration.pipe(Effect.map((revGen) => usageAccessVersion + revGen));
+
+  const observeSettingsAuthorization = Effect.fn("UsageService.observeSettingsAuthorization")(
+    function* (settings: ServerSettingsValue) {
+      const nextAllowed = allowedUsageInstanceIds(settings);
+      let revoked = false;
+      if (lastAllowedInstanceIds !== null) {
+        for (const id of lastAllowedInstanceIds) {
+          if (!nextAllowed.has(id)) {
+            revoked = true;
+            break;
+          }
+        }
+      }
+      if (revoked) {
+        usageAccessVersion += 1;
+      }
+      const version = yield* currentAuthVersion();
+      if (revoked) {
+        for (const [key, entry] of inflightScans) {
+          if (entry.version !== version) {
+            inflightScans.delete(key);
+          }
+        }
+      }
+      lastAllowedInstanceIds = nextAllowed;
+      return { version, allowed: nextAllowed };
+    },
+  );
+
+  if (settingsService.subscribeChanges !== undefined) {
+    const changes = yield* settingsService.subscribeChanges;
+    yield* Stream.runForEach(changes, (nextSettings) =>
+      observeSettingsAuthorization(nextSettings).pipe(Effect.asVoid),
+    ).pipe(Effect.ignoreCause, Effect.forkScoped);
+  }
+
   const readSettings = settingsService.getSettings.pipe(
+    Effect.tap((settings) => observeSettingsAuthorization(settings)),
     Effect.catchCause(
       (cause) =>
         new UsageReadError({
@@ -361,33 +440,70 @@ export const make = Effect.gen(function* () {
     ),
   );
 
+  // Only enabled instances, and only those the user allowed; the rest are never read.
   const usageInstances = Effect.fn("UsageService.usageInstances")(function* <Config>(
     driver: ProviderDriver<Config, unknown, unknown>,
     settings: ServerSettingsValue,
+    access: "allowed" | "unasked" = "allowed",
   ) {
-    const entries: Array<
-      readonly [ProviderInstanceId, Pick<ProviderInstanceConfig, "config" | "environment">, boolean]
-    > = Object.entries(settings.providerInstances)
-      .filter(([, instance]) => instance.driver === driver.driverKind)
-      .map(([id, instance]) => [ProviderInstanceId.make(id), instance, true] as const);
-    // History in the driver's default home stays counted after every instance moves elsewhere; readers dedupe shared directories.
-    entries.push([ProviderInstanceId.make(driver.driverKind), {}, false]);
+    const entries = Object.entries(settings.providerInstances).filter(
+      ([, instance]) => instance.driver === driver.driverKind,
+    );
+    const defaultId = defaultInstanceIdForDriver(driver.driverKind);
+    if (
+      driver.metadata.hasDefaultInstance !== false &&
+      !Object.hasOwn(settings.providerInstances, defaultId)
+    ) {
+      entries.push([defaultId, { driver: driver.driverKind }]);
+    }
     const decodeConfig = Schema.decodeUnknownOption(driver.configSchema);
     return yield* Effect.forEach(
-      entries,
-      Effect.fnUntraced(function* ([instanceId, instance, configured]) {
+      entries.filter(
+        ([, instance]) =>
+          resolveProviderInstanceEnabled(instance) &&
+          (access === "allowed"
+            ? instance.usageAccess === "allowed"
+            : instance.usageAccess === undefined),
+      ),
+      Effect.fnUntraced(function* ([id, instance]) {
         const instanceConfig: ProviderUsageInstance<Config> = {
-          instanceId,
+          instanceId: ProviderInstanceId.make(id),
           config: Option.getOrUndefined(decodeConfig(instance.config ?? {})),
           environment: yield* mergeProviderInstanceEnvironment(
             instance.environment,
             hostEnvironment,
           ),
-          configured,
+          configured: Object.hasOwn(settings.providerInstances, id),
         };
         return instanceConfig;
       }),
     );
+  });
+
+  // Enabled instances nobody has answered for yet. Finding a transcript folder only resolves paths.
+  const accessRequests = Effect.fn("UsageService.accessRequests")(function* (
+    settings: ServerSettingsValue,
+  ) {
+    const requests: Array<UsageAccessRequest> = [];
+    for (const driver of BUILT_IN_USAGE_DRIVERS) {
+      const reader = driver.usage;
+      if (reader === undefined) continue;
+      for (const instance of yield* usageInstances(driver, settings, "unasked")) {
+        const paths =
+          reader.kind === "transcripts"
+            ? (yield* reader.directories(instance, { awaitRefresh: false })).flatMap((entry) =>
+                entry.refreshing ? [] : [entry.dir],
+              )
+            : [];
+        requests.push({
+          instanceId: instance.instanceId,
+          driver: driver.driverKind,
+          provider: reader.provider,
+          paths,
+        });
+      }
+    }
+    return requests;
   });
 
   const resolveTranscriptDirs = Effect.fn("UsageService.resolveTranscriptDirs")(function* (
@@ -397,6 +513,11 @@ export const make = Effect.gen(function* () {
   ) {
     const dirs: Array<TranscriptSource> = [];
     const pending: Array<ScannedDir> = [];
+    const pendingSourceUpdates: Array<{
+      readonly key: string;
+      readonly dir: string;
+      readonly volumeId: string;
+    }> = [];
     const seen = new Set<string>();
     for (const { driver, reader } of transcriptReaders) {
       const { provider, format } = reader;
@@ -433,8 +554,7 @@ export const make = Effect.gen(function* () {
             ? previous.volumeId || currentVolumeId
             : currentVolumeId;
         if (previous?.dir !== dir || previous.volumeId !== volumeId) {
-          sourceCache.set(sourceKey, { dir, volumeId });
-          cacheDirty = true;
+          pendingSourceUpdates.push({ key: sourceKey, dir, volumeId });
         }
         const key = `${provider}\0${dir}`;
         if (seen.has(key)) continue;
@@ -450,7 +570,7 @@ export const make = Effect.gen(function* () {
         });
       }
     }
-    return { dirs, pending };
+    return { dirs, pending, pendingSourceUpdates };
   });
 
   // Share first loads so concurrent readers cannot scan against a still-empty cache.
@@ -699,6 +819,8 @@ export const make = Effect.gen(function* () {
     /** Every transcript path the walk listed, in walk order, whatever its mtime. */
     readonly walked?: readonly string[];
     readonly refreshing?: true;
+    /** Deferred cache mutation applied only after live usageAccess re-validation succeeds. */
+    readonly commitCache?: () => void;
   }
 
   const scanTranscriptDir = Effect.fn("UsageService.scanTranscriptDir")(function* (
@@ -717,8 +839,11 @@ export const make = Effect.gen(function* () {
       .exists(dir)
       .pipe(Effect.catchCause(() => Effect.succeed(false)));
     if (!exists) {
-      cover(source, windowStartMs);
-      return { ...identity, files: null } satisfies ScannedDir;
+      return {
+        ...identity,
+        files: null,
+        commitCache: () => cover(source, windowStartMs),
+      } satisfies ScannedDir;
     }
     // scanSummary aggregates the saved files, as it does for a deleted directory.
     if (fromMemory) return { ...identity, files: [] } satisfies ScannedDir;
@@ -733,35 +858,41 @@ export const make = Effect.gen(function* () {
         ),
       { concurrency: TRANSCRIPT_READ_CONCURRENCY },
     );
-    const parsedFiles = read.map(({ path, records, malformedRecords, update }) => {
-      if (update === undefined) return { path, records, malformedRecords };
-      // A scan of another window may have cached its own read of this file
-      // meanwhile. Then keep whichever read saw the later file, so a slower
-      // scan never replaces newer usage with older.
-      const current = fileCache.get(path);
-      if (
-        current === update.replaces ||
-        current === undefined ||
-        isLaterRead(update.entry, current)
-      ) {
-        fileCache.set(path, {
-          ...update.entry,
-          records: correctedBatch(update.entry.records),
-          tailRecords: correctedBatch(update.entry.tailRecords),
-        });
-        cacheDirty = true;
-      }
-      return { path, records, malformedRecords };
-    });
+    const parsedFiles = read.map(({ path, records, malformedRecords }) => ({
+      path,
+      records,
+      malformedRecords,
+    }));
     const livePaths = new Set(files.map((file) => file.path));
-    for (const file of read) {
-      if (file.failed || !file.path.endsWith(".jsonl.zst")) continue;
-      const originalPath = file.path.slice(0, -4);
-      // A successfully read archive replaces the original's saved records and diagnostics.
-      if (!livePaths.has(originalPath) && fileCache.delete(originalPath)) cacheDirty = true;
-    }
     const unread = failedPaths + read.filter((file) => file.failed).length;
-    if (unread === 0) cover(source, windowStartMs);
+    const commitCache = () => {
+      for (const { path: filePath, update } of read) {
+        if (update === undefined) continue;
+        // A scan of another window may have cached its own read of this file
+        // meanwhile. Then keep whichever read saw the later file, so a slower
+        // scan never replaces newer usage with older.
+        const current = fileCache.get(filePath);
+        if (
+          current === update.replaces ||
+          current === undefined ||
+          isLaterRead(update.entry, current)
+        ) {
+          fileCache.set(filePath, {
+            ...update.entry,
+            records: correctedBatch(update.entry.records),
+            tailRecords: correctedBatch(update.entry.tailRecords),
+          });
+          cacheDirty = true;
+        }
+      }
+      for (const file of read) {
+        if (file.failed || !file.path.endsWith(".jsonl.zst")) continue;
+        const originalPath = file.path.slice(0, -4);
+        // A successfully read archive replaces the original's saved records and diagnostics.
+        if (!livePaths.has(originalPath) && fileCache.delete(originalPath)) cacheDirty = true;
+      }
+      if (unread === 0) cover(source, windowStartMs);
+    };
     yield* Effect.annotateCurrentSpan({
       "usage.files": files.length,
       "usage.files_parsed": read.filter((file) => file.update !== undefined).length,
@@ -770,6 +901,7 @@ export const make = Effect.gen(function* () {
       ...identity,
       files: parsedFiles,
       walked,
+      commitCache,
       ...(unread > 0
         ? {
             status: "partial",
@@ -832,6 +964,7 @@ export const make = Effect.gen(function* () {
     input: UsageSummaryInput,
     settings: ServerSettingsValue,
     provisional: boolean,
+    expectedVersion: number,
   ) {
     if (input.sinceDay > input.untilDay) {
       return yield* new UsageReadError({
@@ -887,6 +1020,7 @@ export const make = Effect.gen(function* () {
       hourlyWindow?.untilTimeMs ??
       Date.parse(`${input.untilDay}T00:00:00Z`) + 86400000 + MTIME_SLACK_MS;
 
+    const startAllowed = allowedUsageInstanceIds(settings);
     const awaitRefresh = input.awaitRefresh === true;
     const collect = Effect.gen(function* () {
       const resolved = yield* resolveTranscriptDirs(settings, retentionCutoffMs, awaitRefresh).pipe(
@@ -915,12 +1049,35 @@ export const make = Effect.gen(function* () {
         ],
         { concurrency: 2 },
       );
-      return { scannedDirs: scanned, fromMemory };
+      return {
+        scannedDirs: scanned,
+        fromMemory,
+        pendingSourceUpdates: resolved.pendingSourceUpdates,
+      };
     });
-    const [{ scannedDirs, fromMemory }] = yield* Effect.all(
+    const [{ scannedDirs, fromMemory, pendingSourceUpdates }] = yield* Effect.all(
       [collect, provisional ? Effect.void : ensureRates(false)],
       { concurrency: 2 },
     );
+
+    // Re-check live usageAccess & revocation version before committing caches or returning any history.
+    const liveSettings = yield* readSettings;
+    const liveAuth = yield* observeSettingsAuthorization(liveSettings);
+    if (
+      liveAuth.version !== expectedVersion ||
+      [...startAllowed].some((id) => !liveAuth.allowed.has(id))
+    ) {
+      return { stale: true as const, liveSettings, liveVersion: liveAuth.version };
+    }
+    for (const update of pendingSourceUpdates) {
+      sourceCache.set(update.key, { dir: update.dir, volumeId: update.volumeId });
+      cacheDirty = true;
+    }
+    for (const scannedDir of scannedDirs) {
+      if (transcriptFormats.has(scannedDir.provider)) {
+        scannedDir.commitCache?.();
+      }
+    }
 
     const priceOverrides = createOverrideRateTable(settings.usagePriceOverrides);
     const modelAliases = resolveModelAliases(settings.usageModelAliases);
@@ -1188,6 +1345,20 @@ export const make = Effect.gen(function* () {
     const readAt = yield* DateTime.now;
     const finishedAtMs = yield* Clock.currentTimeMillis;
 
+    const finalSettings = yield* readSettings;
+    const finalAuth = yield* observeSettingsAuthorization(finalSettings);
+    if (
+      finalAuth.version !== expectedVersion ||
+      [...startAllowed].some((id) => !finalAuth.allowed.has(id))
+    ) {
+      return { stale: true as const, liveSettings: finalSettings, liveVersion: finalAuth.version };
+    }
+    for (const scannedDir of scannedDirs) {
+      if (!transcriptFormats.has(scannedDir.provider)) {
+        scannedDir.commitCache?.();
+      }
+    }
+
     const summary = {
       contractVersion: USAGE_CONTRACT_VERSION,
       readAt: DateTime.formatIso(readAt),
@@ -1199,28 +1370,69 @@ export const make = Effect.gen(function* () {
       pricing: summaryPricing,
       scanDurationMs: Math.max(0, finishedAtMs - startedAtMs),
       ...(input.modelFilter === undefined ? {} : { modelFilter: input.modelFilter }),
+      accessRequests: yield* accessRequests(finalSettings).pipe(
+        Effect.provideContext(readerContext),
+      ),
     } satisfies UsageSummary;
-    return { summary, fromMemory };
+    return { stale: false as const, summary, fromMemory };
   });
 
   const readWindow = Effect.fn("UsageService.readWindow")(function* (
     input: UsageSummaryInput,
-    settings: ServerSettingsValue,
+    initialSettings: ServerSettingsValue,
     provisional: boolean,
+    initialVersion: number,
   ) {
-    const { summary, fromMemory } = yield* scanSummary(input, settings, provisional);
-    // With nothing marked refreshing the client would keep a saved answer as final.
-    return fromMemory && !summary.sources.some((source) => source.refreshing === true)
-      ? (yield* scanSummary(input, settings, false)).summary
-      : summary;
+    let settings = initialSettings;
+    let version = initialVersion;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const first = yield* scanSummary(input, settings, provisional, version);
+      if (first.stale) {
+        settings = first.liveSettings;
+        version = first.liveVersion;
+        continue;
+      }
+      const resolved =
+        first.fromMemory && !first.summary.sources.some((source) => source.refreshing === true)
+          ? yield* scanSummary(input, settings, false, version)
+          : first;
+      if (resolved.stale) {
+        settings = resolved.liveSettings;
+        version = resolved.liveVersion;
+        continue;
+      }
+      return { summary: resolved.summary, version };
+    }
+    const finalSettings = yield* readSettings;
+    const finalAuth = yield* observeSettingsAuthorization(finalSettings);
+    const fallback = yield* scanSummary(input, finalSettings, false, finalAuth.version);
+    if (!fallback.stale) return { summary: fallback.summary, version: finalAuth.version };
+    const readAt = yield* DateTime.now;
+    return {
+      summary: {
+        contractVersion: USAGE_CONTRACT_VERSION,
+        readAt: DateTime.formatIso(readAt),
+        timeZone: input.timeZone,
+        sinceDay: input.sinceDay,
+        untilDay: input.untilDay,
+        buckets: [],
+        sources: [],
+        pricing: pricing(),
+        scanDurationMs: 0,
+        ...(input.modelFilter === undefined ? {} : { modelFilter: input.modelFilter }),
+        accessRequests: yield* accessRequests(fallback.liveSettings).pipe(
+          Effect.provideContext(readerContext),
+        ),
+      } satisfies UsageSummary,
+      version: fallback.liveVersion,
+    };
   });
-
-  const inflightScans = new Map<string, Deferred.Deferred<UsageSummary, UsageReadError>>();
 
   const scanKey = (
     input: UsageSummaryInput,
     settings: ServerSettingsValue,
     provisional: boolean,
+    version: number,
   ): string =>
     JSON.stringify([
       input.timeZone,
@@ -1233,6 +1445,7 @@ export const make = Effect.gen(function* () {
       input.awaitRefresh === true,
       provisional,
       input.modelFilter ?? null,
+      version,
     ]);
 
   const readSummary = Effect.fn("UsageService.readSummary")(function* (
@@ -1241,32 +1454,54 @@ export const make = Effect.gen(function* () {
     const { modelFilter: requestedFilter, ...unfiltered } = requested;
     const modelFilter = canonicalModelFilter(requestedFilter);
     const input = modelFilter === undefined ? unfiltered : { ...unfiltered, modelFilter };
-    const settings = yield* readSettings;
     const provisional = input.provisional === true && input.awaitRefresh !== true;
-    const key = scanKey(input, settings, provisional);
-    const deferred = yield* Effect.uninterruptible(
-      Effect.gen(function* () {
-        const existing = inflightScans.get(key);
-        if (existing !== undefined) return existing;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const settings = yield* readSettings;
+      const { version, allowed: startAllowed } = yield* observeSettingsAuthorization(settings);
+      const key = scanKey(input, settings, provisional, version);
+      const deferred = yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const existing = inflightScans.get(key);
+          if (existing !== undefined && existing.version === version) return existing.deferred;
 
-        // Register and fork atomically so cancellation cannot leave a Deferred without a scan.
-        const created = Deferred.makeUnsafe<UsageSummary, UsageReadError>();
-        inflightScans.set(key, created);
-        // Detach so caller departure cannot cancel shared scans; finished scans warm the cache.
-        // Register writes before releasing waiters, but start writing after delivering their summary.
-        yield* readWindow(input, settings, provisional).pipe(
-          Effect.onExit((exit) =>
-            Effect.sync(() => inflightScans.delete(key)).pipe(
-              Effect.andThen(Exit.isSuccess(exit) ? schedulePersist : Effect.void),
-              Effect.andThen(Deferred.done(created, exit)),
+          // Register and fork atomically so cancellation cannot leave a Deferred without a scan.
+          const created = Deferred.makeUnsafe<UsageSummary, UsageReadError>();
+          const entry = { version, deferred: created };
+          inflightScans.set(key, entry);
+          // Detach so caller departure cannot cancel shared scans; finished scans warm the cache.
+          // Register writes before releasing waiters, but start writing after delivering their summary.
+          yield* readWindow(input, settings, provisional, version).pipe(
+            Effect.onExit((exit) =>
+              Effect.gen(function* () {
+                if (inflightScans.get(key) === entry) inflightScans.delete(key);
+                const latestVersion = yield* currentAuthVersion();
+                if (Exit.isSuccess(exit) && exit.value.version === latestVersion) {
+                  yield* schedulePersist;
+                }
+                yield* Deferred.done(
+                  created,
+                  Exit.map(exit, (result) => result.summary),
+                );
+              }),
             ),
-          ),
-          Effect.forkDetach,
-        );
-        return created;
-      }),
-    );
-    return yield* Deferred.await(deferred);
+            Effect.forkDetach,
+          );
+          return created;
+        }),
+      );
+      const summary = yield* Deferred.await(deferred);
+      const liveSettings = yield* readSettings;
+      const liveAuth = yield* observeSettingsAuthorization(liveSettings);
+      if (
+        liveAuth.version === version &&
+        ![...startAllowed].some((id) => !liveAuth.allowed.has(id))
+      ) {
+        return summary;
+      }
+    }
+    const finalSettings = yield* readSettings;
+    const finalAuth = yield* observeSettingsAuthorization(finalSettings);
+    return (yield* readWindow(input, finalSettings, false, finalAuth.version)).summary;
   });
 
   return { readSummary, refreshRates, awaitPersisted } as const;

@@ -1,8 +1,12 @@
 import * as Schema from "effect/Schema";
+import { WriteAgentRuleInput } from "./agentRules.ts";
 import { GitPreparePullRequestThreadInput, GitRunStackedActionInput } from "./git.ts";
 import {
   AuthAccessWriteScope,
+  AuthDiagnosticsReadScope,
   AuthEnvironmentMaintainScope,
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthPreviewOperateScope,
@@ -20,6 +24,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
   // An MCP sign-in stores a credential for the agent, as an account sign-in does.
   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
+  [WS_METHODS.mcpGatewaySignInStart]: AuthProvidersManageScope,
+  [WS_METHODS.mcpGatewaySignInComplete]: AuthProvidersManageScope,
+  [WS_METHODS.mcpGatewaySignOut]: AuthProvidersManageScope,
   [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
   // Stopping a server signals its processes, as closing a terminal does.
@@ -28,10 +35,33 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Restarts the server, as an update does.
   [WS_METHODS.serverReclaimDatabaseSpace]: AuthEnvironmentMaintainScope,
   [WS_METHODS.serverCheckOtlpEndpoint]: AuthSettingsWriteScope,
+  [WS_METHODS.serverTranslateThought]: AuthSettingsWriteScope,
+  [WS_METHODS.serverTestThoughtTranslation]: AuthSettingsWriteScope,
   [WS_METHODS.serverCheckSecretSource]: AuthSettingsWriteScope,
+  // The agent's commands can read the stored key, as they can read what a sent message names.
+  [WS_METHODS.secretsStorePasted]: AuthOrchestrationOperateScope,
   // Listing models spends the stored API key, so only those who can choose a model may.
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverCheckAntigravityOfficialQuota]: AuthDiagnosticsReadScope,
+  [WS_METHODS.serverListAgentRules]: AuthFilesystemReadScope,
+  [WS_METHODS.serverReadAgentRule]: AuthFilesystemReadScope,
+  [WS_METHODS.serverWriteAgentRule]: AuthFilesystemWriteScope,
+  [WS_METHODS.serverSyncGlobalAgentRules]: AuthSettingsWriteScope,
+  [WS_METHODS.agentSkillsList]: AuthFilesystemReadScope,
+  [WS_METHODS.agentSkillsRead]: AuthFilesystemReadScope,
+  [WS_METHODS.agentSkillsWrite]: AuthSettingsWriteScope,
+  [WS_METHODS.agentSkillsDelete]: AuthSettingsWriteScope,
+  [WS_METHODS.roleProfileRead]: AuthOrchestrationReadScope,
+  [WS_METHODS.roleProfileWrite]: AuthOrchestrationOperateScope,
+  [WS_METHODS.roleProfileDelete]: AuthOrchestrationOperateScope,
+  [WS_METHODS.roleProfileDistill]: AuthOrchestrationOperateScope,
+  [WS_METHODS.roleProfileAutoDraftSoul]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workflowGraphGet]: AuthOrchestrationReadScope,
+  [WS_METHODS.workflowGraphList]: AuthOrchestrationReadScope,
+  [WS_METHODS.workflowGraphSave]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workflowGraphRollback]: AuthOrchestrationOperateScope,
+  [WS_METHODS.threadLightenNow]: AuthOrchestrationOperateScope,
   [WS_METHODS.pullRequestsRunAction]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsUpdate]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsComment]: AuthSourceControlWriteScope,
@@ -54,6 +84,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Writing a guide runs a model on this environment's providers, which reading one does not.
   [WS_METHODS.pullRequestsGenerateReviewGuide]: AuthOrchestrationOperateScope,
   [WS_METHODS.projectsCreateFromThread]: AuthOrchestrationOperateScope,
+  [WS_METHODS.threadsMoveWorkspace]: AuthOrchestrationOperateScope,
   [WS_METHODS.sourceControlCloneRepository]: AuthSourceControlWriteScope,
   [WS_METHODS.sourceControlPublishRepository]: AuthSourceControlWriteScope,
   [WS_METHODS.sourceControlStar]: AuthSourceControlWriteScope,
@@ -101,16 +132,33 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.peerLinksPairLink]: AuthAccessWriteScope,
   // Send stores and sends a report from a thread's turn: the bar of running that thread.
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workspaceOrgUpsertRoom]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workspaceOrgDeleteRoom]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workspaceOrgUpdateRoomMeta]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workspaceOrgUpsertDepartment]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workspaceOrgUpsertDepartments]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workspaceOrgDeleteDepartment]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workspaceOrgMergeImport]: AuthOrchestrationOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
+const decodeWriteAgentRule = Schema.decodeUnknownOption(WriteAgentRuleInput);
 
 export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  if (method === WS_METHODS.serverSyncGlobalAgentRules) {
+    return [AuthSettingsWriteScope, AuthFilesystemWriteScope];
+  }
+  if (method === WS_METHODS.serverWriteAgentRule && input !== undefined) {
+    const decoded = decodeWriteAgentRule(input);
+    if (decoded._tag === "Some" && decoded.value.target.scope === "global") {
+      return [AuthFilesystemWriteScope, AuthSettingsWriteScope];
+    }
+  }
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {
     const payload = decodePrepareThread(input);
     if (payload.mode === "worktree" && payload.threadId !== undefined)

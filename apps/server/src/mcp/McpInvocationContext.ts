@@ -164,6 +164,7 @@ export interface McpInvocationScope {
   readonly origin?: string | undefined;
   /** False when the calling thread's project is on no forge T3 reads; `/mcp` reads it per request. */
   readonly forge?: boolean;
+  readonly compactToolCatalog?: boolean;
 }
 
 /**

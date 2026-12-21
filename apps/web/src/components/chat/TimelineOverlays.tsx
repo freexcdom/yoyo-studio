@@ -40,7 +40,7 @@ export function ScrollToEndButton(props: {
         onClick={props.onScrollToEnd}
         className="pointer-events-auto"
         size="xs"
-        variant="glass"
+        variant="floating"
       >
         <ChevronDownIcon className="size-3.5" />
         <T>Scroll to end</T>

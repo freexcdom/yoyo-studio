@@ -1,4 +1,4 @@
-import { type UserInputAttachmentAnswerPayload } from "@t3tools/contracts";
+import { isNotedUserInputAnswer, type UserInputAttachmentAnswerPayload } from "@t3tools/contracts";
 import { composerContextProviderTextForDisplay } from "@t3tools/shared/composerContextReferences";
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -11,6 +11,14 @@ export function getQuestionAnswerText(value: unknown): string {
   // Answers holding context chips are stored in provider form.
   if (typeof value === "string") return composerContextProviderTextForDisplay(value);
   if (Array.isArray(value)) return value.map(getQuestionAnswerText).filter(Boolean).join(", ");
+  if (isNotedUserInputAnswer(value)) {
+    const selected = value.selectedOptionValues
+      .map(getQuestionAnswerText)
+      .filter(Boolean)
+      .join(", ");
+    const note = composerContextProviderTextForDisplay(value.optionNote).trim();
+    return selected && note ? `${selected}: ${note}` : selected || note;
+  }
   const nested = record(value);
   return nested ? getQuestionAnswerText(nested.answers) : "";
 }

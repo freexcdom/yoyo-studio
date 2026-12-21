@@ -36,6 +36,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
+import * as IssueService from "../issue/IssueService.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -74,6 +75,8 @@ import * as AttachmentHandlers from "./toolkits/attachment/handlers.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
+import { WorkflowGraphToolkit } from "./toolkits/workflowGraph/tools.ts";
+import * as WorkflowGraphHandlers from "./toolkits/workflowGraph/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -179,6 +182,67 @@ const normalizeMcpHttpResponse = (
   return response.status === 200 && bodyIsEmpty
     ? HttpServerResponse.setStatus(response, 202)
     : response;
+};
+
+const withoutToolOutputSchemas = (text: string): string => {
+  let message: unknown;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (
+    !Predicate.isObject(message) ||
+    !Predicate.isObject(message.result) ||
+    !Array.isArray(message.result.tools)
+  )
+    return text;
+  return JSON.stringify({
+    ...message,
+    result: {
+      ...message.result,
+      tools: message.result.tools.map((tool: unknown) => {
+        if (!Predicate.isObject(tool)) return tool;
+        const { outputSchema: _outputSchema, ...descriptor } = tool;
+        return descriptor;
+      }),
+    },
+  });
+};
+
+/** The compact client only needs input schemas. Call handlers still validate and encode results. */
+const compactCatalogueResponse = (response: HttpServerResponse.HttpServerResponse) => {
+  const body = response.body;
+  if (body._tag === "Uint8Array" && body.contentType.startsWith("application/json")) {
+    return HttpServerResponse.setBody(
+      response,
+      HttpBody.text(
+        withoutToolOutputSchemas(body.text ?? Buffer.from(body.body).toString("utf8")),
+        body.contentType,
+      ),
+    );
+  }
+  if (body._tag === "Stream" && body.contentType.startsWith("text/event-stream")) {
+    return HttpServerResponse.setBody(
+      response,
+      HttpBody.stream(
+        Stream.decodeText(body.stream).pipe(
+          Stream.splitLines,
+          Stream.map(
+            (line) =>
+              `${
+                line.startsWith("data: ") && line.length > 6
+                  ? `data: ${withoutToolOutputSchemas(line.slice(6))}`
+                  : line
+              }\n`,
+          ),
+          Stream.encodeText,
+        ),
+        body.contentType,
+      ),
+    );
+  }
+  return response;
 };
 
 // The first protocol is the fallback for clients that offer an unknown version.
@@ -329,17 +393,15 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const forgeOfThread = yield* Cache.make({
     capacity: 1_000,
     timeToLive: Duration.minutes(1),
-    lookup: (threadId: ThreadId): Effect.Effect<boolean | undefined> =>
-      Option.isNone(pullRequests) || Option.isNone(projections)
-        ? Effect.undefined
-        : projections.value.getThreadShell(threadId).pipe(
-            Effect.flatMap((thread) =>
-              thread === null
-                ? Effect.undefined
-                : pullRequests.value.servesProject(thread.projectId),
-            ),
-            Effect.orElseSucceed(() => undefined),
-          ),
+    lookup: Effect.fnUntraced(function* (threadId: ThreadId) {
+      if (Option.isNone(projections) || Option.isNone(pullRequests)) return undefined;
+      const thread = yield* projections.value
+        .getThreadShell(threadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      return thread === null
+        ? undefined
+        : yield* pullRequests.value.servesProject(thread.projectId);
+    }),
   });
   const authenticateRequest = Effect.fn("McpHttpServer.authenticateRequest")(function* (
     request: HttpServerRequest.HttpServerRequest,
@@ -385,6 +447,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       workflows,
       origin,
       ...(forge === undefined ? {} : { forge }),
+      ...(limited.thread !== undefined && request.headers[MCP_TOOL_EXPOSURE_HEADER] === "compact"
+        ? { compactToolCatalog: true }
+        : {}),
     };
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
@@ -396,9 +461,21 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
     const linkExpiresAt = admitted.client?.linkExpiresAt;
+    const compactListing =
+      admitted.compactToolCatalog === true &&
+      request.method === "POST" &&
+      (request.headers["mcp-method"] === "tools/list" ||
+        (request.headers["mcp-method"] === undefined &&
+          (yield* request.json.pipe(
+            Effect.map((body) => Predicate.isObject(body) && body.method === "tools/list"),
+            Effect.orElseSucceed(() => false),
+          ))));
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
       Effect.map(normalizeMcpHttpResponse),
+      Effect.map((response) =>
+        compactListing && response.status === 200 ? compactCatalogueResponse(response) : response,
+      ),
       Effect.map((response) => endWithSession(response, request, admitted.client)),
       Effect.map((response) =>
         linkExpiresAt === undefined
@@ -1349,6 +1426,10 @@ export const layerOrchestratorToolkit = toolkitRegistration(
 
 export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
 const layerWorkflowToolkit = toolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer);
+const layerWorkflowGraphToolkit = toolkitRegistration(
+  WorkflowGraphToolkit,
+  WorkflowGraphHandlers.layer,
+);
 
 const layerMessageToolkit = toolkitRegistration(MessageToolkit, MessageHandlers.layer);
 
@@ -1446,6 +1527,7 @@ export const layerTools = Layer.mergeAll(
   layerOrchestratorToolkit,
   layerThreadToolkit,
   layerWorkflowToolkit,
+  layerWorkflowGraphToolkit,
   layerAttachmentToolkit,
   layerProjectRegistration,
   layerFeedbackToolkit,
@@ -1460,10 +1542,47 @@ export const layerTools = Layer.mergeAll(
   layerMessageToolkit,
 );
 
+// These tools can target another thread, so the caller's own tracker does not decide discovery.
+const threadIssueTools = new Set(["link_issue", "unlink_issue", "list_thread_issues"]);
+
+function toolAvailableInCatalogue(
+  name: string,
+  scope: McpInvocationContext.McpInvocationScope | undefined,
+  hasProjectWithTracker: Effect.Effect<boolean>,
+): Effect.Effect<boolean> {
+  if (scope === undefined) return Effect.succeed(true);
+  if (name.startsWith("preview_") || Object.hasOwn(PreviewControlsToolkit.tools, name)) {
+    return Effect.succeed(scope.thread !== undefined && scope.capabilities.has("preview"));
+  }
+  if (name.startsWith("device_")) {
+    return Effect.succeed(scope.thread !== undefined && scope.capabilities.has("device"));
+  }
+  if (
+    scope.thread !== undefined &&
+    scope.forge === false &&
+    scope.linkedEnvironments !== true &&
+    Object.hasOwn(IssuesToolkit.tools, name) &&
+    !threadIssueTools.has(name)
+  ) {
+    return hasProjectWithTracker;
+  }
+  return Effect.succeed(true);
+}
+
 const layerToolExposure = Layer.effect(
   McpToolExposure.McpToolExposure,
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
+    const issues = yield* Effect.serviceOption(IssueService.IssueService);
+    // Issue tools can name another project. Only discovery needs this environment-wide scan.
+    const hasProjectWithTracker = Option.isNone(issues)
+      ? Effect.succeed(true)
+      : yield* Effect.cachedWithTTL(
+          Effect.suspend(() => issues.value.hasProjectWithTracker).pipe(
+            Effect.orElseSucceed(() => true),
+          ),
+          Duration.minutes(1),
+        );
     return McpToolExposure.make(
       () =>
         server.tools
@@ -1474,16 +1593,20 @@ const layerToolExposure = Layer.effect(
               enabledWhen === undefined || enabledWhen({ protocolVersion: "", capabilities: {} })
             );
           })
-          .map(({ tool }) => ({ name: tool.name, description: tool.description ?? "" })),
+          .map(({ tool }) => ({
+            name: tool.name,
+            description: tool.description ?? "",
+            inputSchema: tool.inputSchema,
+          })),
       () => server.notifications["notifications/tools/list_changed"]({}),
+      (name, scope) => toolAvailableInCatalogue(name, scope, hasProjectWithTracker),
     );
   }),
 );
 
 /**
- * A provider session that sends `MCP_TOOL_EXPOSURE_HEADER: deferred` lists only
- * the direct tools and what its `tool_search` calls loaded. Calls are never
- * gated, and every other client lists everything but `tool_search`.
+ * Compact clients keep a fixed catalogue. Deferred clients also list what their
+ * searches loaded. Direct calls retain the registered handlers' access checks.
  */
 const layerDeferredListing = McpServer.visibility(
   Effect.gen(function* () {
@@ -1491,12 +1614,17 @@ const layerDeferredListing = McpServer.visibility(
     // Untraced: it runs once per tool on every list request.
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
-      const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
-      if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
-        return target !== McpToolExposure.TOOL_SEARCH;
-      }
-      return exposure.isListed(providerSessionId, target);
+      const scope = Option.getOrUndefined(
+        yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+      );
+      const providerSessionId = scope?.thread?.providerSessionId;
+      const listed =
+        scope?.compactToolCatalog === true
+          ? McpToolExposure.isCompactDirectTool(target)
+          : headers[MCP_TOOL_EXPOSURE_HEADER] === "deferred" && providerSessionId !== undefined
+            ? exposure.isListed(providerSessionId, target)
+            : target !== McpToolExposure.TOOL_SEARCH;
+      return listed && (yield* exposure.isAvailable(target, scope));
     });
   }),
   { global: true },

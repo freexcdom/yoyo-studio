@@ -57,12 +57,28 @@ export function normalizeProjectPathForDispatch(value: string): string {
   return trimTrailingPathSeparators(value.trim());
 }
 
+function isForwardSlashUncPath(value: string): boolean {
+  return /^\/\/[^/]+\/[^/]+/.test(value);
+}
+
 export function normalizeProjectPathForComparison(value: string): string {
   const normalized = normalizeProjectPathForDispatch(value);
-  if (isWindowsDrivePath(normalized) || isUncPath(normalized)) {
+  if (isUncPath(normalized) || isForwardSlashUncPath(normalized)) {
+    return normalized.replaceAll("\\", "/").replace(/\/+$/g, "").toLowerCase();
+  }
+  if (isWindowsDrivePath(normalized)) {
     return normalized.replaceAll("/", "\\").toLowerCase();
   }
   return normalized;
+}
+
+/** Whether `target` is `root` or a path inside it, under {@link normalizeProjectPathForComparison}. */
+export function isSameOrInsideProjectPath(root: string, target: string): boolean {
+  const rootKey = normalizeProjectPathForComparison(root);
+  const targetKey = normalizeProjectPathForComparison(target);
+  if (targetKey === rootKey) return true;
+  const separator = isWindowsDrivePath(rootKey) ? "\\" : "/";
+  return targetKey.startsWith(rootKey.endsWith(separator) ? rootKey : `${rootKey}${separator}`);
 }
 
 // Windows refuses these as file names, with or without an extension.

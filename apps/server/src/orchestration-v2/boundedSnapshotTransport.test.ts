@@ -50,10 +50,18 @@ import * as OrchestrationHttp from "./http.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import {
+  buildBoundedThreadProjection,
+  THREAD_HISTORY_PAGE_POLICY,
+  THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+} from "./threadHistoryPaging.ts";
+import { boundedSnapshotResponseFields, buildBoundedThreadStreamSnapshot } from "./ThreadStream.ts";
+import { projectThreadProjectionForWire } from "./WireProjection.ts";
 
 const decodeBounded = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot)),
 );
+const encodeBounded = Schema.encodeSync(Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot));
 const decodeHistoryPage = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadHistoryPage)),
 );
@@ -268,7 +276,12 @@ function bodiesEvents(at: DateTime.Utc): OrchestrationV2DomainEvent[] {
         updatedAt: at,
       },
     });
-  const files = [{ path: "src/index.ts", kind: "modified", additions: 4, deletions: 2 }];
+  const files = Array.from({ length: 250 }, (_, index) => ({
+    path: `src/file${index}.ts`,
+    kind: "modified",
+    additions: 4,
+    deletions: 2,
+  }));
   return [
     threadCreated(BODIES, at),
     runCreated(BODIES, bodiesRun, at),
@@ -291,6 +304,7 @@ function bodiesEvents(at: DateTime.Utc): OrchestrationV2DomainEvent[] {
       providerInstanceId: provider,
       childThreadId: null,
       prompt: bodiesSubagent(at).prompt,
+      progress: "Checking the source tree\n".repeat(1600),
       result: bodiesSubagent(at).result,
     }),
     message("reply", "assistant", "Fixed the import."),
@@ -447,6 +461,54 @@ function itemIds(projection: OrchestrationV2ThreadProjection): string[] {
 }
 
 it.layer(TestLayer)("compact bounded snapshot transport", (it) => {
+  it.effect(
+    "HTTP and WS encode the single-pass snapshot exactly like the raw window projection",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const raw = yield* projections.getThreadSnapshotWindow(BODIES, {
+          rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+          userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+        });
+        assert.lengthOf(raw.projection.checkpoints[0]!.files, 250);
+        const projection = projectThreadProjectionForWire(raw.projection);
+        assert.deepEqual(projection.checkpoints[0]!.filesTotal, {
+          count: 250,
+          additions: 1000,
+          deletions: 500,
+        });
+        const compact = { compactTurnItems: true, dedupeBodies: true, compactIds: true };
+        const bounded = buildBoundedThreadProjection({ ...raw, projection });
+        const referenceHttp = encodeBounded({
+          snapshotSequence: raw.snapshotSequence,
+          ...boundedSnapshotResponseFields({ bounded, ...compact }),
+        });
+        const httpBody = yield* withHttp(async (get) => {
+          const response = await get(
+            `/api/orchestration/threads/${encodeURIComponent(BODIES)}/bounded?compactTurnItems=1&dedupeBodies=1&compactIds=1`,
+          );
+          assert.equal(response.status, 200);
+          return response.text();
+        });
+        assert.deepEqual(JSON.parse(httpBody), referenceHttp);
+        assert.equal(httpBody, JSON.stringify(referenceHttp));
+
+        const ws = yield* firstSnapshot({
+          threadId: BODIES,
+          acceptBoundedSnapshot: true,
+          acceptCompactTurnItems: true,
+          acceptDedupedBodies: true,
+          acceptCompactIds: true,
+        });
+        const referenceWs = encodeStreamItem(
+          buildBoundedThreadStreamSnapshot({ ...raw, ...compact }),
+        );
+        const wsBody = encodeStreamItem(ws.raw);
+        assert.deepEqual(wsBody, referenceWs);
+        assert.equal(JSON.stringify(wsBody), JSON.stringify(referenceWs));
+      }),
+  );
+
   describe.each([
     ["fork", FORK],
     ["long run with a retained interrupt request", LONG],

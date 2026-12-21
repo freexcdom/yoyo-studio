@@ -24,6 +24,7 @@ import {
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
+  tagSnapshotUsageAccountKey,
   type ProviderDriverCreateInput,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
@@ -60,6 +61,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     homePath: runtime.homeLayout.sharedHomePath,
     shadowHomePath: runtime.homeLayout.mode === "authOverlay" ? runtime.homePath : null,
   };
+  const modelRetentionKey = `managed\0${runtimePaths.homePath}\0${runtimePaths.shadowHomePath ?? ""}`;
   const pending = makePendingCodexProvider({ ...config, enabled, customModels: [] }).pipe(
     Effect.map((draft) =>
       stamp({
@@ -148,36 +150,41 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           const models = yield* chatGptModels(credentials.accessToken, draft.models).pipe(
             Effect.provideService(HttpClient.HttpClient, http),
           );
-          return { ...draft, models };
+          return { draft: { ...draft, models }, revision: effective.revision };
         }),
       ),
-      Effect.map((draft) =>
-        stamp({
-          ...draft,
-          auth: managedAuth,
-          version: draft.version ?? executable.value.version,
-          usageLimits,
-          models: draft.models.map((model) => ({
-            ...model,
-            ...(model.capabilities
+      Effect.map(({ draft, revision }) =>
+        tagSnapshotUsageAccountKey(
+          stamp({
+            ...draft,
+            auth: managedAuth,
+            version: draft.version ?? executable.value.version,
+            usageLimits,
+            models: draft.models.map((model) => ({
+              ...model,
+              ...(model.capabilities
+                ? {
+                    capabilities: {
+                      ...model.capabilities,
+                      optionDescriptors: (model.capabilities.optionDescriptors ?? []).filter(
+                        (option) => option.id !== "serviceTier",
+                      ),
+                    },
+                  }
+                : {}),
+            })),
+            setup,
+            runtimePaths,
+            ...(draft.slashCommands
               ? {
-                  capabilities: {
-                    ...model.capabilities,
-                    optionDescriptors: (model.capabilities.optionDescriptors ?? []).filter(
-                      (option) => option.id !== "serviceTier",
-                    ),
-                  },
+                  slashCommands: draft.slashCommands.filter(
+                    (command) => command.name !== "feedback",
+                  ),
                 }
               : {}),
-          })),
-          setup,
-          runtimePaths,
-          ...(draft.slashCommands
-            ? {
-                slashCommands: draft.slashCommands.filter((command) => command.name !== "feedback"),
-              }
-            : {}),
-        }),
+          }),
+          revision,
+        ),
       ),
       Effect.catch(() =>
         runtime.auth.read.pipe(
@@ -244,7 +251,6 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
   // already wraps openSession in withAccess, so resolve without re-entering it.
   const models = snapshot.getSnapshot.pipe(Effect.map((value) => value.models));
   const orchestrationAdapter = yield* createCodexAdapterV2(input, {
-    onUsageLimits: (update) => snapshot.applyUsageLimits(update),
     models,
     resolveRuntime: runtime.resolve,
   }).pipe(
@@ -296,6 +302,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     instanceId,
     driverKind: DRIVER,
     continuationIdentity,
+    modelRetentionKey,
     displayName,
     accentColor,
     enabled,

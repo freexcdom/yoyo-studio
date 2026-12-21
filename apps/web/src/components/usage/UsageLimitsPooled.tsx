@@ -3,6 +3,7 @@ import {
   collectLimitAccounts,
   collectLimitPools,
   displayLimitWindows,
+  hasReadableUsageCredits,
   type LimitAccount,
   type LimitPool,
   type LimitPoolMember,
@@ -38,6 +39,7 @@ import { OpenAI } from "../Icons";
 import { Alert, AlertTitle } from "../ui/alert";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { PaceIcon, ResetCreditDialog, barColor, usePaceMark, useResetCredit } from "./UsageLimits";
+import { RemainingCredits } from "./UsageCredits";
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
@@ -667,6 +669,21 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
           />
         );
       })}
+      {pool.driver === "codex"
+        ? pool.accounts
+            .filter((account) => hasReadableUsageCredits(account.limits.credits))
+            .map((account) => (
+              <div
+                key={account.key}
+                className="flex flex-col gap-1.5 rounded-lg border border-border/60 px-4 py-3"
+              >
+                {pool.accounts.length > 1 ? (
+                  <AccountName account={account} className="text-xs" />
+                ) : null}
+                <RemainingCredits credits={account.limits.credits} />
+              </div>
+            ))
+        : null}
     </section>
   );
 }
@@ -674,9 +691,11 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
 export function UsageLimitsPooled({
   presentations,
   now,
+  suppressEmptyNotice = false,
 }: {
   readonly presentations: Parameters<typeof collectLimitAccounts>[0];
   readonly now: number;
+  readonly suppressEmptyNotice?: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -687,7 +706,10 @@ export function UsageLimitsPooled({
   const externalLinks = collectExternalUsageLinks(presentations, m);
   return (
     <div className="flex flex-col gap-8">
-      {pools.length === 0 && notices.length === 0 && externalLinks.length === 0 ? (
+      {!suppressEmptyNotice &&
+      pools.length === 0 &&
+      notices.length === 0 &&
+      externalLinks.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           <T>No provider on the selected environments reports subscription limits.</T>
         </p>

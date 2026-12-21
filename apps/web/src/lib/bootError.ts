@@ -1,8 +1,8 @@
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
 
 const FALLBACK_TRIAGE_COMMAND = "npx t3 triage";
-const DOWNLOAD_URL = "https://t3.codes/download";
-const ISSUE_URL = "https://github.com/pingdotgg/t3code/issues/new";
+const DEFAULT_RELEASE_REPOSITORY = "freexcdom/yoyo-t3-mod";
+const REPOSITORY_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/u;
 const LAST_FAILURE_KEY = "t3code:boot-failed-at";
 const REPEAT_FAILURE_MS = 5 * 60_000;
 const MAX_CAUSES = 3;
@@ -10,6 +10,37 @@ const MAX_ERROR_CHARS = 6_000;
 const COPY_BLOCKED = "Copy was blocked. The text is selected so you can copy it manually.";
 const UPDATE_DOWNLOAD_FAILED = "The update download failed. Try Download update again.";
 const UPDATE_INSTALL_FAILED = "The update install failed. Try Restart to update again.";
+
+export function resolveBootErrorReleaseRepository(configuredRepository?: string | null): string {
+  const candidate = configuredRepository?.trim() ?? "";
+  const [owner, name, ...extra] = candidate.split("/");
+  if (
+    owner !== undefined &&
+    name !== undefined &&
+    extra.length === 0 &&
+    owner !== "." &&
+    owner !== ".." &&
+    name !== "." &&
+    name !== ".." &&
+    REPOSITORY_SEGMENT_PATTERN.test(owner) &&
+    REPOSITORY_SEGMENT_PATTERN.test(name)
+  ) {
+    return candidate;
+  }
+  return DEFAULT_RELEASE_REPOSITORY;
+}
+
+export function resolveBootErrorDownloadUrl(
+  configuredRepository?: string | null,
+  channel?: string | null,
+): string {
+  const releasesBase = `https://github.com/${resolveBootErrorReleaseRepository(configuredRepository)}/releases`;
+  return channel === "nightly" ? `${releasesBase}?q=nightly` : `${releasesBase}/latest`;
+}
+
+export function resolveBootErrorIssueUrl(configuredRepository?: string | null): string {
+  return `https://github.com/${resolveBootErrorReleaseRepository(configuredRepository)}/issues/new`;
+}
 
 /** The Windows launcher is a `.cmd` run from PowerShell, which needs `&` to run a quoted path. */
 function launcherCommand(launcherPath: string) {
@@ -127,12 +158,18 @@ function clientPlatform(bridge: DesktopBridge | undefined) {
   }
 }
 
+export function resolveBootErrorChannel(
+  version: string,
+  configuredReleaseChannel?: string | null,
+): string {
+  return configuredReleaseChannel?.trim() || /-(nightly|preview)\./.exec(version)?.[1] || "stable";
+}
+
 function readEnvironment(bridge: DesktopBridge | undefined): BootErrorEnvironment {
   const version = import.meta.env.APP_VERSION;
   return {
     version,
-    channel:
-      import.meta.env.VITE_RELEASE_CHANNEL || /-(nightly|preview)\./.exec(version)?.[1] || "stable",
+    channel: resolveBootErrorChannel(version, import.meta.env.VITE_RELEASE_CHANNEL),
     surface: bridge ? "desktop" : "web",
     platform: clientPlatform(bridge),
     userAgent: navigator.userAgent,
@@ -235,7 +272,7 @@ function mountUpdateButton(
           : undefined;
     run?.then(
       (result) => render(result.state),
-      (error: unknown) => console.warn("Could not update T3 Code.", error),
+      (error: unknown) => console.warn("Could not update Yoyo Studio.", error),
     );
   });
   // A pushed state is newer than the initial read, so the read must not overwrite it.
@@ -254,13 +291,18 @@ function mountUpdateButton(
   }
 }
 
-export function showBootError(error: unknown) {
-  console.error("T3 Code failed to start.", error);
+export interface ShowBootErrorOptions {
+  readonly environment?: BootErrorEnvironment;
+  readonly configuredRepository?: string | null;
+}
+
+export function showBootError(error: unknown, options?: ShowBootErrorOptions) {
+  console.error("Yoyo Studio failed to start.", error);
   const bootShell = document.getElementById("boot-shell");
   if (!bootShell) return;
 
   const bridge = window.desktopBridge;
-  const environment = readEnvironment(bridge);
+  const environment = options?.environment ?? readEnvironment(bridge);
   const offline = !bridge && navigator.onLine === false;
 
   const status = element("span", { className: "boot-error-sr" });
@@ -274,7 +316,7 @@ export function showBootError(error: unknown) {
   };
 
   const message = element("div", {}, [
-    element("h1", { textContent: "T3 Code failed to start" }),
+    element("h1", { textContent: "Yoyo Studio failed to start" }),
     element("p", {
       textContent: offline
         ? "This browser appears to be offline. Check the connection, then reload."
@@ -347,32 +389,35 @@ export function showBootError(error: unknown) {
     ),
   );
 
-  const issue = new URL(ISSUE_URL);
+  const configuredRepository =
+    options?.configuredRepository ?? import.meta.env.T3CODE_DESKTOP_UPDATE_REPOSITORY;
+  const nightly = environment.channel === "nightly";
+  const downloadUrl = resolveBootErrorDownloadUrl(configuredRepository, environment.channel);
+  const issue = new URL(resolveBootErrorIssueUrl(configuredRepository));
   issue.searchParams.set("template", "bug_report.yml");
-  issue.searchParams.set("title", "T3 Code failed to start");
+  issue.searchParams.set("title", "Yoyo Studio failed to start");
   issue.searchParams.set("area", "apps/web");
   issue.searchParams.set("version", `${environment.version} (${environment.channel})`);
   issue.searchParams.set("environment", `${environment.surface}, ${environment.platform}`);
   const link = (href: string, textContent: string) =>
     element("a", { href, textContent, target: "_blank", rel: "noreferrer" });
-  const nightly = environment.channel === "nightly";
 
   const more = element("details", { open: isRepeatFailure(Date.now()) }, [
     element("summary", { textContent: "More options if it keeps failing" }),
     ...(bridge
       ? [
           link(
-            nightly ? `${DOWNLOAD_URL}?channel=nightly` : DOWNLOAD_URL,
+            downloadUrl,
             nightly
-              ? "Download and reinstall the latest nightly build"
-              : "Download and reinstall T3 Code",
+              ? "Browse nightly builds to reinstall Yoyo Studio"
+              : "Download and reinstall Yoyo Studio",
           ),
         ]
       : []),
     element("div", {}, [
       element("p", {
         textContent:
-          "Run this on the computer that runs T3 Code. Your agent can check the local logs and help you file a bug report.",
+          "Run this on the computer that runs Yoyo Studio. Your agent can check the local logs and help you file a bug report.",
       }),
       element("div", { id: "boot-error-command" }, [command, copyCommand]),
     ]),

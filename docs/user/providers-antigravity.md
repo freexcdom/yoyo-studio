@@ -50,22 +50,16 @@ space for downloading and staging an update.
 
 ### Use a manual installation
 
-Install [Antigravity CLI](https://antigravity.google/docs/getting-started) on the environment.
-Set **Binary path** to its `agy` executable and update it yourself.
-Leave the field blank to use the managed runtime, or a compatible executable on
-`PATH` if no managed runtime is installed.
+T3 Code prefers a compatible `agy` executable on `PATH` and falls back to the managed runtime. To pin a specific executable, install [Antigravity CLI](https://antigravity.google/docs/getting-started) on the environment and set **Binary path** to its `agy` executable, then update it yourself. Leave the field blank to use `PATH` or the managed runtime.
 
-## Update the managed runtime
+## Update the runtime
 
-In web or desktop provider settings, choose **Update Antigravity** when an update
-is available. T3 checks Google's CLI release channel while provider update checks
-are enabled. Installing or reinstalling also checks that channel. Updates keep
-your profile and existing runtime available if the new release fails validation.
+Outdated standalone `PATH` installs (writable native `~/.local/bin/agy` or `%LOCALAPPDATA%\agy\bin\agy.exe`, updated via `agy update`) and managed runtimes update with your other providers from the sidebar **Update** button or in **Settings > Providers**. Package-managed, wrapped, read-only, or custom-path installs must be updated manually. T3 checks Google's CLI release channel while provider update checks are enabled. Installing or reinstalling also checks that channel. Managed updates keep your profile and existing runtime available if the new release fails validation.
 
-T3 needs Antigravity 1.5 or newer and recommends 1.5.12 or newer. Sessions do not
-start on an older runtime: update the managed runtime here, or update the executable
-a custom binary path or `PATH` points at. You may need to sign in again after
-updating from a runtime older than 1.5. Threads already running finish with their
+T3 needs Antigravity 1.5.1 or newer and recommends 1.5.22 or newer. Sessions do not
+start on an older runtime: update the active runtime here, or update the executable
+a custom binary path or package manager points at. You may need to sign in again after
+updating from a runtime older than 1.5. Running managed threads finish with their
 original runtime; new sessions use the updated release. Custom binary paths keep
 using the executable you selected.
 
@@ -155,7 +149,7 @@ T3 does not support Antigravity goal status, pause, resume, or clear commands.
 ## Check access and troubleshoot
 
 Open **Usage > Limits** to see the remaining Gemini and shared Claude/GPT allowances
-for Google sign-ins. Each group has separate five-hour and weekly limits and reset
+for Google sign-ins (read with `agy usage` from the instance's sign-in when [usage access](./usage.md) is allowed, requiring Antigravity 1.5.22 or newer). Each group has separate five-hour and weekly limits and reset
 times. Limits refresh with provider status and include usage outside T3 Code.
 
 A server restart keeps your Google sign-in. The provider shows the saved account

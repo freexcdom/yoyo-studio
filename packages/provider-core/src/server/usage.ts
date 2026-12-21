@@ -95,6 +95,8 @@ export interface ProviderUsageScan {
     | readonly { readonly path: string; readonly records: readonly UsageRecord[] }[]
     | null;
   readonly refreshing?: true;
+  /** Deferred cache commit invoked only after the caller re-validates usageAccess. */
+  readonly commitCache?: () => void;
 }
 
 export interface ProviderUsageScanInput<Config> {

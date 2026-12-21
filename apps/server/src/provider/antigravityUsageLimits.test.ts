@@ -1,786 +1,2183 @@
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+// @effect-diagnostics nodeBuiltinImport:off -- Tests verify SHA-256 sidecar hashes via node:crypto.
+import * as NodeCrypto from "node:crypto";
+import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Layer from "effect/Layer";
 import { describe, expect, it } from "@effect/vitest";
-import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
-import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
-import * as Path from "effect/Path";
-import * as TestClock from "effect/testing/TestClock";
-import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
-
 import {
-  decodeGoKeyringSecret,
-  makeAntigravityUsageProbe,
-  readWindowsCliCredential,
-} from "./antigravityUsageLimits.ts";
+  AntigravitySettings,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import type * as EffectAcpSchema from "effect-acp/compat";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
-const summary = {
-  groups: [
-    {
-      displayName: "Gemini Models",
-      buckets: [
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { makeAntigravityProvider } from "./AntigravityProvider.ts";
+import * as ProviderHostLive from "./ProviderHostLive.ts";
+import { makeAntigravityUsageProbe } from "./antigravityUsageLimits.ts";
+
+const decodeAntigravitySettings = Schema.decodeSync(AntigravitySettings);
+
+// Recorded from `agy usage --json` 1.5.22 (descriptions trimmed).
+const USAGE_OUTPUT = {
+  conversation_id: "",
+  status: "SUCCESS",
+  response: "",
+  command: {
+    name: "usage",
+    data: {
+      groups: [
         {
-          bucketId: "gemini-weekly",
-          window: "weekly",
-          remainingFraction: 0.96,
-          resetTime: "2026-10-12T19:41:43Z",
+          name: "Gemini Models",
+          buckets: [
+            {
+              id: "gemini-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remaining_fraction: 0.4327886402606964,
+              reset_time: "2026-12-08T06:54:52Z",
+            },
+            {
+              id: "gemini-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 0,
+              reset_time: "2026-12-02T20:37:12Z",
+            },
+          ],
         },
         {
-          bucketId: "gemini-5h",
-          window: "5h",
-          remainingFraction: 0.91,
-          resetTime: "2026-10-09T16:06:01Z",
+          name: "Claude and GPT models",
+          buckets: [
+            {
+              id: "3p-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 1,
+              reset_time: "1970-01-01T00:00:00Z",
+            },
+          ],
         },
       ],
     },
-    {
-      displayName: "Claude and GPT models",
-      buckets: [
-        {
-          bucketId: "3p-weekly",
-          window: "weekly",
-          remainingFraction: 0,
-          resetTime: "2026-10-10T15:28:22Z",
-        },
-        {
-          bucketId: "3p-5h",
-          window: "5h",
-          remainingFraction: 0.44,
-          resetTime: "2026-10-09T16:06:30Z",
-        },
-      ],
-    },
-  ],
+  },
 };
 
-const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
-  options: {
-    summary?: unknown;
-    /** Per-host quota summaries; hosts not listed fall back to `summary`. */
-    summaryByHost?: Record<string, unknown>;
-    models?: unknown;
-    summaryStatus?: number;
-    /** Per-host summary statuses; hosts not listed fall back to `summaryStatus`. */
-    summaryStatusByHost?: Record<string, number>;
-    tokenStatus?: number;
-    refreshToken?: string;
-    userId?: string;
-    userInfoAt?: number;
-    missingToken?: boolean;
-    authMethod?: "oauth-personal" | "oauth-business" | "gemini-api-key";
-    keyringSecret?: string;
-    /** Reads the OS keyring instead of `keyringSecret`. */
-    nativeKeyring?: boolean;
-  } = {},
-) {
+const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+
+const probeWith = Effect.fn("probeWith")(function* (input: {
+  readonly script: string;
+  readonly version?: string | null;
+  readonly signedIn?: boolean;
+}) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const profileDirectory = yield* fs.makeTempDirectoryScoped();
-  yield* fs.makeDirectory(path.join(profileDirectory, "antigravity-acp"));
-  const tokenPath = path.join(profileDirectory, "antigravity-acp", "acp_token.json");
-  const writeToken = (refreshToken: string) =>
-    fs.writeFileString(
-      tokenPath,
-      JSON.stringify({
-        client_id: "client-id",
-        client_secret: "client-secret",
-        refresh_token: refreshToken,
-        project_id: "project-id",
-      }),
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-" });
+  const profileDirectory = path.join(root, "profile");
+  if (input.signedIn !== false) {
+    yield* fs.makeDirectory(path.join(profileDirectory, "antigravity-acp"), { recursive: true });
+    yield* fs.writeFileString(
+      path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token"),
+      "instance-token",
     );
-  if (!options.missingToken) yield* writeToken(options.refreshToken ?? "refresh-a");
-  const requests: Array<{ url: string; body: string }> = [];
-  const http = HttpClient.make((request, url, _signal, fiber) =>
-    Effect.sync(() => {
-      const init = Context.getOrUndefined(fiber.context, FetchHttpClient.RequestInit);
-      expect(init?.redirect).toBe("manual");
-      const body =
-        request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
-      requests.push({ url: request.url, body });
-      if (request.url.endsWith("/token")) {
-        expect(new URLSearchParams(body).get("grant_type")).toBe("refresh_token");
-        return HttpClientResponse.fromWeb(
-          request,
-          Response.json(
-            { access_token: "access-token", expires_in: 3600 },
-            { status: options.tokenStatus ?? 200 },
-          ),
-        );
-      }
-      expect(request.headers.authorization).toBe("Bearer access-token");
-      if (request.url.endsWith("/userinfo")) {
-        return HttpClientResponse.fromWeb(
-          request,
-          options.userId
-            ? Response.json({ id: options.userId, email: "someone@example.com" })
-            : Response.json({}, { status: 403 }),
-        );
-      }
-      expect(JSON.parse(body)).toEqual(options.missingToken ? {} : { project: "project-id" });
-      expect(request.headers["user-agent"]).toMatch(/^antigravity\/hub\/2\.24\.0 /);
-      return HttpClientResponse.fromWeb(
-        request,
-        request.url.endsWith(":retrieveUserQuotaSummary")
-          ? Response.json(options.summaryByHost?.[url.host] ?? options.summary ?? summary, {
-              status: options.summaryStatusByHost?.[url.host] ?? options.summaryStatus ?? 200,
-            })
-          : Response.json(options.models ?? { models: {} }),
-      );
-    }).pipe(
-      Effect.tap(() =>
-        request.url.endsWith("/userinfo") && options.userInfoAt !== undefined
-          ? TestClock.setTime(options.userInfoAt)
-          : Effect.void,
-      ),
-    ),
-  );
+  }
+  const executablePath = path.join(root, "agy");
+  yield* fs.writeFileString(executablePath, `#!/bin/sh\n${input.script}\n`);
+  yield* fs.chmod(executablePath, 0o755);
   const usage = yield* makeAntigravityUsageProbe({
     profileDirectory,
-    authMethod: options.authMethod ?? "oauth-personal",
-    ...(options.nativeKeyring ? {} : { readKeyringSecret: Effect.succeed(options.keyringSecret) }),
-  }).pipe(Effect.provideService(HttpClient.HttpClient, http));
-  return { ...usage, requests, writeToken, tokenPath };
+    authMethod: "oauth-personal",
+    environment: { PATH: "/usr/bin:/bin" },
+    executable: Effect.succeed({
+      executablePath,
+      version: input.version === undefined ? "1.5.22" : input.version,
+    }),
+  });
+  return yield* usage.probe;
 });
 
-describe("Antigravity subscription limits", () => {
-  // Oracle: the 10:16 UTC payload and its narrow Workaround rule.
-  it.effect("omits rolling resets for untouched summary buckets and keeps used Gemini resets", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-21T10:16:04Z")));
-      const { probe } = yield* fixture({
-        summary: {
-          groups: [
-            {
-              buckets: [
+function makeFakeSpawnHandle(input: {
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly exitCode?: number;
+}) {
+  const encoder = new TextEncoder();
+  return ChildProcessSpawner.makeHandle({
+    pid: ChildProcessSpawner.ProcessId(4242),
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(input.exitCode ?? 0)),
+    isRunning: Effect.succeed(false),
+    kill: () => Effect.void,
+    unref: Effect.succeed(Effect.void),
+    stdin: Sink.drain,
+    stdout: input.stdout === undefined ? Stream.empty : Stream.make(encoder.encode(input.stdout)),
+    stderr: input.stderr === undefined ? Stream.empty : Stream.make(encoder.encode(input.stderr)),
+    all: Stream.empty,
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+  });
+}
+
+// The fake agy is a POSIX shell script.
+describe("Antigravity usage limits", () => {
+  it.layer(NodeServices.layer)((it) => {
+    it.effect("reads `agy usage --json` with the instance's sign-in", () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const limits = yield* probeWith({
+          script: [
+            `[ "$1 $2" = "usage --json" ] || exit 9`,
+            `[ "$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token")" = instance-token ] || exit 8`,
+            `printf '%s' ${shellQuote(JSON.stringify(USAGE_OUTPUT))}`,
+          ].join("\n"),
+        });
+        expect(limits.unavailable).toBeUndefined();
+        expect(limits.windows).toEqual([
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini Models · 5-hour",
+            usedPercent: 100,
+            resetsAt: "2026-12-02T20:37:12.000Z",
+            windowDurationMins: 300,
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini Models · Weekly",
+            usedPercent: expect.closeTo(56.72, 2),
+            resetsAt: "2026-12-08T06:54:52.000Z",
+            windowDurationMins: 10080,
+          },
+          {
+            id: "3p-5h",
+            kind: "session",
+            label: "Claude and GPT models · 5-hour",
+            usedPercent: 0,
+            windowDurationMins: 300,
+          },
+        ]);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("groups Gemini 5-hour and weekly ahead of Claude and GPT windows", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-order-" });
+        const profileDirectory = path.join(root, "profile");
+        const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+        yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+        yield* fs.writeFileString(tokenPath, "instance-token");
+
+        const payload = {
+          ...USAGE_OUTPUT,
+          command: {
+            ...USAGE_OUTPUT.command,
+            data: {
+              groups: [
                 {
-                  bucketId: "3p-5h",
-                  window: "5h",
-                  remainingFraction: 1,
-                  resetTime: "2026-10-21T15:16:05Z",
+                  name: "Claude and GPT models",
+                  buckets: [
+                    {
+                      id: "3p-weekly",
+                      name: "Weekly Limit Remaining",
+                      window: "weekly",
+                      remaining_fraction: 0.6,
+                      reset_time: "2026-12-08T06:54:52Z",
+                    },
+                    {
+                      id: "3p-5h",
+                      name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remaining_fraction: 0.9,
+                      reset_time: "2026-12-02T20:37:12Z",
+                    },
+                  ],
                 },
-                {
-                  bucketId: "3p-weekly",
-                  window: "weekly",
-                  remainingFraction: 1,
-                  resetTime: "2026-10-28T10:16:05Z",
-                },
-                {
-                  bucketId: "gemini-5h",
-                  window: "5h",
-                  remainingFraction: 0.848104,
-                  resetTime: "2026-10-21T13:29:53Z",
-                  description:
-                    "You have used some of your 5-hour limit, it will fully refresh in 3 hours, 13 minutes.",
-                },
-                {
-                  bucketId: "gemini-weekly",
-                  window: "weekly",
-                  remainingFraction: 0.9620177,
-                  resetTime: "2026-10-28T08:29:53Z",
-                  description:
-                    "You have used some of your weekly limit, it will fully refresh in 6 days, 22 hours.",
-                },
+                USAGE_OUTPUT.command.data.groups[0],
               ],
             },
-          ],
-        },
-      });
-      const limits = yield* probe;
-      const byId = new Map(limits.windows.map((window) => [window.id, window]));
-      expect(byId.get("3p-5h")).toEqual({
-        id: "3p-5h",
-        label: "Claude & GPT (shared) · 5-hour",
-        kind: "session",
-        usedPercent: 0,
-        windowDurationMins: 300,
-      });
-      expect(byId.get("3p-weekly")).toEqual({
-        id: "3p-weekly",
-        label: "Claude & GPT (shared) · Weekly",
-        kind: "weekly",
-        usedPercent: 0,
-        windowDurationMins: 10080,
-      });
-      expect(byId.get("gemini-5h")?.resetsAt).toBe("2026-10-21T13:29:53.000Z");
-      expect(byId.get("gemini-weekly")?.resetsAt).toBe("2026-10-28T08:29:53.000Z");
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
-  // Oracle: measure the tolerance from the summary request, after auth.
-  it.effect("uses summary request time after authentication for the reset tolerance", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-21T10:16:02Z")));
-      const { probe } = yield* fixture({
-        userInfoAt: DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-21T10:16:04Z")),
-        summary: {
-          buckets: [
-            {
-              bucketId: "3p-5h",
-              window: "5h",
-              remainingFraction: 1,
-              resetTime: "2026-10-21T15:17:03Z",
-            },
-          ],
-        },
-      });
-      expect((yield* probe).windows[0]?.resetsAt).toBeUndefined();
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
-  // Oracle: keep descriptions, measured resets, and spent buckets.
-  it.effect("keeps summary resets with a description, a distant reset, or no quota left", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-21T10:16:04Z")));
-      const { probe } = yield* fixture({
-        summary: {
-          buckets: [
-            {
-              bucketId: "described",
-              window: "5h",
-              remainingFraction: 1,
-              description: "Reported reset",
-              resetTime: "2026-10-21T15:16:04Z",
-            },
-            {
-              bucketId: "distant",
-              window: "weekly",
-              remainingFraction: 1,
-              resetTime: "2026-10-28T12:16:04Z",
-            },
-            {
-              bucketId: "spent",
-              window: "5h",
-              remainingFraction: 0,
-              resetTime: "2026-10-21T15:16:04Z",
-            },
-            {
-              bucketId: "overfull",
-              window: "5h",
-              remainingFraction: 1.01,
-              resetTime: "2026-10-21T15:16:04Z",
-            },
-            {
-              bucketId: "empty-description",
-              window: "5h",
-              remainingFraction: 1,
-              description: "",
-              resetTime: "2026-10-21T15:16:04Z",
-            },
-          ],
-        },
-      });
-      expect((yield* probe).windows.map(({ id, resetsAt }) => ({ id, resetsAt }))).toEqual([
-        { id: "described", resetsAt: "2026-10-21T15:16:04.000Z" },
-        { id: "empty-description", resetsAt: "2026-10-21T15:16:04.000Z" },
-        { id: "overfull", resetsAt: "2026-10-21T15:16:04.000Z" },
-        { id: "spent", resetsAt: "2026-10-21T15:16:04.000Z" },
-        { id: "distant", resetsAt: "2026-10-28T12:16:04.000Z" },
-      ]);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
-  // Oracle: the 60-second tolerance applies to both known window lengths.
-  it.effect("omits summary resets 59 seconds away but keeps resets 61 seconds away", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-21T10:16:04Z")));
-      const { probe } = yield* fixture({
-        summary: {
-          buckets: [
-            {
-              bucketId: "5h-before",
-              window: "5h",
-              remainingFraction: 1,
-              resetTime: "2026-10-21T15:15:05Z",
-            },
-            {
-              bucketId: "5h-after",
-              window: "5h",
-              remainingFraction: 1,
-              resetTime: "2026-10-21T15:17:05Z",
-            },
-            {
-              bucketId: "5h-edge",
-              window: "5h",
-              remainingFraction: 1,
-              resetTime: "2026-10-21T15:17:04Z",
-            },
-            {
-              bucketId: "weekly-after",
-              window: "weekly",
-              remainingFraction: 1,
-              resetTime: "2026-10-28T10:17:03Z",
-            },
-            {
-              bucketId: "weekly-before",
-              window: "weekly",
-              remainingFraction: 1,
-              resetTime: "2026-10-28T10:15:03Z",
-            },
-            {
-              bucketId: "weekly-edge",
-              window: "weekly",
-              remainingFraction: 1,
-              resetTime: "2026-10-28T10:15:04Z",
-            },
-          ],
-        },
-      });
-      expect((yield* probe).windows.map(({ id, resetsAt }) => ({ id, resetsAt }))).toEqual([
-        { id: "5h-after", resetsAt: "2026-10-21T15:17:05.000Z" },
-        { id: "5h-before", resetsAt: undefined },
-        { id: "5h-edge", resetsAt: undefined },
-        { id: "weekly-after", resetsAt: undefined },
-        { id: "weekly-before", resetsAt: "2026-10-28T10:15:03.000Z" },
-        { id: "weekly-edge", resetsAt: undefined },
-      ]);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
-  // Oracle: workspace sign-ins are metered on cloudcode-pa, so its reading wins even when less used.
-  it.effect("reports a business account's quota from the endpoint it is metered on", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-21T10:16:04Z")));
-      const { probe } = yield* fixture({
-        authMethod: "oauth-business",
-        summaryByHost: {
-          "daily-cloudcode-pa.googleapis.com": {
-            buckets: [
-              {
-                bucketId: "3p-5h",
-                window: "5h",
-                remainingFraction: 1,
-                resetTime: "2026-10-21T15:16:04Z",
-              },
-              {
-                bucketId: "3p-weekly",
-                window: "weekly",
-                remainingFraction: 0.5,
-                resetTime: "2026-10-27T10:16:04Z",
-              },
-            ],
           },
-          "cloudcode-pa.googleapis.com": {
-            buckets: [
-              {
-                bucketId: "3p-5h",
-                window: "5h",
-                remainingFraction: 0.5,
-                resetTime: "2026-10-21T13:16:04Z",
-              },
-              {
-                bucketId: "3p-weekly",
-                window: "weekly",
-                remainingFraction: 1,
-                resetTime: "2026-10-28T10:16:04Z",
-              },
-            ],
-          },
-        },
-      });
-      expect((yield* probe).windows).toEqual([
-        {
-          id: "3p-5h",
-          label: "Claude & GPT (shared) · 5-hour",
-          kind: "session",
-          usedPercent: 50,
-          windowDurationMins: 300,
-          resetsAt: "2026-10-21T13:16:04.000Z",
-        },
-        {
-          id: "3p-weekly",
-          label: "Claude & GPT (shared) · Weekly",
-          kind: "weekly",
-          usedPercent: 0,
-          windowDurationMins: 10080,
-        },
-      ]);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
+        };
+        const mockSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.succeed(
+              makeFakeSpawnHandle({
+                stdout: JSON.stringify(payload),
+                exitCode: 0,
+              }),
+            ),
+          ),
+        );
+        const limits = yield* Effect.gen(function* () {
+          const usage = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({
+              executablePath: "agy",
+              version: "1.5.22",
+            }),
+          });
+          return yield* usage.probe;
+        }).pipe(Effect.provide(mockSpawnerLayer));
 
-  // Oracle: model quotas have no evidence for the summary-only rule.
-  it.effect("keeps full model fallback resets even at a full window from the request", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-21T10:16:04Z")));
-      const { probe } = yield* fixture({
-        summaryStatus: 404,
-        models: {
-          models: {
-            "gemini-a": {
-              quotaInfo: { remainingFraction: 1, resetTime: "2026-10-21T15:16:04Z" },
-              weeklyQuotaInfo: { remainingFraction: 1, resetTime: "2026-10-28T10:16:04Z" },
+        expect(limits.windows.map((window) => [window.id, window.label])).toEqual([
+          ["gemini-5h", "Gemini Models · 5-hour"],
+          ["gemini-weekly", "Gemini Models · Weekly"],
+          ["3p-5h", "Claude and GPT models · 5-hour"],
+          ["3p-weekly", "Claude and GPT models · Weekly"],
+        ]);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect.each([
+      {
+        name: "a runtime older than 1.5.22",
+        version: "1.5.21",
+        script: "exit 9",
+        expected: { reason: "unsupported", message: expect.stringContaining("1.5.22") },
+      },
+      {
+        name: "an unversioned runtime without the subcommand",
+        version: null,
+        script: `echo 'Error: unexpected argument "usage".' >&2; exit 1`,
+        expected: { reason: "unsupported", message: expect.stringContaining("1.5.22") },
+      },
+      {
+        name: "a signed-out CLI",
+        script: "echo 'Error: Please sign in to view account usage.' >&2; exit 1",
+        expected: { reason: "unsupported", message: expect.stringContaining("Sign in") },
+      },
+      {
+        name: "a failed read",
+        script: "echo 'Error: network unreachable' >&2; exit 1",
+        expected: { reason: "probeFailed" },
+      },
+      {
+        name: "an unexpected payload",
+        script: `echo '{"status":"SUCCESS","command":{"name":"usage","data":{}}}'`,
+        expected: { reason: "probeFailed" },
+      },
+    ])("reports $name as unavailable", ({ script, version, expected }) =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const limits = yield* probeWith({ script, ...(version === undefined ? {} : { version }) });
+        expect(limits.windows).toEqual([]);
+        expect(limits.unavailable).toMatchObject(expected);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("asks for sign-in without running agy when the instance has no token", () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const limits = yield* probeWith({ script: "exit 9", signedIn: false });
+        expect(limits.unavailable).toEqual({
+          reason: "unsupported",
+          message: "Sign in with Google to see Antigravity limits.",
+        });
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "isolates Windows home env, copies and clears usage-home token, omits zero timestamps, and maps errors cross-platform",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-cross-" });
+          const profileDirectory = path.join(root, "profile");
+          const tokenPath = path.join(
+            profileDirectory,
+            "antigravity-acp",
+            "antigravity-oauth-token",
+          );
+          const usageHome = path.join(profileDirectory, "usage-home");
+          const usageTokenPath = path.join(
+            usageHome,
+            ".gemini",
+            "antigravity-cli",
+            "antigravity-oauth-token",
+          );
+          yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+          yield* fs.writeFileString(tokenPath, "windows-instance-token");
+
+          const spawned: Array<{
+            readonly command: string;
+            readonly args: ReadonlyArray<unknown>;
+            readonly env: Record<string, unknown>;
+            readonly hasForceKillAfter: boolean;
+          }> = [];
+          const responses: Array<{
+            readonly stdout?: string;
+            readonly stderr?: string;
+            readonly exitCode?: number;
+          }> = [
+            {
+              stdout: JSON.stringify({
+                ...USAGE_OUTPUT,
+                command: {
+                  name: "usage",
+                  data: {
+                    groups: [
+                      ...USAGE_OUTPUT.command.data.groups,
+                      {
+                        name: "Zero Time Bucket",
+                        buckets: [
+                          {
+                            id: "3p-weekly",
+                            name: "Weekly Limit Remaining",
+                            window: "weekly",
+                            remaining_fraction: 1,
+                            reset_time: "0001-01-01T00:00:00Z",
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              }),
+              exitCode: 0,
             },
-          },
-        },
-      });
-      expect(
-        (yield* probe).windows.map(({ id, resetsAt, windowDurationMins }) => ({
-          id,
-          resetsAt,
-          windowDurationMins,
-        })),
-      ).toEqual([
-        { id: "gemini-weekly", resetsAt: "2026-10-28T10:16:04.000Z", windowDurationMins: 10080 },
-        { id: "gemini-quota", resetsAt: "2026-10-21T15:16:04.000Z", windowDurationMins: undefined },
-      ]);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
+            { stderr: 'Error: unexpected argument "usage".', exitCode: 1 },
+            { stderr: "Error: Please sign in to view account usage.", exitCode: 1 },
+            { stderr: "Error: Please sign in to view account usage.", exitCode: 1 },
+            { stderr: "Error: network unreachable", exitCode: 1 },
+          ];
+          let responseIndex = 0;
 
-  it.effect("reports separate Gemini and shared Claude/GPT five-hour and weekly limits", () =>
-    Effect.gen(function* () {
-      const { probe, requests } = yield* fixture();
-      const limits = yield* probe;
-      expect(limits.windows).toHaveLength(4);
-      expect(limits.unavailable).toBeUndefined();
-      expect(limits.credentialFingerprint).toMatch(/^[0-9a-f]{64}$/);
-      const byId = new Map(limits.windows.map((window) => [window.id, window]));
-      expect(byId.get("gemini-weekly")?.usedPercent).toBeCloseTo(4);
-      expect(byId.get("gemini-5h")?.usedPercent).toBeCloseTo(9);
-      expect(byId.get("3p-weekly")).toMatchObject({
-        label: "Claude & GPT (shared) · Weekly",
-        kind: "weekly",
-        usedPercent: 100,
-        windowDurationMins: 10080,
-        resetsAt: "2026-10-10T15:28:22.000Z",
-      });
-      expect(byId.get("3p-5h")).toMatchObject({ kind: "session", windowDurationMins: 300 });
-      expect(byId.get("3p-5h")?.usedPercent).toBeCloseTo(56);
-      yield* probe;
-      expect(requests.filter((request) => request.url.endsWith("/token"))).toHaveLength(1);
-      expect(
-        requests.filter((request) => request.url.endsWith(":retrieveUserQuotaSummary")),
-      ).toHaveLength(4);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
+          const mockSpawnerLayer = Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make((command) => {
+              if (ChildProcess.isStandardCommand(command)) {
+                spawned.push({
+                  command: command.command,
+                  args: command.args,
+                  env: { ...command.options.env },
+                  hasForceKillAfter: command.options.forceKillAfter !== undefined,
+                });
+              }
+              const next = responses[responseIndex] ?? { exitCode: 1 };
+              responseIndex += 1;
+              return Effect.succeed(makeFakeSpawnHandle(next));
+            }),
+          );
 
-  it.effect("merges quota groups that only one endpoint reports", () =>
-    Effect.gen(function* () {
-      const { probe } = yield* fixture({
-        summaryByHost: {
-          // The daily endpoint can omit Gemini while the other endpoint returns all groups.
-          "daily-cloudcode-pa.googleapis.com": {
-            groups: [
+          yield* Effect.gen(function* () {
+            const usage = yield* makeAntigravityUsageProbe({
+              profileDirectory,
+              authMethod: "oauth-personal",
+              environment: {
+                UserProfile: "C:\\Users\\RealUser",
+                Home: "C:\\Users\\RealUser",
+                HomeDrive: "C:",
+                HomePath: "\\Users\\RealUser",
+                GEMINI_HOME: "C:\\Users\\RealUser\\.gemini",
+                GEMINI_API_KEY: "leaked-api-key",
+              },
+              executable: Effect.succeed({
+                executablePath: "C:\\agy\\agy.exe",
+                version: "1.5.22",
+              }),
+            });
+
+            // 1. Successful official CLI read copies token and isolates Windows home variables.
+            const ok = yield* usage.probe;
+            expect(ok.unavailable).toBeUndefined();
+            expect(ok.windows).toEqual([
               {
-                displayName: "Claude and GPT models",
-                buckets: [
-                  { bucketId: "3p-weekly", window: "weekly", remainingFraction: 0.5 },
-                  { bucketId: "3p-5h", window: "5h", remainingFraction: 0.3 },
+                id: "gemini-5h",
+                kind: "session",
+                label: "Gemini Models · 5-hour",
+                usedPercent: 100,
+                resetsAt: "2026-12-02T20:37:12.000Z",
+                windowDurationMins: 300,
+              },
+              {
+                id: "gemini-weekly",
+                kind: "weekly",
+                label: "Gemini Models · Weekly",
+                usedPercent: expect.closeTo(56.72, 2),
+                resetsAt: "2026-12-08T06:54:52.000Z",
+                windowDurationMins: 10080,
+              },
+              {
+                id: "3p-5h",
+                kind: "session",
+                label: "Claude and GPT models · 5-hour",
+                usedPercent: 0,
+                windowDurationMins: 300,
+              },
+              {
+                id: "3p-weekly",
+                kind: "weekly",
+                label: "Claude and GPT models · Weekly",
+                usedPercent: 0,
+                windowDurationMins: 10080,
+              },
+            ]);
+            expect(yield* fs.readFileString(usageTokenPath)).toBe("windows-instance-token");
+            expect(spawned[0]?.command).toBe("C:\\agy\\agy.exe");
+            expect(spawned[0]?.args).toEqual(["usage", "--json"]);
+            expect(spawned[0]?.hasForceKillAfter).toBe(true);
+            expect(spawned[0]?.env.HOME).toBe(usageHome);
+            expect(spawned[0]?.env.USERPROFILE).toBe(usageHome);
+            expect(spawned[0]?.env.UserProfile).toBeUndefined();
+            expect(spawned[0]?.env.Home).toBeUndefined();
+            expect(spawned[0]?.env.HomeDrive).toBeUndefined();
+            expect(spawned[0]?.env.HomePath).toBeUndefined();
+            expect(spawned[0]?.env.GEMINI_HOME).toBeUndefined();
+            expect(spawned[0]?.env.GEMINI_API_KEY).toBeUndefined();
+
+            // 2. Unversioned/old subcommand, signed-out, and generic failure classifications.
+            expect((yield* usage.probe).unavailable).toMatchObject({
+              reason: "unsupported",
+              message: expect.stringContaining("1.5.22"),
+            });
+            expect((yield* usage.probe).unavailable).toMatchObject({
+              reason: "unsupported",
+              message: expect.stringContaining("Sign in"),
+            });
+            expect((yield* usage.probe).unavailable).toMatchObject({
+              reason: "probeFailed",
+            });
+
+            // 3. clear() removes the copied usage-home token.
+            yield* usage.clear;
+            expect(yield* fs.exists(usageTokenPath)).toBe(false);
+
+            // 4. Version < 1.5.22 returns unsupported without spawning agy.
+            const beforeCount = spawned.length;
+            const oldUsage = yield* makeAntigravityUsageProbe({
+              profileDirectory,
+              authMethod: "oauth-personal",
+              environment: {},
+              executable: Effect.succeed({
+                executablePath: "C:\\agy\\agy.exe",
+                version: "1.5.21",
+              }),
+            });
+            expect((yield* oldUsage.probe).unavailable).toMatchObject({
+              reason: "unsupported",
+              message: expect.stringContaining("1.5.22"),
+            });
+            expect(spawned.length).toBe(beforeCount);
+          }).pipe(
+            Effect.provide(
+              Layer.mergeAll(mockSpawnerLayer, Layer.succeed(HostProcess.Platform, "win32")),
+            ),
+          );
+        }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "reconstructs usageLimits strictly from whitelisted server constants with zero raw CLI string passthrough",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-whitelist-" });
+          const profileDirectory = path.join(root, "profile");
+          const tokenPath = path.join(
+            profileDirectory,
+            "antigravity-acp",
+            "antigravity-oauth-token",
+          );
+          yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+          yield* fs.writeFileString(tokenPath, "instance-token");
+
+          const poisonedOutput = {
+            conversation_id: "SECRET_MARKER_XYZ_CONVO",
+            status: "SUCCESS",
+            response: "SECRET_MARKER_XYZ_RESPONSE",
+            command: {
+              name: "usage",
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models SECRET_MARKER_XYZ",
+                    buckets: [
+                      {
+                        id: "gemini-5h-SECRET_MARKER_XYZ",
+                        name: "Five Hour SECRET_MARKER_XYZ",
+                        window: "5h",
+                        remaining_fraction: 0.25,
+                        reset_time: "2026-12-02T20:37:12Z",
+                      },
+                      {
+                        id: "gemini-weekly-SECRET_MARKER_XYZ",
+                        name: "Weekly SECRET_MARKER_XYZ",
+                        window: "weekly",
+                        remaining_fraction: 0.6,
+                        reset_time: "2026-12-08T06:54:52Z",
+                      },
+                    ],
+                  },
+                  {
+                    name: "Claude and GPT SECRET_MARKER_XYZ",
+                    buckets: [
+                      {
+                        id: "3p-5h-SECRET_MARKER_XYZ",
+                        name: "Five Hour SECRET_MARKER_XYZ",
+                        window: "5h",
+                        remaining_fraction: 0.8,
+                        reset_time: "2026-12-02T21:00:00Z",
+                      },
+                      {
+                        id: "3p-weekly-SECRET_MARKER_XYZ",
+                        name: "Weekly SECRET_MARKER_XYZ",
+                        window: "weekly",
+                        remaining_fraction: 0.4,
+                        reset_time: "2026-12-09T00:00:00Z",
+                      },
+                    ],
+                  },
+                  {
+                    name: "Untrusted Group SECRET_MARKER_XYZ",
+                    buckets: [
+                      {
+                        id: "unknown-pool-SECRET_MARKER_XYZ",
+                        name: "Arbitrary Quota SECRET_MARKER_XYZ",
+                        window: "monthly",
+                        remaining_fraction: 0.5,
+                        reset_time: "2026-12-30T00:00:00Z",
+                      },
+                      {
+                        id: "gemini-monthly-SECRET_MARKER_XYZ",
+                        name: "Monthly SECRET_MARKER_XYZ",
+                        window: "monthly",
+                        remaining_fraction: 0.5,
+                        reset_time: "2026-12-30T00:00:00Z",
+                      },
+                    ],
+                  },
                 ],
               },
-            ],
-          },
-        },
-      });
-      const limits = yield* probe;
-      expect(limits.windows.map((window) => window.id).toSorted()).toEqual([
-        "3p-5h",
-        "3p-weekly",
-        "gemini-5h",
-        "gemini-weekly",
-      ]);
-      const byId = new Map(limits.windows.map((window) => [window.id, window]));
-      expect(byId.get("gemini-weekly")?.label).toBe("Gemini · Weekly");
-      expect(byId.get("3p-5h")?.usedPercent).toBeCloseTo(70);
-      expect(byId.get("3p-weekly")?.usedPercent).toBe(50);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
+            },
+          };
 
-  // Oracle: reported payloads for a personal sign-in, whose runtime meters on the daily endpoint.
-  it.effect("reports a personal account's quota from the daily endpoint it is metered on", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-11-07T12:00:00Z")));
-      const argon = (remainingFraction: number, resetTime: string) => ({
-        groups: [
-          {
-            displayName: "Gemini 4 Argon",
-            buckets: [
-              {
-                bucketId: "gemini-argon-wtu-weekly",
-                window: "weekly",
-                remainingFraction,
-                resetTime,
-              },
-            ],
-          },
-        ],
-      });
-      const { probe } = yield* fixture({
-        authMethod: "oauth-personal",
-        summaryByHost: {
-          "daily-cloudcode-pa.googleapis.com": argon(0.8623059, "2026-11-14T08:41:35Z"),
-          "cloudcode-pa.googleapis.com": argon(0, "2026-11-08T18:27:14Z"),
-        },
-      });
-      expect((yield* probe).windows).toEqual([
-        expect.objectContaining({
-          id: "gemini-argon-wtu-weekly",
-          usedPercent: expect.closeTo(13.77, 2),
-          resetsAt: "2026-11-14T08:41:35.000Z",
-        }),
-      ]);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
+          const mockSpawnerLayer = Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() =>
+              Effect.succeed(
+                makeFakeSpawnHandle({
+                  stdout: JSON.stringify(poisonedOutput),
+                  exitCode: 0,
+                }),
+              ),
+            ),
+          );
 
-  it.effect("labels Argon and Carbon quotas apart from the default Gemini quota", () =>
-    Effect.gen(function* () {
-      const { probe } = yield* fixture({
-        summary: {
-          groups: [
-            ...summary.groups,
+          const limits = yield* Effect.gen(function* () {
+            const usage = yield* makeAntigravityUsageProbe({
+              profileDirectory,
+              authMethod: "oauth-personal",
+              environment: {},
+              executable: Effect.succeed({
+                executablePath: "agy",
+                version: "1.5.22",
+              }),
+            });
+            return yield* usage.probe;
+          }).pipe(Effect.provide(mockSpawnerLayer));
+
+          expect(limits.unavailable).toBeUndefined();
+          expect(limits.windows).toEqual([
             {
-              displayName: "Gemini 4 Argon",
-              buckets: [
-                { bucketId: "gemini-argon-wtu-weekly", window: "weekly", remainingFraction: 0.6 },
-              ],
+              id: "gemini-5h",
+              kind: "session",
+              label: "Gemini Models · 5-hour",
+              usedPercent: 75,
+              resetsAt: "2026-12-02T20:37:12.000Z",
+              windowDurationMins: 300,
             },
             {
-              displayName: "Gemini 4 Carbon",
-              buckets: [
-                { bucketId: "gemini-carbon-wtu-weekly", window: "weekly", remainingFraction: 0.4 },
-              ],
+              id: "gemini-weekly",
+              kind: "weekly",
+              label: "Gemini Models · Weekly",
+              usedPercent: 40,
+              resetsAt: "2026-12-08T06:54:52.000Z",
+              windowDurationMins: 10080,
             },
             {
-              displayName: " ",
-              buckets: [{ bucketId: "gemini-carbon-5h", window: "5h", remainingFraction: 0.8 }],
+              id: "3p-5h",
+              kind: "session",
+              label: "Claude and GPT models · 5-hour",
+              usedPercent: expect.closeTo(20, 2),
+              resetsAt: "2026-12-02T21:00:00.000Z",
+              windowDurationMins: 300,
             },
-          ],
-        },
-      });
-      const limits = yield* probe;
-      const byId = new Map(limits.windows.map((window) => [window.id, window]));
-      expect(byId.get("gemini-weekly")?.label).toBe("Gemini · Weekly");
-      expect(byId.get("gemini-argon-wtu-weekly")?.label).toBe("Gemini 4 Argon · Weekly");
-      expect(byId.get("gemini-carbon-wtu-weekly")?.label).toBe("Gemini 4 Carbon · Weekly");
-      expect(byId.get("gemini-carbon-5h")?.label).toBe("Gemini Carbon · 5-hour");
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
-  it.effect("keeps one endpoint's quotas when the other fails", () =>
-    Effect.gen(function* () {
-      const { probe } = yield* fixture({
-        summaryStatusByHost: { "daily-cloudcode-pa.googleapis.com": 503 },
-      });
-      const limits = yield* probe;
-      expect(limits.unavailable).toBeUndefined();
-      expect(limits.windows).toHaveLength(4);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
-  it.effect("re-reads changed credentials and clears cached access after sign-out", () =>
-    Effect.gen(function* () {
-      const { probe, clear, requests, writeToken, tokenPath } = yield* fixture();
-      const first = yield* probe;
-      yield* writeToken("refresh-b");
-      const second = yield* probe;
-      expect(second.credentialFingerprint).not.toBe(first.credentialFingerprint);
-      expect(requests.filter((request) => request.url.endsWith("/token"))).toHaveLength(2);
-      yield* (yield* FileSystem.FileSystem).remove(tokenPath);
-      expect((yield* probe).unavailable?.reason).toBe("unsupported");
-      yield* writeToken("refresh-b");
-      yield* probe;
-      expect(requests.filter((request) => request.url.endsWith("/token"))).toHaveLength(3);
-      yield* clear;
-      yield* probe;
-      expect(requests.filter((request) => request.url.endsWith("/token"))).toHaveLength(4);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
-  it.effect("names one Google account the same way from every sign-in", () =>
-    Effect.gen(function* () {
-      const read = (refreshToken: string, userId: string) =>
-        fixture({ refreshToken, userId }).pipe(Effect.flatMap((usage) => usage.probe));
-      const machineA = yield* read("refresh-a", "google-user-1");
-      const machineB = yield* read("refresh-b", "google-user-1");
-      const otherAccount = yield* read("refresh-c", "google-user-2");
-      expect(machineA.credentialFingerprint).toMatch(/^[0-9a-f]{64}$/);
-      expect(machineB.credentialFingerprint).toBe(machineA.credentialFingerprint);
-      expect(otherAccount.credentialFingerprint).not.toBe(machineA.credentialFingerprint);
-      expect(JSON.stringify(machineA)).not.toMatch(/google-user-1|someone@example.com/);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
-  it.effect("falls back to model quotas without inventing a window duration", () =>
-    Effect.gen(function* () {
-      const { probe } = yield* fixture({
-        summaryStatus: 404,
-        models: {
-          models: {
-            "gemini-a": {
-              modelProvider: "MODEL_PROVIDER_GOOGLE",
-              quotaInfo: { remainingFraction: 0.8, resetTime: "2026-10-10T12:00:00Z" },
+            {
+              id: "3p-weekly",
+              kind: "weekly",
+              label: "Claude and GPT models · Weekly",
+              usedPercent: 60,
+              resetsAt: "2026-12-09T00:00:00.000Z",
+              windowDurationMins: 10080,
             },
-            "gemini-b": {
-              modelProvider: "MODEL_PROVIDER_GOOGLE",
-              quotaInfo: { remainingFraction: 0.6, resetTime: "2026-10-10T12:00:00Z" },
-            },
-            "claude-a": { quotaInfo: { remainingFraction: 0.2 } },
-          },
-        },
-      });
-      const limits = yield* probe;
-      expect(limits.windows).toHaveLength(2);
-      expect(limits.windows.find((window) => window.id === "gemini-quota")?.usedPercent).toBe(40);
-      expect(
-        limits.windows.every(
-          (window) => window.kind === "other" && window.windowDurationMins === undefined,
-        ),
-      ).toBe(true);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
+          ]);
+          expect(JSON.stringify(limits)).not.toContain("SECRET_MARKER_XYZ");
+        }).pipe(Effect.scoped),
+    );
 
-  it.effect("skips disabled and missing fractions and clamps valid percentages", () =>
-    Effect.gen(function* () {
-      const { probe } = yield* fixture({
-        summary: {
-          buckets: [
-            { bucketId: "disabled", remainingFraction: 0, disabled: true },
-            { bucketId: "missing", resetTime: "2026-10-10T12:00:00Z" },
-            { bucketId: "gemini-5h", window: "5h", remainingFraction: 2, resetTime: "invalid" },
-          ],
-        },
-      });
-      expect((yield* probe).windows).toEqual([
-        {
-          id: "gemini-5h",
-          kind: "session",
-          label: "Gemini · 5-hour",
-          usedPercent: 0,
-          windowDurationMins: 300,
-        },
-      ]);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
+    it.effect(
+      "reuses a refreshed usage-home token across consecutive probes and probe restarts without modifying the instance token",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-reuse-" });
+          const profileDirectory = path.join(root, "profile");
+          const tokenPath = path.join(
+            profileDirectory,
+            "antigravity-acp",
+            "antigravity-oauth-token",
+          );
+          const usageTokenPath = path.join(
+            profileDirectory,
+            "usage-home",
+            ".gemini",
+            "antigravity-cli",
+            "antigravity-oauth-token",
+          );
+          const sourceHashPath = `${usageTokenPath}.source-sha256`;
+          const expiredSourceToken = "expired-instance-token";
+          const refreshedUsageToken = "refreshed-usage-token";
+          yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+          yield* fs.writeFileString(tokenPath, expiredSourceToken);
 
-  it.effect("returns a safe failure when OAuth refresh fails", () =>
-    Effect.gen(function* () {
-      const { probe } = yield* fixture({ tokenStatus: 401 });
-      const limits = yield* probe;
-      expect(limits.windows).toEqual([]);
-      expect(limits.unavailable?.reason).toBe("probeFailed");
-      expect(JSON.stringify(limits)).not.toMatch(/client-secret|refresh-a|access-token/);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
+          const observedTokens: string[] = [];
+          const mockSpawnerLayer = Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() =>
+              Effect.gen(function* () {
+                const seen = yield* fs.readFileString(usageTokenPath);
+                observedTokens.push(seen);
+                if (seen === expiredSourceToken) {
+                  yield* fs.writeFileString(usageTokenPath, refreshedUsageToken);
+                }
+                return makeFakeSpawnHandle({
+                  stdout: JSON.stringify(USAGE_OUTPUT),
+                  exitCode: 0,
+                });
+              }).pipe(Effect.orDie),
+            ),
+          );
 
-  it.effect("reads the native CLI's stored sign-in when acp_token.json is absent", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const { probe, tokenPath } = yield* fixture({ missingToken: true });
-      // The 1.5.x CLI never writes acp_token.json; without a keyring it stores this file instead.
-      yield* fs.writeFileString(
-        path.join(path.dirname(tokenPath), "antigravity-oauth-token"),
-        JSON.stringify({
-          token: {
-            access_token: "access-token",
-            token_type: "Bearer",
-            refresh_token: "refresh-a",
-            expiry: "2099-01-01T00:00:00Z",
-            expires_in: 3600,
-          },
-          auth_method: "consumer",
-          id_token_email: "someone@example.com",
-        }),
-      );
-      const limits = yield* probe;
-      expect(limits.unavailable?.message).not.toBe(
-        "Sign in with Google to see Antigravity limits.",
-      );
-      expect(limits.unavailable?.reason).not.toBe("unsupported");
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
+          yield* Effect.gen(function* () {
+            const firstProbe = yield* makeAntigravityUsageProbe({
+              profileDirectory,
+              authMethod: "oauth-personal",
+              environment: {},
+              executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+            });
+            expect((yield* firstProbe.probe).unavailable).toBeUndefined();
+            expect(yield* fs.readFileString(usageTokenPath)).toBe(refreshedUsageToken);
+            expect(yield* fs.readFileString(sourceHashPath)).toBe(
+              NodeCrypto.createHash("sha256").update(expiredSourceToken).digest("hex"),
+            );
+            expect(yield* fs.readFileString(tokenPath)).toBe(expiredSourceToken);
 
-  it.effect("reads a Gemini Enterprise keyring sign-in and reports when it has expired", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-09T12:00:00Z")));
-      const keyringSecret = (expiry: string) =>
-        JSON.stringify({ token: { access_token: "access-token", refresh_token: "r", expiry } });
-      // Google account instances keep their own sign-in; the shared entry belongs to another app.
-      const personal = yield* fixture({
-        missingToken: true,
-        keyringSecret: keyringSecret("2026-10-09T14:00:00Z"),
-      });
-      expect((yield* personal.probe).unavailable?.message).toBe(
-        "Sign in with Google to see Antigravity limits.",
-      );
-      expect(personal.requests).toEqual([]);
+            // Second probe on the same instance keeps the refreshed usage-home token.
+            expect((yield* firstProbe.probe).unavailable).toBeUndefined();
 
-      const signedIn = yield* fixture({
-        authMethod: "oauth-business",
-        missingToken: true,
-        userId: "google-user-1",
-        keyringSecret: keyringSecret("2026-10-09T14:00:00.123456789+01:00"),
-      });
-      const limits = yield* signedIn.probe;
-      expect(limits.unavailable).toBeUndefined();
-      expect(limits.windows).toHaveLength(4);
-      expect(signedIn.requests.some((request) => request.url.endsWith("/token"))).toBe(false);
+            // A brand-new probe instance (simulating server restart) also reuses the refreshed token.
+            const restartedProbe = yield* makeAntigravityUsageProbe({
+              profileDirectory,
+              authMethod: "oauth-personal",
+              environment: {},
+              executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+            });
+            expect((yield* restartedProbe.probe).unavailable).toBeUndefined();
+            expect(yield* fs.readFileString(usageTokenPath)).toBe(refreshedUsageToken);
+            expect(yield* fs.readFileString(tokenPath)).toBe(expiredSourceToken);
+          }).pipe(Effect.provide(mockSpawnerLayer));
 
-      const expired = yield* fixture({
-        authMethod: "oauth-business",
-        missingToken: true,
-        keyringSecret: keyringSecret("2026-10-09T12:00:30Z"),
-      });
-      expect((yield* expired.probe).unavailable?.reason).toBe("probeFailed");
-      expect(expired.requests).toEqual([]);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
+          expect(observedTokens).toEqual([
+            expiredSourceToken,
+            refreshedUsageToken,
+            refreshedUsageToken,
+          ]);
+        }).pipe(Effect.scoped),
+    );
 
-  it.effect.runIf(HostProcess.Platform.defaultValue() === "win32")(
-    "reads go-keyring's Windows credential target without changing it",
-    (ctx) =>
+    it.effect(
+      "overwrites the cached usage-home token and updates the fingerprint when the instance token changes",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-switch-" });
+          const profileDirectory = path.join(root, "profile");
+          const tokenPath = path.join(
+            profileDirectory,
+            "antigravity-acp",
+            "antigravity-oauth-token",
+          );
+          const usageTokenPath = path.join(
+            profileDirectory,
+            "usage-home",
+            ".gemini",
+            "antigravity-cli",
+            "antigravity-oauth-token",
+          );
+          const sourceHashPath = `${usageTokenPath}.source-sha256`;
+          yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+          yield* fs.writeFileString(tokenPath, "account-a-expired");
+
+          const observedTokens: string[] = [];
+          const mockSpawnerLayer = Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() =>
+              Effect.gen(function* () {
+                const seen = yield* fs.readFileString(usageTokenPath);
+                observedTokens.push(seen);
+                if (seen === "account-a-expired") {
+                  yield* fs.writeFileString(usageTokenPath, "account-a-refreshed");
+                }
+                return makeFakeSpawnHandle({
+                  stdout: JSON.stringify(USAGE_OUTPUT),
+                  exitCode: 0,
+                });
+              }).pipe(Effect.orDie),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const usage = yield* makeAntigravityUsageProbe({
+              profileDirectory,
+              authMethod: "oauth-personal",
+              environment: {},
+              executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+            });
+            expect((yield* usage.probe).unavailable).toBeUndefined();
+            expect(yield* fs.readFileString(usageTokenPath)).toBe("account-a-refreshed");
+
+            // Switching accounts updates the instance token; the next probe must replace the cached token.
+            yield* fs.writeFileString(tokenPath, "account-b-fresh");
+            expect((yield* usage.probe).unavailable).toBeUndefined();
+            expect(yield* fs.readFileString(usageTokenPath)).toBe("account-b-fresh");
+            expect(yield* fs.readFileString(sourceHashPath)).toBe(
+              NodeCrypto.createHash("sha256").update("account-b-fresh").digest("hex"),
+            );
+          }).pipe(Effect.provide(mockSpawnerLayer));
+
+          expect(observedTokens).toEqual(["account-a-expired", "account-b-fresh"]);
+        }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "removes both usage-home token and source fingerprint on sign-out, non-OAuth switch, and clear()",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-clear-" });
+          const profileDirectory = path.join(root, "profile");
+          const tokenPath = path.join(
+            profileDirectory,
+            "antigravity-acp",
+            "antigravity-oauth-token",
+          );
+          const usageTokenPath = path.join(
+            profileDirectory,
+            "usage-home",
+            ".gemini",
+            "antigravity-cli",
+            "antigravity-oauth-token",
+          );
+          const sourceHashPath = `${usageTokenPath}.source-sha256`;
+          yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+          yield* fs.writeFileString(tokenPath, "oauth-token");
+
+          const mockSpawnerLayer = Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() =>
+              Effect.succeed(
+                makeFakeSpawnHandle({
+                  stdout: JSON.stringify(USAGE_OUTPUT),
+                  exitCode: 0,
+                }),
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const oauthProbe = yield* makeAntigravityUsageProbe({
+              profileDirectory,
+              authMethod: "oauth-personal",
+              environment: {},
+              executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+            });
+
+            // 1. Sign-out (instance token deleted) clears both files.
+            expect((yield* oauthProbe.probe).unavailable).toBeUndefined();
+            expect(yield* fs.exists(usageTokenPath)).toBe(true);
+            expect(yield* fs.exists(sourceHashPath)).toBe(true);
+            yield* fs.remove(tokenPath);
+            expect((yield* oauthProbe.probe).unavailable).toMatchObject({
+              reason: "unsupported",
+              message: expect.stringContaining("Sign in"),
+            });
+            expect(yield* fs.exists(usageTokenPath)).toBe(false);
+            expect(yield* fs.exists(sourceHashPath)).toBe(false);
+
+            // 2. Switching to non-OAuth (api-key) clears both files.
+            yield* fs.writeFileString(tokenPath, "oauth-token");
+            expect((yield* oauthProbe.probe).unavailable).toBeUndefined();
+            expect(yield* fs.exists(usageTokenPath)).toBe(true);
+            expect(yield* fs.exists(sourceHashPath)).toBe(true);
+            const apiKeyProbe = yield* makeAntigravityUsageProbe({
+              profileDirectory,
+              authMethod: "gemini-api-key",
+              environment: {},
+              executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+            });
+            expect((yield* apiKeyProbe.probe).unavailable).toEqual({ reason: "unsupported" });
+            expect(yield* fs.exists(usageTokenPath)).toBe(false);
+            expect(yield* fs.exists(sourceHashPath)).toBe(false);
+
+            // 3. Explicit clear() clears both files.
+            expect((yield* oauthProbe.probe).unavailable).toBeUndefined();
+            expect(yield* fs.exists(usageTokenPath)).toBe(true);
+            expect(yield* fs.exists(sourceHashPath)).toBe(true);
+            yield* oauthProbe.clear;
+            expect(yield* fs.exists(usageTokenPath)).toBe(false);
+            expect(yield* fs.exists(sourceHashPath)).toBe(false);
+          }).pipe(Effect.provide(mockSpawnerLayer));
+        }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "heals a stale cached usage-home token by resyncing once on sign-in failure, and clears both files if fresh sync still fails",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-heal-" });
+          const profileDirectory = path.join(root, "profile");
+          const tokenPath = path.join(
+            profileDirectory,
+            "antigravity-acp",
+            "antigravity-oauth-token",
+          );
+          const usageTokenPath = path.join(
+            profileDirectory,
+            "usage-home",
+            ".gemini",
+            "antigravity-cli",
+            "antigravity-oauth-token",
+          );
+          const sourceHashPath = `${usageTokenPath}.source-sha256`;
+          yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+          yield* fs.writeFileString(tokenPath, "good-source-token");
+
+          const observedTokens: string[] = [];
+          let forceSignInFailure = false;
+          const mockSpawnerLayer = Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() =>
+              Effect.gen(function* () {
+                const seen = yield* fs.readFileString(usageTokenPath);
+                observedTokens.push(seen);
+                if (forceSignInFailure || seen === "corrupted-cached-token") {
+                  return makeFakeSpawnHandle({
+                    stderr: "Error: Please sign in to view account usage.",
+                    exitCode: 1,
+                  });
+                }
+                return makeFakeSpawnHandle({
+                  stdout: JSON.stringify(USAGE_OUTPUT),
+                  exitCode: 0,
+                });
+              }).pipe(Effect.orDie),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const usage = yield* makeAntigravityUsageProbe({
+              profileDirectory,
+              authMethod: "oauth-personal",
+              environment: {},
+              executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+            });
+
+            // Seed cache with initial probe, then corrupt usageTokenPath while keeping source hash valid.
+            expect((yield* usage.probe).unavailable).toBeUndefined();
+            yield* fs.writeFileString(usageTokenPath, "corrupted-cached-token");
+
+            // Next probe reuses corrupted cached token, gets `please sign in`, resyncs from tokenPath, and retries once.
+            expect((yield* usage.probe).unavailable).toBeUndefined();
+            expect(yield* fs.readFileString(usageTokenPath)).toBe("good-source-token");
+            expect(yield* fs.exists(sourceHashPath)).toBe(true);
+
+            // If both cached attempt and fresh retry fail with `please sign in`, both files are removed.
+            forceSignInFailure = true;
+            expect((yield* usage.probe).unavailable).toEqual({
+              reason: "unsupported",
+              message: "Sign in with Google to see Antigravity limits.",
+            });
+            expect(yield* fs.exists(usageTokenPath)).toBe(false);
+            expect(yield* fs.exists(sourceHashPath)).toBe(false);
+
+            // A fresh sync that fails with `please sign in` does not retry and removes both files.
+            expect((yield* usage.probe).unavailable).toEqual({
+              reason: "unsupported",
+              message: "Sign in with Google to see Antigravity limits.",
+            });
+            expect(yield* fs.exists(usageTokenPath)).toBe(false);
+            expect(yield* fs.exists(sourceHashPath)).toBe(false);
+          }).pipe(Effect.provide(mockSpawnerLayer));
+
+          expect(observedTokens).toEqual([
+            "good-source-token",
+            "corrupted-cached-token",
+            "good-source-token",
+            "good-source-token",
+            "good-source-token",
+            "good-source-token",
+          ]);
+        }).pipe(Effect.scoped),
+    );
+
+    it.effect("serializes concurrent probe() and clear() without leaving stale credentials", () =>
       Effect.gen(function* () {
-        // Never overwrite a real sign-in on a developer's machine.
-        if (readWindowsCliCredential(HostProcess.Architecture.defaultValue())) return ctx.skip();
-        yield* TestClock.setTime(
-          DateTime.toEpochMillis(DateTime.makeUnsafe("2026-10-09T12:00:00Z")),
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-race-" });
+        const profileDirectory = path.join(root, "profile");
+        const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+        const usageTokenPath = path.join(
+          profileDirectory,
+          "usage-home",
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
         );
-        const { AsyncEntry } = yield* Effect.promise(() => import("@napi-rs/keyring"));
-        // go-keyring writes the UTF-8 JSON at `<service>:<user>`.
-        const target = AsyncEntry.withTarget("gemini:antigravity", "gemini", "antigravity");
-        const stored = new TextEncoder().encode(
-          JSON.stringify({
-            token: { access_token: "access-token", expiry: "2026-10-09T14:00:00Z" },
-          }),
-        );
-        yield* Effect.acquireRelease(
-          Effect.promise(() => target.setSecret(stored)),
-          () => Effect.promise(() => target.deleteCredential()),
-        );
-        const { probe } = yield* fixture({
-          authMethod: "oauth-business",
-          missingToken: true,
-          nativeKeyring: true,
-        });
-        const limits = yield* probe;
-        expect(limits.unavailable).toBeUndefined();
-        expect(limits.windows).toHaveLength(4);
-        expect(readWindowsCliCredential(HostProcess.Architecture.defaultValue())).toEqual(
-          Buffer.from(stored),
-        );
-      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
+        const sourceHashPath = `${usageTokenPath}.source-sha256`;
+        yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+        yield* fs.writeFileString(tokenPath, "concurrent-token");
 
-  it("decodes go-keyring's macOS encodings", () => {
-    const value = '{"token":{}}';
-    const bytes = (text: string) => new TextEncoder().encode(text);
-    expect(decodeGoKeyringSecret(bytes(value))).toBe(value);
-    expect(
-      decodeGoKeyringSecret(bytes(`go-keyring-base64:${Buffer.from(value).toString("base64")}`)),
-    ).toBe(value);
-    expect(
-      decodeGoKeyringSecret(bytes(`go-keyring-encoded:${Buffer.from(value).toString("hex")}`)),
-    ).toBe(value);
+        const firstSpawnEntered = yield* Deferred.make<void>();
+        const allowFirstSpawnExit = yield* Deferred.make<void>();
+        let inFlight = 0;
+        let maxInFlight = 0;
+        let spawnCount = 0;
+
+        const mockSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.gen(function* () {
+              spawnCount += 1;
+              inFlight += 1;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+              const isFirst = spawnCount === 1;
+              if (isFirst) {
+                yield* Deferred.succeed(firstSpawnEntered, undefined);
+                yield* Deferred.await(allowFirstSpawnExit);
+              }
+              inFlight -= 1;
+              return makeFakeSpawnHandle({
+                stdout: JSON.stringify(USAGE_OUTPUT),
+                exitCode: 0,
+              });
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const usage = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+          });
+
+          const firstProbeFiber = yield* Effect.forkChild(usage.probe);
+          yield* Deferred.await(firstSpawnEntered);
+
+          const secondProbeFiber = yield* Effect.forkChild(usage.probe);
+          const clearFiber = yield* Effect.forkChild(usage.clear);
+          // Let queued fibers contend on the semaphore before releasing the first probe.
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(allowFirstSpawnExit, undefined);
+
+          const [firstResult, secondResult] = yield* Effect.all([
+            Fiber.join(firstProbeFiber),
+            Fiber.join(secondProbeFiber),
+          ]);
+          yield* Fiber.join(clearFiber);
+
+          expect(firstResult.unavailable).toBeUndefined();
+          expect(secondResult.unavailable).toBeUndefined();
+          expect(maxInFlight).toBe(1);
+          expect(yield* fs.exists(usageTokenPath)).toBe(false);
+          expect(yield* fs.exists(sourceHashPath)).toBe(false);
+        }).pipe(Effect.provide(mockSpawnerLayer));
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect.each(["cold", "warm"] as const)(
+      "re-reads tokenPath after waiting on executable (%s cache) for account switch and sign-out",
+      (cacheState) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({
+            prefix: `t3-agy-usage-exec-${cacheState}-`,
+          });
+          const profileDirectory = path.join(root, "profile");
+          const tokenPath = path.join(
+            profileDirectory,
+            "antigravity-acp",
+            "antigravity-oauth-token",
+          );
+          const usageTokenPath = path.join(
+            profileDirectory,
+            "usage-home",
+            ".gemini",
+            "antigravity-cli",
+            "antigravity-oauth-token",
+          );
+          const sourceHashPath = `${usageTokenPath}.source-sha256`;
+          yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+
+          const makeAccountPayload = (remainingFraction: number) => ({
+            ...USAGE_OUTPUT,
+            command: {
+              name: "usage",
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [
+                      {
+                        id: "gemini-5h",
+                        name: "Five Hour Limit Remaining",
+                        window: "5h",
+                        remaining_fraction: remainingFraction,
+                        reset_time: "2026-12-02T20:37:12Z",
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+
+          const observedTokens: string[] = [];
+          const mockSpawnerLayer = Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() =>
+              Effect.gen(function* () {
+                const seen = yield* fs.readFileString(usageTokenPath);
+                observedTokens.push(seen);
+                const remaining = seen.startsWith("account-b") ? 0.2 : 0.9;
+                return makeFakeSpawnHandle({
+                  stdout: JSON.stringify(makeAccountPayload(remaining)),
+                  exitCode: 0,
+                });
+              }).pipe(Effect.orDie),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const seedIfWarm = Effect.gen(function* () {
+              yield* fs.writeFileString(tokenPath, "account-a-token");
+              yield* fs.remove(usageTokenPath, { force: true });
+              yield* fs.remove(sourceHashPath, { force: true });
+              if (cacheState === "warm") {
+                const warmer = yield* makeAntigravityUsageProbe({
+                  profileDirectory,
+                  authMethod: "oauth-personal",
+                  environment: {},
+                  executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+                });
+                const warmed = yield* warmer.probe;
+                expect(warmed.windows[0]?.usedPercent).toBeCloseTo(10, 2);
+                observedTokens.length = 0;
+              }
+            });
+
+            // 1. Account switches from A to B while awaiting executable resolution.
+            yield* seedIfWarm;
+            const switchEntered = yield* Deferred.make<void>();
+            const switchRelease = yield* Deferred.make<void>();
+            const switchProbe = yield* makeAntigravityUsageProbe({
+              profileDirectory,
+              authMethod: "oauth-personal",
+              environment: {},
+              executable: Effect.gen(function* () {
+                yield* Deferred.succeed(switchEntered, undefined);
+                yield* Deferred.await(switchRelease);
+                return { executablePath: "agy", version: "1.5.22" };
+              }),
+            });
+
+            const switchFiber = yield* Effect.forkChild(switchProbe.probe);
+            yield* Deferred.await(switchEntered);
+            yield* fs.writeFileString(tokenPath, "account-b-token");
+            yield* Deferred.succeed(switchRelease, undefined);
+
+            const switchedLimits = yield* Fiber.join(switchFiber);
+            expect(switchedLimits.unavailable).toBeUndefined();
+            expect(switchedLimits.windows[0]?.usedPercent).toBeCloseTo(80, 2);
+            expect(observedTokens).toEqual(["account-b-token"]);
+            expect(yield* fs.readFileString(usageTokenPath)).toBe("account-b-token");
+            expect(yield* fs.readFileString(sourceHashPath)).toBe(
+              NodeCrypto.createHash("sha256").update("account-b-token").digest("hex"),
+            );
+
+            // 2. Sign-out deletes tokenPath while awaiting executable resolution (even with an older runtime).
+            yield* seedIfWarm;
+            observedTokens.length = 0;
+            const deleteEntered = yield* Deferred.make<void>();
+            const deleteRelease = yield* Deferred.make<void>();
+            const deleteProbe = yield* makeAntigravityUsageProbe({
+              profileDirectory,
+              authMethod: "oauth-personal",
+              environment: {},
+              executable: Effect.gen(function* () {
+                yield* Deferred.succeed(deleteEntered, undefined);
+                yield* Deferred.await(deleteRelease);
+                return { executablePath: "agy", version: "1.5.21" };
+              }),
+            });
+
+            const deleteFiber = yield* Effect.forkChild(deleteProbe.probe);
+            yield* Deferred.await(deleteEntered);
+            yield* fs.remove(tokenPath, { force: true });
+            yield* Deferred.succeed(deleteRelease, undefined);
+
+            const signedOutLimits = yield* Fiber.join(deleteFiber);
+            expect(signedOutLimits.unavailable).toEqual({
+              reason: "unsupported",
+              message: "Sign in with Google to see Antigravity limits.",
+            });
+            expect(observedTokens).toEqual([]);
+            expect(yield* fs.exists(usageTokenPath)).toBe(false);
+            expect(yield* fs.exists(sourceHashPath)).toBe(false);
+          }).pipe(Effect.provide(mockSpawnerLayer));
+        }).pipe(Effect.scoped),
+    );
   });
 
-  it.effect("does not make network requests for API keys or missing sign-ins", () =>
-    Effect.gen(function* () {
-      for (const options of [{ authMethod: "gemini-api-key" as const }, { missingToken: true }]) {
-        const { probe, requests } = yield* fixture(options);
-        expect((yield* probe).unavailable?.reason).toBe("unsupported");
-        expect(requests).toEqual([]);
-      }
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  it.live(
+    "retries transient EBUSY removals during clear() until both usage-home credential files are deleted",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* baseFs.makeTempDirectoryScoped({
+          prefix: "t3-agy-usage-clear-retry-",
+        });
+        const profileDirectory = path.join(root, "profile");
+        const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+        const usageTokenPath = path.join(
+          profileDirectory,
+          "usage-home",
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
+        );
+        const sourceHashPath = `${usageTokenPath}.source-sha256`;
+        yield* baseFs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+        yield* baseFs.writeFileString(tokenPath, "secret-token-value-123");
+
+        let tokenRemoveAttempts = 0;
+        let hashRemoveAttempts = 0;
+        const flakyFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...baseFs,
+          remove: (target, options) => {
+            if (target === usageTokenPath && tokenRemoveAttempts < 2) {
+              tokenRemoveAttempts += 1;
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Busy",
+                  module: "FileSystem",
+                  method: "remove",
+                  pathOrDescriptor: target,
+                  description: "EBUSY: resource busy or locked",
+                }),
+              );
+            }
+            if (target === sourceHashPath && hashRemoveAttempts < 2) {
+              hashRemoveAttempts += 1;
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Busy",
+                  module: "FileSystem",
+                  method: "remove",
+                  pathOrDescriptor: target,
+                  description: "EBUSY: resource busy or locked",
+                }),
+              );
+            }
+            return baseFs.remove(target, options);
+          },
+        } satisfies FileSystem.FileSystem);
+
+        const warnings: string[] = [];
+        const loggerLayer = Logger.layer(
+          [
+            Logger.make(({ logLevel, message }) => {
+              if (logLevel === "Warn") {
+                warnings.push(String(message));
+              }
+            }),
+          ],
+          { mergeWithExisting: false },
+        );
+
+        const mockSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.succeed(
+              makeFakeSpawnHandle({
+                stdout: JSON.stringify(USAGE_OUTPUT),
+                exitCode: 0,
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const usage = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+          });
+
+          // Seed cached files first using normal probe (no retries needed on hash remove before first write).
+          hashRemoveAttempts = 2;
+          expect((yield* usage.probe).unavailable).toBeUndefined();
+          expect(yield* baseFs.exists(usageTokenPath)).toBe(true);
+          expect(yield* baseFs.exists(sourceHashPath)).toBe(true);
+
+          // Reset counters so clear() hits 2 transient EBUSY failures on each file before succeeding on attempt 3.
+          tokenRemoveAttempts = 0;
+          hashRemoveAttempts = 0;
+          yield* usage.clear;
+
+          expect(tokenRemoveAttempts).toBe(2);
+          expect(hashRemoveAttempts).toBe(2);
+          expect(yield* baseFs.exists(usageTokenPath)).toBe(false);
+          expect(yield* baseFs.exists(sourceHashPath)).toBe(false);
+          expect(warnings).toEqual([]);
+        }).pipe(Effect.provide(Layer.mergeAll(flakyFsLayer, mockSpawnerLayer, loggerLayer)));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "clears the source fingerprint before a persistently locked token file, logs a sanitized warning, and never reuses stale cache",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* baseFs.makeTempDirectoryScoped({
+          prefix: "t3-agy-usage-clear-locked-",
+        });
+        const profileDirectory = path.join(root, "profile");
+        const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+        const usageTokenPath = path.join(
+          profileDirectory,
+          "usage-home",
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
+        );
+        const sourceHashPath = `${usageTokenPath}.source-sha256`;
+        const secretToken = "TOP_SECRET_OAUTH_TOKEN_XYZ";
+        yield* baseFs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+        yield* baseFs.writeFileString(tokenPath, secretToken);
+
+        let lockUsageToken = false;
+        const removeOrder: string[] = [];
+        const lockedFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...baseFs,
+          remove: (target, options) => {
+            if (lockUsageToken && (target === sourceHashPath || target === usageTokenPath)) {
+              removeOrder.push(target);
+            }
+            if (lockUsageToken && target === usageTokenPath) {
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Busy",
+                  module: "FileSystem",
+                  method: "remove",
+                  pathOrDescriptor: target,
+                  description: `EBUSY locked ${secretToken}`,
+                }),
+              );
+            }
+            return baseFs.remove(target, options);
+          },
+        } satisfies FileSystem.FileSystem);
+
+        const warnings: string[] = [];
+        const loggerLayer = Logger.layer(
+          [
+            Logger.make(({ logLevel, message }) => {
+              if (logLevel === "Warn") {
+                warnings.push(
+                  Array.isArray(message)
+                    ? message.map((item) => JSON.stringify(item)).join(" ")
+                    : JSON.stringify(message),
+                );
+              }
+            }),
+          ],
+          { mergeWithExisting: false },
+        );
+
+        const observedTokens: string[] = [];
+        const mockSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.gen(function* () {
+              const seen = yield* baseFs.readFileString(usageTokenPath);
+              observedTokens.push(seen);
+              if (seen === secretToken) {
+                yield* baseFs.writeFileString(usageTokenPath, "stale-refreshed-token");
+              }
+              return makeFakeSpawnHandle({
+                stdout: JSON.stringify(USAGE_OUTPUT),
+                exitCode: 0,
+              });
+            }).pipe(Effect.orDie),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const usage = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+          });
+
+          // Warm cache: usageTokenPath now holds "stale-refreshed-token" while tokenPath holds secretToken.
+          expect((yield* usage.probe).unavailable).toBeUndefined();
+          expect(yield* baseFs.readFileString(usageTokenPath)).toBe("stale-refreshed-token");
+          expect(yield* baseFs.exists(sourceHashPath)).toBe(true);
+
+          // Lock usageTokenPath persistently; clear() must remove .source-sha256 first, warn without leaking secrets, and not throw.
+          lockUsageToken = true;
+          yield* usage.clear;
+
+          expect(removeOrder[0]).toBe(sourceHashPath);
+          expect(yield* baseFs.exists(sourceHashPath)).toBe(false);
+          expect(yield* baseFs.exists(usageTokenPath)).toBe(true);
+          expect(warnings.length).toBeGreaterThan(0);
+          expect(warnings.join("\n")).toContain(
+            "Failed to clear Antigravity usage credential file.",
+          );
+          expect(warnings.join("\n")).toContain("antigravity-oauth-token");
+          expect(warnings.join("\n")).not.toContain(secretToken);
+
+          // Once unlocked, the next probe must NOT reuse "stale-refreshed-token" because .source-sha256 was cleared.
+          lockUsageToken = false;
+          expect((yield* usage.probe).unavailable).toBeUndefined();
+          expect(observedTokens).toEqual([secretToken, secretToken]);
+        }).pipe(Effect.provide(Layer.mergeAll(lockedFsLayer, mockSpawnerLayer, loggerLayer)));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  const makeDualLockedFileSystemLayer = (
+    baseFs: FileSystem.FileSystem,
+    lockedPaths: ReadonlySet<string>,
+    isLocked: () => boolean,
+  ) =>
+    Layer.succeed(FileSystem.FileSystem, {
+      ...baseFs,
+      remove: (target, options) => {
+        if (isLocked() && lockedPaths.has(target)) {
+          return Effect.fail(
+            PlatformError.systemError({
+              _tag: "Busy",
+              module: "FileSystem",
+              method: "remove",
+              pathOrDescriptor: target,
+              description: "EBUSY: resource busy or locked",
+            }),
+          );
+        }
+        return baseFs.remove(target, options);
+      },
+      rename: (oldPath, newPath) => {
+        if (isLocked() && lockedPaths.has(newPath)) {
+          return Effect.fail(
+            PlatformError.systemError({
+              _tag: "Busy",
+              module: "FileSystem",
+              method: "rename",
+              pathOrDescriptor: newPath,
+              description: "EBUSY: resource busy or locked",
+            }),
+          );
+        }
+        return baseFs.rename(oldPath, newPath);
+      },
+    } satisfies FileSystem.FileSystem);
+
+  it.live(
+    "forces a fresh sync on direct probe after dual-file lock clear() failure, then clears .invalidated and resumes caching",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* baseFs.makeTempDirectoryScoped({
+          prefix: "t3-agy-dual-lock-direct-",
+        });
+        const profileDirectory = path.join(root, "profile");
+        const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+        const usageTokenPath = path.join(
+          profileDirectory,
+          "usage-home",
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
+        );
+        const sourceHashPath = `${usageTokenPath}.source-sha256`;
+        const invalidatedPath = `${usageTokenPath}.invalidated`;
+        yield* baseFs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+        yield* baseFs.writeFileString(tokenPath, "account-a-source");
+
+        let locked = false;
+        const lockedFsLayer = makeDualLockedFileSystemLayer(
+          baseFs,
+          new Set([usageTokenPath, sourceHashPath]),
+          () => locked,
+        );
+
+        const observedTokens: string[] = [];
+        let refreshCount = 0;
+        const mockSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.gen(function* () {
+              const seen = yield* baseFs.readFileString(usageTokenPath);
+              observedTokens.push(seen);
+              if (seen === "account-a-source") {
+                refreshCount += 1;
+                yield* baseFs.writeFileString(usageTokenPath, `account-a-warm-${refreshCount}`);
+              }
+              return makeFakeSpawnHandle({
+                stdout: JSON.stringify(USAGE_OUTPUT),
+                exitCode: 0,
+              });
+            }).pipe(Effect.orDie),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const usage = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+          });
+
+          // 1. Warm cache.
+          expect((yield* usage.probe).unavailable).toBeUndefined();
+          expect(yield* baseFs.readFileString(usageTokenPath)).toBe("account-a-warm-1");
+
+          // 2. Both files persistently locked during clear() -> writes .invalidated.
+          locked = true;
+          yield* usage.clear;
+          expect(yield* baseFs.exists(usageTokenPath)).toBe(true);
+          expect(yield* baseFs.exists(sourceHashPath)).toBe(true);
+          expect(yield* baseFs.exists(invalidatedPath)).toBe(true);
+
+          // 3. Unlock and probe directly -> must re-sync from source A (not reuse warm-1), clear .invalidated, then reuse warm-2.
+          locked = false;
+          expect((yield* usage.probe).unavailable).toBeUndefined();
+          expect(yield* baseFs.exists(invalidatedPath)).toBe(false);
+          expect((yield* usage.probe).unavailable).toBeUndefined();
+        }).pipe(Effect.provide(Layer.mergeAll(lockedFsLayer, mockSpawnerLayer)));
+
+        expect(observedTokens).toEqual([
+          "account-a-source",
+          "account-a-source",
+          "account-a-warm-2",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "forces a fresh sync across a recreated makeAntigravityUsageProbe instance after dual-file lock clear() failure",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* baseFs.makeTempDirectoryScoped({
+          prefix: "t3-agy-dual-lock-restart-",
+        });
+        const profileDirectory = path.join(root, "profile");
+        const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+        const usageTokenPath = path.join(
+          profileDirectory,
+          "usage-home",
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
+        );
+        const sourceHashPath = `${usageTokenPath}.source-sha256`;
+        const invalidatedPath = `${usageTokenPath}.invalidated`;
+        yield* baseFs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+        yield* baseFs.writeFileString(tokenPath, "account-a-source");
+
+        let locked = false;
+        const lockedFsLayer = makeDualLockedFileSystemLayer(
+          baseFs,
+          new Set([usageTokenPath, sourceHashPath]),
+          () => locked,
+        );
+
+        const observedTokens: string[] = [];
+        const mockSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.gen(function* () {
+              const seen = yield* baseFs.readFileString(usageTokenPath);
+              observedTokens.push(seen);
+              if (seen === "account-a-source") {
+                yield* baseFs.writeFileString(usageTokenPath, "account-a-warm");
+              }
+              return makeFakeSpawnHandle({
+                stdout: JSON.stringify(USAGE_OUTPUT),
+                exitCode: 0,
+              });
+            }).pipe(Effect.orDie),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const firstProbe = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+          });
+          expect((yield* firstProbe.probe).unavailable).toBeUndefined();
+
+          locked = true;
+          yield* firstProbe.clear;
+          expect(yield* baseFs.exists(invalidatedPath)).toBe(true);
+
+          // Recreate a fresh probe instance after unlock; it must still honor .invalidated on disk.
+          locked = false;
+          const recreatedProbe = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+          });
+          expect((yield* recreatedProbe.probe).unavailable).toBeUndefined();
+          expect(yield* baseFs.exists(invalidatedPath)).toBe(false);
+        }).pipe(Effect.provide(Layer.mergeAll(lockedFsLayer, mockSpawnerLayer)));
+
+        expect(observedTokens).toEqual(["account-a-source", "account-a-source"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "forces a fresh sync in makeAntigravityProvider after dual-file lock during usage-access revocation and re-grant",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* baseFs.makeTempDirectoryScoped({
+          prefix: "t3-agy-dual-lock-provider-",
+        });
+        const profileDirectory = path.join(root, "profile");
+        const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+        const usageTokenPath = path.join(
+          profileDirectory,
+          "usage-home",
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
+        );
+        const sourceHashPath = `${usageTokenPath}.source-sha256`;
+        yield* baseFs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+        yield* baseFs.writeFileString(tokenPath, "account-a-source");
+
+        let locked = false;
+        const lockedFsLayer = makeDualLockedFileSystemLayer(
+          baseFs,
+          new Set([usageTokenPath, sourceHashPath]),
+          () => locked,
+        );
+
+        const observedTokens: string[] = [];
+        const mockSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.gen(function* () {
+              const seen = yield* baseFs.readFileString(usageTokenPath);
+              observedTokens.push(seen);
+              if (seen === "account-a-source") {
+                yield* baseFs.writeFileString(usageTokenPath, "account-a-warm");
+              }
+              return makeFakeSpawnHandle({
+                stdout: JSON.stringify(USAGE_OUTPUT),
+                exitCode: 0,
+              });
+            }).pipe(Effect.orDie),
+          ),
+        );
+
+        const providerHostLayer = ProviderHostLive.layer.pipe(
+          Layer.provideMerge(
+            Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+              shouldRunScopeWork: () => Effect.succeed(false),
+            }),
+          ),
+          Layer.provideMerge(ServerSettings.layerTest()),
+          Layer.provideMerge(ServerSecretStore.layer),
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-agy-usage-provider-" }).pipe(
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer)),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const usage = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+          });
+
+          let allowed = true;
+          let generation = 0;
+          const initialProbe = yield* Deferred.make<EffectAcpSchema.InitializeResponse>();
+          const instanceId = ProviderInstanceId.make("antigravity-dual-lock");
+          const driver = ProviderDriverKind.make("antigravity");
+          const provider = yield* makeAntigravityProvider(
+            decodeAntigravitySettings({ enabled: true, customModels: [] }),
+            {
+              stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
+              probeUsage: usage.probe,
+              clearUsage: usage.clear,
+              usageAccess: Effect.sync(() => allowed),
+              usageAccessGeneration: Effect.sync(() => generation),
+              probe: Deferred.await(initialProbe),
+              supportsTextGeneration: Effect.succeed(true),
+            },
+          );
+          const nextPublish = (predicate: (snapshot: ServerProvider) => boolean) =>
+            Stream.toPull(provider.snapshot.streamChanges.pipe(Stream.filter(predicate))).pipe(
+              Effect.flatMap((pull) =>
+                pull.pipe(
+                  Effect.map((snapshots) => snapshots[0]),
+                  Effect.forkChild({ startImmediately: true }),
+                ),
+              ),
+              Effect.map(Fiber.join),
+            );
+
+          const firstLimitsPublished = yield* nextPublish(
+            (snapshot) => (snapshot.usageLimits?.windows.length ?? 0) > 0,
+          );
+          yield* Deferred.succeed(initialProbe, {
+            protocolVersion: 1,
+            agentCapabilities: {
+              loadSession: true,
+              promptCapabilities: { image: true, audio: true, embeddedContext: true },
+              sessionCapabilities: { list: {}, resume: {} },
+            },
+            authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
+            agentInfo: {
+              name: "antigravity-acp",
+              title: "Google Antigravity",
+              version: "1.5.22",
+            },
+          });
+          expect((yield* firstLimitsPublished)?.usageLimits?.windows.length).toBeGreaterThan(0);
+          expect(observedTokens).toEqual(["account-a-source"]);
+
+          // Revoke usage access while both cached files are locked.
+          locked = true;
+          allowed = false;
+          generation += 1;
+          const deniedPublished = yield* nextPublish(
+            (snapshot) => snapshot.usageLimits?.needsUsageAccess === true,
+          );
+          yield* provider.snapshot.onUsageAccessChanged!(false);
+          expect((yield* deniedPublished)?.usageLimits?.needsUsageAccess).toBe(true);
+
+          // Unlock and re-grant usage access -> must re-sync from source A rather than reusing account-a-warm.
+          locked = false;
+          allowed = true;
+          generation += 1;
+          const regrantedPublished = yield* nextPublish(
+            (snapshot) => (snapshot.usageLimits?.windows.length ?? 0) > 0,
+          );
+          yield* provider.snapshot.onUsageAccessChanged!(true);
+          expect((yield* regrantedPublished)?.usageLimits?.windows.length).toBeGreaterThan(0);
+        }).pipe(Effect.provide(Layer.mergeAll(providerHostLayer, lockedFsLayer, mockSpawnerLayer)));
+
+        expect(observedTokens).toEqual(["account-a-source", "account-a-source"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "returns probeFailed with zero CLI calls and keeps .invalidated when both cached files stay locked on subsequent probe",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* baseFs.makeTempDirectoryScoped({
+          prefix: "t3-agy-dual-lock-still-locked-",
+        });
+        const profileDirectory = path.join(root, "profile");
+        const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+        const usageTokenPath = path.join(
+          profileDirectory,
+          "usage-home",
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
+        );
+        const sourceHashPath = `${usageTokenPath}.source-sha256`;
+        const invalidatedPath = `${usageTokenPath}.invalidated`;
+        yield* baseFs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+        yield* baseFs.writeFileString(tokenPath, "account-a-source");
+
+        let locked = false;
+        const lockedFsLayer = makeDualLockedFileSystemLayer(
+          baseFs,
+          new Set([usageTokenPath, sourceHashPath]),
+          () => locked,
+        );
+
+        let spawnCount = 0;
+        const mockSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.gen(function* () {
+              spawnCount += 1;
+              yield* baseFs.writeFileString(usageTokenPath, "account-a-warm");
+              return makeFakeSpawnHandle({
+                stdout: JSON.stringify(USAGE_OUTPUT),
+                exitCode: 0,
+              });
+            }).pipe(Effect.orDie),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const usage = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+          });
+
+          expect((yield* usage.probe).unavailable).toBeUndefined();
+          expect(spawnCount).toBe(1);
+
+          // Lock both files, fail clear(), and probe again while still locked.
+          locked = true;
+          yield* usage.clear;
+          expect(yield* baseFs.exists(invalidatedPath)).toBe(true);
+
+          const failedLimits = yield* usage.probe;
+          expect(failedLimits.windows).toEqual([]);
+          expect(failedLimits.unavailable).toMatchObject({ reason: "probeFailed" });
+          expect(spawnCount).toBe(1);
+          expect(yield* baseFs.exists(invalidatedPath)).toBe(true);
+        }).pipe(Effect.provide(Layer.mergeAll(lockedFsLayer, mockSpawnerLayer)));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "shares process-wide invalidation across existing and recreated probe instances when dual removal and .invalidated write all fail",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* baseFs.makeTempDirectoryScoped({
+          prefix: "t3-agy-shared-inval-probe-",
+        });
+        const profileDirectory = path.join(root, "profile");
+        const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+        const usageTokenPath = path.join(
+          profileDirectory,
+          "usage-home",
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
+        );
+        const sourceHashPath = `${usageTokenPath}.source-sha256`;
+        const invalidatedPath = `${usageTokenPath}.invalidated`;
+        const secretSourceToken = "account-a-source-secret";
+        yield* baseFs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+        yield* baseFs.writeFileString(tokenPath, secretSourceToken);
+
+        let locked = false;
+        const lockedPaths = new Set([usageTokenPath, sourceHashPath]);
+        const lockedFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...baseFs,
+          remove: (target, options) => {
+            if (locked && lockedPaths.has(target)) {
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Busy",
+                  module: "FileSystem",
+                  method: "remove",
+                  pathOrDescriptor: target,
+                  description: "EBUSY: resource busy or locked",
+                }),
+              );
+            }
+            return baseFs.remove(target, options);
+          },
+          rename: (oldPath, newPath) => {
+            if (locked && (lockedPaths.has(newPath) || newPath === invalidatedPath)) {
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "FileSystem",
+                  method: "rename",
+                  pathOrDescriptor: newPath,
+                  description: "ENOSPC: no space left on device",
+                }),
+              );
+            }
+            return baseFs.rename(oldPath, newPath);
+          },
+        } satisfies FileSystem.FileSystem);
+
+        const warnings: string[] = [];
+        const loggerLayer = Logger.layer(
+          [
+            Logger.make(({ logLevel, message }) => {
+              if (logLevel === "Warn") {
+                warnings.push(
+                  Array.isArray(message)
+                    ? message.map((item) => JSON.stringify(item)).join(" ")
+                    : JSON.stringify(message),
+                );
+              }
+            }),
+          ],
+          { mergeWithExisting: false },
+        );
+
+        const observedTokens: string[] = [];
+        let refreshCount = 0;
+        const mockSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.gen(function* () {
+              const seen = yield* baseFs.readFileString(usageTokenPath);
+              observedTokens.push(seen);
+              if (seen === secretSourceToken) {
+                refreshCount += 1;
+                yield* baseFs.writeFileString(usageTokenPath, `account-a-warm-${refreshCount}`);
+              }
+              return makeFakeSpawnHandle({
+                stdout: JSON.stringify(USAGE_OUTPUT),
+                exitCode: 0,
+              });
+            }).pipe(Effect.orDie),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const firstProbe = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+          });
+          const peerProbe = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+          });
+
+          // 1. Warm cache on firstProbe.
+          expect((yield* firstProbe.probe).unavailable).toBeUndefined();
+          expect(yield* baseFs.readFileString(usageTokenPath)).toBe("account-a-warm-1");
+
+          // 2. Dual remove + .invalidated write all fail during clear(); no disk marker exists.
+          locked = true;
+          yield* firstProbe.clear;
+          expect(yield* baseFs.exists(usageTokenPath)).toBe(true);
+          expect(yield* baseFs.exists(sourceHashPath)).toBe(true);
+          expect(yield* baseFs.exists(invalidatedPath)).toBe(false);
+          expect(warnings.join("\n")).toContain(
+            "Failed to write Antigravity usage invalidation marker.",
+          );
+          expect(warnings.join("\n")).not.toContain(secretSourceToken);
+
+          // 3. Unlock -> another already-existing instance must re-sync from source A, then resume caching.
+          locked = false;
+          expect((yield* peerProbe.probe).unavailable).toBeUndefined();
+          expect((yield* peerProbe.probe).unavailable).toBeUndefined();
+
+          // 4. Repeat dual-lock + failed .invalidated write, then recreate a brand-new instance after unlock.
+          locked = true;
+          yield* peerProbe.clear;
+          expect(yield* baseFs.exists(invalidatedPath)).toBe(false);
+
+          locked = false;
+          const recreatedProbe = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: {},
+            executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+          });
+          expect((yield* recreatedProbe.probe).unavailable).toBeUndefined();
+          expect((yield* recreatedProbe.probe).unavailable).toBeUndefined();
+
+          // 5. Clean dual clear removes both files and clears process-wide invalidation cleanly.
+          yield* recreatedProbe.clear;
+          expect(yield* baseFs.exists(usageTokenPath)).toBe(false);
+          expect(yield* baseFs.exists(sourceHashPath)).toBe(false);
+        }).pipe(Effect.provide(Layer.mergeAll(lockedFsLayer, mockSpawnerLayer, loggerLayer)));
+
+        expect(observedTokens).toEqual([
+          secretSourceToken,
+          secretSourceToken,
+          "account-a-warm-2",
+          secretSourceToken,
+          "account-a-warm-3",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "shares process-wide invalidation across makeAntigravityProvider revoke, teardown, and recreated provider re-grant when .invalidated write fails",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* baseFs.makeTempDirectoryScoped({
+          prefix: "t3-agy-shared-inval-provider-",
+        });
+        const profileDirectory = path.join(root, "profile");
+        const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+        const usageTokenPath = path.join(
+          profileDirectory,
+          "usage-home",
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
+        );
+        const sourceHashPath = `${usageTokenPath}.source-sha256`;
+        const invalidatedPath = `${usageTokenPath}.invalidated`;
+        yield* baseFs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+        yield* baseFs.writeFileString(tokenPath, "account-a-source");
+
+        let locked = false;
+        const lockedPaths = new Set([usageTokenPath, sourceHashPath]);
+        const lockedFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...baseFs,
+          remove: (target, options) => {
+            if (locked && lockedPaths.has(target)) {
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Busy",
+                  module: "FileSystem",
+                  method: "remove",
+                  pathOrDescriptor: target,
+                  description: "EBUSY: resource busy or locked",
+                }),
+              );
+            }
+            return baseFs.remove(target, options);
+          },
+          rename: (oldPath, newPath) => {
+            if (locked && (lockedPaths.has(newPath) || newPath === invalidatedPath)) {
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "FileSystem",
+                  method: "rename",
+                  pathOrDescriptor: newPath,
+                  description: "ENOSPC: no space left on device",
+                }),
+              );
+            }
+            return baseFs.rename(oldPath, newPath);
+          },
+        } satisfies FileSystem.FileSystem);
+
+        const observedTokens: string[] = [];
+        const mockSpawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.gen(function* () {
+              const seen = yield* baseFs.readFileString(usageTokenPath);
+              observedTokens.push(seen);
+              if (seen === "account-a-source") {
+                yield* baseFs.writeFileString(usageTokenPath, "account-a-warm");
+              }
+              return makeFakeSpawnHandle({
+                stdout: JSON.stringify(USAGE_OUTPUT),
+                exitCode: 0,
+              });
+            }).pipe(Effect.orDie),
+          ),
+        );
+
+        const providerHostLayer = ProviderHostLive.layer.pipe(
+          Layer.provideMerge(
+            Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+              shouldRunScopeWork: () => Effect.succeed(false),
+            }),
+          ),
+          Layer.provideMerge(ServerSettings.layerTest()),
+          Layer.provideMerge(ServerSecretStore.layer),
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-agy-shared-inval-host-" }).pipe(
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer)),
+            ),
+          ),
+        );
+
+        const initResponse: EffectAcpSchema.InitializeResponse = {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            promptCapabilities: { image: true, audio: true, embeddedContext: true },
+            sessionCapabilities: { list: {}, resume: {} },
+          },
+          authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
+          agentInfo: {
+            name: "antigravity-acp",
+            title: "Google Antigravity",
+            version: "1.5.22",
+          },
+        };
+
+        const instanceId = ProviderInstanceId.make("antigravity-shared-inval");
+        const driver = ProviderDriverKind.make("antigravity");
+
+        yield* Effect.gen(function* () {
+          // 1. First provider warms cache, then revokes while dual files are locked and .invalidated write fails, then tears down.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const usage = yield* makeAntigravityUsageProbe({
+                profileDirectory,
+                authMethod: "oauth-personal",
+                environment: {},
+                executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+              });
+              let allowed = true;
+              let generation = 0;
+              const initialProbe = yield* Deferred.make<EffectAcpSchema.InitializeResponse>();
+              const provider = yield* makeAntigravityProvider(
+                decodeAntigravitySettings({ enabled: true, customModels: [] }),
+                {
+                  stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
+                  probeUsage: usage.probe,
+                  clearUsage: usage.clear,
+                  usageAccess: Effect.sync(() => allowed),
+                  usageAccessGeneration: Effect.sync(() => generation),
+                  probe: Deferred.await(initialProbe),
+                  supportsTextGeneration: Effect.succeed(true),
+                },
+              );
+              const nextPublish = (predicate: (snapshot: ServerProvider) => boolean) =>
+                Stream.toPull(provider.snapshot.streamChanges.pipe(Stream.filter(predicate))).pipe(
+                  Effect.flatMap((pull) =>
+                    pull.pipe(
+                      Effect.map((snapshots) => snapshots[0]),
+                      Effect.forkChild({ startImmediately: true }),
+                    ),
+                  ),
+                  Effect.map(Fiber.join),
+                );
+
+              const firstLimitsPublished = yield* nextPublish(
+                (snapshot) => (snapshot.usageLimits?.windows.length ?? 0) > 0,
+              );
+              yield* Deferred.succeed(initialProbe, initResponse);
+              expect((yield* firstLimitsPublished)?.usageLimits?.windows.length).toBeGreaterThan(0);
+
+              locked = true;
+              allowed = false;
+              generation += 1;
+              const deniedPublished = yield* nextPublish(
+                (snapshot) => snapshot.usageLimits?.needsUsageAccess === true,
+              );
+              yield* provider.snapshot.onUsageAccessChanged!(false);
+              expect((yield* deniedPublished)?.usageLimits?.needsUsageAccess).toBe(true);
+              expect(yield* baseFs.exists(invalidatedPath)).toBe(false);
+            }),
+          );
+
+          // 2. Unlock and spin up a brand-new provider + probe with access re-granted; must re-sync source A, not warm.
+          locked = false;
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const usage = yield* makeAntigravityUsageProbe({
+                profileDirectory,
+                authMethod: "oauth-personal",
+                environment: {},
+                executable: Effect.succeed({ executablePath: "agy", version: "1.5.22" }),
+              });
+              const initialProbe = yield* Deferred.make<EffectAcpSchema.InitializeResponse>();
+              const provider = yield* makeAntigravityProvider(
+                decodeAntigravitySettings({ enabled: true, customModels: [] }),
+                {
+                  stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
+                  probeUsage: usage.probe,
+                  clearUsage: usage.clear,
+                  usageAccess: Effect.succeed(true),
+                  usageAccessGeneration: Effect.succeed(2),
+                  probe: Deferred.await(initialProbe),
+                  supportsTextGeneration: Effect.succeed(true),
+                },
+              );
+              const nextPublish = (predicate: (snapshot: ServerProvider) => boolean) =>
+                Stream.toPull(provider.snapshot.streamChanges.pipe(Stream.filter(predicate))).pipe(
+                  Effect.flatMap((pull) =>
+                    pull.pipe(
+                      Effect.map((snapshots) => snapshots[0]),
+                      Effect.forkChild({ startImmediately: true }),
+                    ),
+                  ),
+                  Effect.map(Fiber.join),
+                );
+
+              const regrantedPublished = yield* nextPublish(
+                (snapshot) => (snapshot.usageLimits?.windows.length ?? 0) > 0,
+              );
+              yield* Deferred.succeed(initialProbe, initResponse);
+              expect((yield* regrantedPublished)?.usageLimits?.windows.length).toBeGreaterThan(0);
+            }),
+          );
+        }).pipe(Effect.provide(Layer.mergeAll(providerHostLayer, lockedFsLayer, mockSpawnerLayer)));
+
+        expect(observedTokens).toEqual(["account-a-source", "account-a-source"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

@@ -10,10 +10,7 @@ import {
   buildBoundedThreadProjection,
   type BoundedProjectionResult,
 } from "./threadHistoryPaging.ts";
-import {
-  capProjectionCheckpointFilesForWire,
-  projectThreadProjectionForWire,
-} from "./WireProjection.ts";
+import { projectThreadProjectionForWire } from "./WireProjection.ts";
 
 export const THREAD_RESUME_MAX_REPLAY_EVENTS = 128;
 
@@ -51,9 +48,10 @@ export function boundedSnapshotResponseFields(input: {
   readonly compactIds: boolean;
 }) {
   const { bounded } = input;
-  const capped = capProjectionCheckpointFilesForWire(bounded.projection);
   // Dedupe keeps shared items one object, which the compaction's identity check needs.
-  const projection = input.dedupeBodies ? dedupeSnapshotBodies(capped) : capped;
+  const projection = input.dedupeBodies
+    ? dedupeSnapshotBodies(bounded.projection)
+    : bounded.projection;
   const compactProjection = input.compactTurnItems ? omitLocalVisibleTurnItems(projection) : null;
   return {
     projection: compactProjection ?? projection,
@@ -68,13 +66,16 @@ export function boundedSnapshotResponseFields(input: {
 export function buildBoundedThreadStreamSnapshot(input: {
   readonly snapshotSequence: number;
   readonly projection: OrchestrationV2ThreadProjection;
+  readonly projectionIsWire?: boolean;
   readonly compactTurnItems?: boolean;
   readonly dedupeBodies?: boolean;
   readonly compactIds?: boolean;
 }): ThreadSnapshotStreamItem {
   const bounded = buildBoundedThreadProjection({
     snapshotSequence: input.snapshotSequence,
-    projection: projectThreadProjectionForWire(input.projection),
+    projection: input.projectionIsWire
+      ? input.projection
+      : projectThreadProjectionForWire(input.projection),
   });
   return {
     kind: "snapshot",

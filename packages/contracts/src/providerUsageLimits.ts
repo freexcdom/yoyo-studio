@@ -43,6 +43,14 @@ export const ServerProviderResetCredits = Schema.Struct({
 });
 export type ServerProviderResetCredits = typeof ServerProviderResetCredits.Type;
 
+export const ServerProviderCreditBalance = Schema.Struct({
+  hasCredits: Schema.Boolean,
+  unlimited: Schema.Boolean,
+  balance: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  checkedAt: Schema.optional(IsoDateTime),
+});
+export type ServerProviderCreditBalance = typeof ServerProviderCreditBalance.Type;
+
 /** Clear bars for unavailable accounts; retain last good bars after a failed probe. */
 export const ServerProviderUsageLimits = Schema.Struct({
   checkedAt: IsoDateTime,
@@ -51,12 +59,17 @@ export const ServerProviderUsageLimits = Schema.Struct({
   zeroSpendCap: Schema.optional(Schema.Boolean),
   credentialFingerprint: Schema.optional(TrimmedNonEmptyString),
   resetCredits: Schema.optional(ServerProviderResetCredits),
+  credits: Schema.optional(ServerProviderCreditBalance),
+  /** A failed credit read can invalidate the balance while retaining the allowance windows. */
+  creditsUnavailableAt: Schema.optional(IsoDateTime),
   externalUsage: Schema.optional(
     Schema.Struct({
       label: TrimmedNonEmptyString,
       url: TrimmedNonEmptyString,
     }),
   ),
+  /** Limits need T3 to read the provider's sign-in, and the user has not allowed usage access yet. */
+  needsUsageAccess: Schema.optional(Schema.Literal(true)),
   unavailable: Schema.optional(
     Schema.Struct({
       reason: Schema.Literals(["unsupported", "probeFailed"]),
@@ -69,6 +82,8 @@ export type ServerProviderUsageLimits = typeof ServerProviderUsageLimits.Type;
 /** Partial updates merge windows by id; omitted windows remain unchanged. */
 export const ProviderUsageLimitsUpdate = Schema.Struct({
   windows: Schema.Array(ServerProviderUsageWindow),
+  /** Null and omission preserve the last observation. An explicit no-credits observation clears it. */
+  credits: Schema.optional(Schema.NullOr(ServerProviderCreditBalance)),
 });
 export type ProviderUsageLimitsUpdate = typeof ProviderUsageLimitsUpdate.Type;
 

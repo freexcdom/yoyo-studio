@@ -1,15 +1,24 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import { beforeEach, vi } from "vite-plus/test";
 
-const { openExternalMock, writeTextMock } = vi.hoisted(() => ({
+const { openExternalMock, openPathMock, showItemInFolderMock, writeTextMock } = vi.hoisted(() => ({
   openExternalMock: vi.fn(),
+  openPathMock: vi.fn(),
+  showItemInFolderMock: vi.fn(),
   writeTextMock: vi.fn(),
 }));
 
 vi.mock("electron", () => ({
   shell: {
     openExternal: openExternalMock,
+    openPath: openPathMock,
+    showItemInFolder: showItemInFolderMock,
   },
   clipboard: {
     writeText: writeTextMock,
@@ -21,6 +30,8 @@ import * as ElectronShell from "./ElectronShell.ts";
 describe("ElectronShell", () => {
   beforeEach(() => {
     openExternalMock.mockReset();
+    openPathMock.mockReset();
+    showItemInFolderMock.mockReset();
     writeTextMock.mockReset();
   });
 
@@ -190,4 +201,239 @@ describe("ElectronShell", () => {
       assert.equal(openExternalMock.mock.calls.length, 0);
     }).pipe(Effect.provide(ElectronShell.layer)),
   );
+
+  describe("openInFileManager", () => {
+    const mockStatLayer = (entries: Record<string, "Directory" | "File">) =>
+      FileSystem.layerNoop({
+        stat: (filePath) => {
+          const type = entries[filePath];
+          if (type !== undefined) {
+            return Effect.succeed({ type } as FileSystem.File.Info);
+          }
+          return Effect.fail(
+            PlatformError.systemError({
+              _tag: "NotFound",
+              module: "FileSystem",
+              method: "stat",
+              pathOrDescriptor: filePath,
+            }),
+          );
+        },
+      });
+
+    it.effect("opens an existing directory directly via shell.openPath", () =>
+      Effect.gen(function* () {
+        openPathMock.mockResolvedValue("");
+
+        const electronShell = yield* ElectronShell.ElectronShell;
+        const result = yield* electronShell.openInFileManager({
+          path: "C:/Users/alice/workspace",
+        });
+
+        assert.deepEqual(result, { ok: true });
+        assert.deepEqual(openPathMock.mock.calls, [["C:\\Users\\alice\\workspace"]]);
+        assert.equal(showItemInFolderMock.mock.calls.length, 0);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ElectronShell.layer,
+            NodeServices.layer,
+            mockStatLayer({ "C:\\Users\\alice\\workspace": "Directory" }),
+            Layer.succeed(HostProcess.Platform, "win32"),
+            Layer.succeed(HostProcess.HomeDirectory, "C:\\Users\\alice"),
+          ),
+        ),
+      ),
+    );
+
+    it.effect(
+      "never calls shell.openPath on a regular file or executable and safely reveals it instead",
+      () =>
+        Effect.gen(function* () {
+          const electronShell = yield* ElectronShell.ElectronShell;
+          const result = yield* electronShell.openInFileManager({
+            path: "C:/Users/alice/downloads/payload.exe",
+          });
+
+          assert.deepEqual(result, { ok: true });
+          assert.equal(openPathMock.mock.calls.length, 0);
+          assert.deepEqual(showItemInFolderMock.mock.calls, [
+            ["C:\\Users\\alice\\downloads\\payload.exe"],
+          ]);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ElectronShell.layer,
+              NodeServices.layer,
+              mockStatLayer({ "C:\\Users\\alice\\downloads\\payload.exe": "File" }),
+              Layer.succeed(HostProcess.Platform, "win32"),
+              Layer.succeed(HostProcess.HomeDirectory, "C:\\Users\\alice"),
+            ),
+          ),
+        ),
+    );
+
+    it.effect("uses shell.showItemInFolder when reveal is true even for a directory", () =>
+      Effect.gen(function* () {
+        const electronShell = yield* ElectronShell.ElectronShell;
+        const result = yield* electronShell.openInFileManager({
+          path: "~/workspace",
+          reveal: true,
+        });
+
+        assert.deepEqual(result, { ok: true });
+        assert.equal(openPathMock.mock.calls.length, 0);
+        assert.deepEqual(showItemInFolderMock.mock.calls, [["C:\\Users\\alice\\workspace"]]);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ElectronShell.layer,
+            NodeServices.layer,
+            mockStatLayer({ "C:\\Users\\alice\\workspace": "Directory" }),
+            Layer.succeed(HostProcess.Platform, "win32"),
+            Layer.succeed(HostProcess.HomeDirectory, "C:\\Users\\alice"),
+          ),
+        ),
+      ),
+    );
+
+    it.effect("returns structured not-found failure when the path does not exist", () =>
+      Effect.gen(function* () {
+        const electronShell = yield* ElectronShell.ElectronShell;
+        const result = yield* electronShell.openInFileManager({
+          path: "C:/Users/alice/deleted-worktree",
+        });
+
+        assert.deepEqual(result, {
+          ok: false,
+          code: "not-found",
+          message: "No file or folder exists at C:\\Users\\alice\\deleted-worktree",
+        });
+        assert.equal(openPathMock.mock.calls.length, 0);
+        assert.equal(showItemInFolderMock.mock.calls.length, 0);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ElectronShell.layer,
+            NodeServices.layer,
+            mockStatLayer({}),
+            Layer.succeed(HostProcess.Platform, "win32"),
+            Layer.succeed(HostProcess.HomeDirectory, "C:\\Users\\alice"),
+          ),
+        ),
+      ),
+    );
+
+    it.effect(
+      "rejects relative, drive-relative, empty, NUL, and Windows DOS device paths before fs I/O",
+      () =>
+        Effect.gen(function* () {
+          const statCalls: string[] = [];
+          const electronShell = yield* ElectronShell.ElectronShell;
+          const results = yield* Effect.forEach(
+            [
+              "",
+              "   ",
+              "relative/dir",
+              "\\drive-relative",
+              "C:relative",
+              "C:/bad\0path",
+              "\\\\.\\PhysicalDrive0",
+              "\\\\.\\pipe\\docker_engine",
+              "\\\\.\\COM1",
+              "\\\\?\\C:\\Windows",
+              "\\\\?\\UNC\\server\\share",
+              "//./pipe/test",
+              "//?/C:/Windows",
+              "\\\\..\\share",
+              "\\\\server\\.",
+              "\\\\server\\..",
+            ],
+            (target) => electronShell.openInFileManager({ path: target }),
+          ).pipe(
+            Effect.provide(
+              FileSystem.layerNoop({
+                stat: (filePath) => {
+                  statCalls.push(filePath);
+                  return Effect.succeed({ type: "Directory" } as FileSystem.File.Info);
+                },
+              }),
+            ),
+          );
+
+          for (const result of results) {
+            assert.equal(result.ok, false);
+            if (!result.ok) {
+              assert.equal(result.code, "invalid-path");
+            }
+          }
+          assert.deepEqual(statCalls, []);
+          assert.equal(openPathMock.mock.calls.length, 0);
+          assert.equal(showItemInFolderMock.mock.calls.length, 0);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ElectronShell.layer,
+              NodeServices.layer,
+              Layer.succeed(HostProcess.Platform, "win32"),
+              Layer.succeed(HostProcess.HomeDirectory, "C:\\Users\\alice"),
+            ),
+          ),
+        ),
+    );
+
+    it.effect("allows valid Windows UNC share directories via shell.openPath", () =>
+      Effect.gen(function* () {
+        openPathMock.mockResolvedValue("");
+
+        const electronShell = yield* ElectronShell.ElectronShell;
+        const result = yield* electronShell.openInFileManager({
+          path: "\\\\wsl.localhost\\Ubuntu\\home\\alice\\repo",
+        });
+
+        assert.deepEqual(result, { ok: true });
+        assert.deepEqual(openPathMock.mock.calls, [
+          ["\\\\wsl.localhost\\Ubuntu\\home\\alice\\repo"],
+        ]);
+        assert.equal(showItemInFolderMock.mock.calls.length, 0);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ElectronShell.layer,
+            NodeServices.layer,
+            mockStatLayer({ "\\\\wsl.localhost\\Ubuntu\\home\\alice\\repo": "Directory" }),
+            Layer.succeed(HostProcess.Platform, "win32"),
+            Layer.succeed(HostProcess.HomeDirectory, "C:\\Users\\alice"),
+          ),
+        ),
+      ),
+    );
+
+    it.effect("reports open-failed when shell.openPath returns an error string", () =>
+      Effect.gen(function* () {
+        openPathMock.mockResolvedValue("Failed to open path");
+
+        const electronShell = yield* ElectronShell.ElectronShell;
+        const result = yield* electronShell.openInFileManager({
+          path: "/Users/alice/workspace",
+        });
+
+        assert.deepEqual(result, {
+          ok: false,
+          code: "open-failed",
+          message: "Failed to open path",
+        });
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ElectronShell.layer,
+            NodeServices.layer,
+            mockStatLayer({ "/Users/alice/workspace": "Directory" }),
+            Layer.succeed(HostProcess.Platform, "darwin"),
+            Layer.succeed(HostProcess.HomeDirectory, "/Users/alice"),
+          ),
+        ),
+      ),
+    );
+  });
 });

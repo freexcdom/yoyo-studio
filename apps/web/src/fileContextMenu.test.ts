@@ -1,7 +1,12 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, ExternalLauncherRevealTargetMissingError } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveFileContextMenuAbsolutePath } from "./fileContextMenu";
+import {
+  resolveFileContextMenuAbsolutePath,
+  resolveFileContextMenuErrorDescription,
+} from "./fileContextMenu";
+import { m } from "./i18n/messages";
 
 const BASE_TARGET = {
   environmentId: EnvironmentId.make("environment-local"),
@@ -40,5 +45,28 @@ describe("resolveFileContextMenuAbsolutePath", () => {
         filePath: "/absolute/src/index.ts",
       }),
     ).toBeNull();
+  });
+});
+
+describe("resolveFileContextMenuErrorDescription", () => {
+  it("formats localized missing-path copy for RPC fallback ExternalLauncherRevealTargetMissingError", () => {
+    const missingPath = "/home/wsl/deleted-worktree/README.md";
+    const cause = Cause.fail(
+      new ExternalLauncherRevealTargetMissingError({
+        editor: "file-manager",
+        target: missingPath,
+      }),
+    );
+
+    expect(resolveFileContextMenuErrorDescription(cause, missingPath, m)).toBe(
+      `No file or folder exists at ${missingPath}`,
+    );
+  });
+
+  it("keeps the bare path for non-missing RPC errors", () => {
+    const targetPath = "/home/wsl/repo/README.md";
+    expect(
+      resolveFileContextMenuErrorDescription(Cause.fail(new Error("spawn failed")), targetPath, m),
+    ).toBe(targetPath);
   });
 });

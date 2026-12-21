@@ -654,9 +654,23 @@ describe("v2 thread shell lists", () => {
     const dispose = harness.registry.mount(quietAtom);
     try {
       const first = harness.registry.get(quietAtom);
-      setThread({ ...running, updatedAt: at(1), itemCount: 4, visibleItemCount: 3 }, 2);
+      const liveAtom = harness.threads.threadShellAtom(ref);
+      expect(harness.registry.get(liveAtom)?.activeContextItemCount).toBeUndefined();
+      setThread(
+        {
+          ...running,
+          updatedAt: at(1),
+          itemCount: 26_808,
+          visibleItemCount: 3,
+          activeContextItemCount: 2,
+        },
+        2,
+      );
       expect(harness.registry.get(quietAtom)).toBe(first);
-      expect(harness.registry.get(harness.threads.threadShellAtom(ref))?.itemCount).toBe(4);
+      expect(harness.registry.get(liveAtom)).toMatchObject({
+        itemCount: 26_808,
+        activeContextItemCount: 2,
+      });
 
       setThread({ ...running, updatedAt: at(2), itemCount: 5, title: "Renamed" }, 3);
       const renamed = harness.registry.get(quietAtom);

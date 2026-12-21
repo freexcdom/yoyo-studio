@@ -4,6 +4,8 @@ import {
   EditorId,
   EnvironmentAuthorizationError,
   EnvironmentId,
+  ExternalLauncherEditorSpawnError,
+  ExternalLauncherRevealTargetMissingError,
 } from "@t3tools/contracts";
 import {
   mapAtomCommandResult,
@@ -18,6 +20,7 @@ import { AsyncResult } from "effect/reactivity";
 import { msg } from "gt-react";
 import { getLocalStorageItem, setLocalStorageItem, useLocalStorage } from "./hooks/useLocalStorage";
 import { m } from "./i18n/messages";
+import { tryOpenInLocalDesktopFileManager } from "./lib/desktopFileManager";
 import { shellEnvironment } from "./state/shell";
 import { useAtomCommand } from "./state/use-atom-command";
 import { readEnvironmentScope } from "./state/session";
@@ -142,10 +145,43 @@ export function useOpenInPreferredEditor(
     }
     const uri = /^file:\/\//iu.test(targetPath) ? parseFileUrlHref(targetPath) : null;
     const { line, column } = uri ? splitFilePathPosition("", uri.hash) : {};
+    const resolvedPath = uri ? safeDecodeURIComponent(uri.path) : targetPath;
+    if (editor === "file-manager") {
+      const nativeResult = await tryOpenInLocalDesktopFileManager({
+        environmentId,
+        path: resolvedPath,
+      });
+      if (nativeResult !== null) {
+        if (nativeResult.ok) {
+          return AsyncResult.success(editor);
+        }
+        if (nativeResult.code === "not-found") {
+          return AsyncResult.failure(
+            Cause.fail(
+              new ExternalLauncherRevealTargetMissingError({
+                editor,
+                target: resolvedPath,
+              }),
+            ),
+          );
+        }
+        return AsyncResult.failure(
+          Cause.fail(
+            new ExternalLauncherEditorSpawnError({
+              editor,
+              target: resolvedPath,
+              command: "desktop:open-in-file-manager",
+              args: [],
+              cause: new Error(nativeResult.message),
+            }),
+          ),
+        );
+      }
+    }
     const result = await openInEditor({
       environmentId,
       input: {
-        cwd: uri ? safeDecodeURIComponent(uri.path) : targetPath,
+        cwd: resolvedPath,
         ...(uri ? { position: { line, column } } : {}),
         editor,
         ...(projectRoot ? { projectRoot } : {}),

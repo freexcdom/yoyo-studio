@@ -102,10 +102,24 @@ export function shortcutKeyFromEvent(
   return physicalKey ?? layoutKey;
 }
 
+// French AZERTY types "." on Shift+Comma. Dvorak puts comma and period on
+// letter keys, where falling back to Ctrl+Shift+E would open the effort picker.
+export function ctrlShiftPunctuationKey(event: ShortcutEventLike) {
+  if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return undefined;
+  if (event.code === "Comma" && event.key === ".") return ",";
+  if (!event.code?.startsWith("Key")) return undefined;
+  return event.key === "<" ? "," : event.key === ">" ? "." : undefined;
+}
+
 export function resolveEventKeys(
   event: ShortcutEventLike,
   keyboardLayoutMap?: ShortcutKeyboardLayoutMap,
 ): Set<string> {
+  const punctuation = ctrlShiftPunctuationKey(event);
+  if (punctuation) {
+    // Keep saved Dvorak "<" and ">" bindings. On AZERTY, "." would match the opposite direction.
+    return new Set(event.key === "." ? [punctuation] : [punctuation, event.key]);
+  }
   const layoutKey = normalizeEventKey(event.key);
   const keys = new Set([layoutKey]);
   const letterCode = event.code?.match(/^Key([A-Z])$/)?.[1];

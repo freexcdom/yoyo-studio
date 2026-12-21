@@ -10,6 +10,7 @@ import { assert, beforeEach, expect, it, vi } from "vite-plus/test";
 const state = vi.hoisted(() => ({
   allowed: new Set<string>(),
   run: vi.fn(),
+  openNativeFileManager: vi.fn(),
   getPreference: vi.fn(),
   setPreference: vi.fn(),
 }));
@@ -17,6 +18,9 @@ const state = vi.hoisted(() => ({
 vi.mock("react", () => ({ useCallback: (callback: unknown) => callback }));
 vi.mock("./state/shell", () => ({ shellEnvironment: { openInEditor: "openInEditor" } }));
 vi.mock("./state/use-atom-command", () => ({ useAtomCommand: () => state.run }));
+vi.mock("./lib/desktopFileManager", () => ({
+  tryOpenInLocalDesktopFileManager: state.openNativeFileManager,
+}));
 vi.mock("./state/session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
     scope === AuthOrchestrationOperateScope && state.allowed.has(environmentId),
@@ -35,6 +39,7 @@ const secondary = EnvironmentId.make("secondary");
 beforeEach(() => {
   state.allowed.clear();
   state.run.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+  state.openNativeFileManager.mockReset().mockResolvedValue(null);
   state.getPreference.mockReset().mockReturnValue(null);
   state.setPreference.mockReset();
 });
@@ -110,3 +115,18 @@ it.each([
     });
   },
 );
+
+it("uses native desktop file-manager fast path when preferred editor is file-manager", async () => {
+  state.allowed.add(secondary);
+  state.openNativeFileManager.mockResolvedValueOnce({ ok: true });
+  const open = useOpenInPreferredEditor(secondary, ["file-manager"]);
+  await expect(open("D:/work/logs")).resolves.toMatchObject({
+    _tag: "Success",
+    value: "file-manager",
+  });
+  expect(state.openNativeFileManager).toHaveBeenCalledExactlyOnceWith({
+    environmentId: secondary,
+    path: "D:/work/logs",
+  });
+  expect(state.run).not.toHaveBeenCalled();
+});

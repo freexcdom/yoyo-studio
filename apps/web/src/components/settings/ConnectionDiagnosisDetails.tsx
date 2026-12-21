@@ -17,7 +17,7 @@ import { environmentCatalog } from "~/connection/catalog";
 import { type EnvironmentPresentation, useRelayEnvironmentDiscovery } from "~/state/environments";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
-import { useNowSecond } from "../../hooks/useNowSecond";
+import { useVisibleSecond } from "../../hooks/useNowSecond";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -80,8 +80,13 @@ function RetryCountdown({ retryAt }: { readonly retryAt: number }) {
 
 function RetryCountdownTicker({ retryAt }: { readonly retryAt: number }) {
   const gt = useGT();
-  const seconds = Math.ceil((retryAt - useNowSecond()) / 1_000);
-  return <>{seconds > 0 ? gt("retrying in {seconds}s", { seconds }) : gt("retrying")}</>;
+  const [now, observeCountdown] = useVisibleSecond();
+  const seconds = Math.ceil((retryAt - now) / 1_000);
+  return (
+    <span ref={observeCountdown}>
+      {seconds > 0 ? gt("retrying in {seconds}s", { seconds }) : gt("retrying")}
+    </span>
+  );
 }
 
 /** The collapsed failure: the full headline, then the retry state and a Details toggle. */

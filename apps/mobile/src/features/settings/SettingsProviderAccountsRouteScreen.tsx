@@ -1,5 +1,7 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { T, useGT, Var } from "gt-react-native";
+import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
+import { usageAccessReadsLabel } from "@t3tools/client-runtime/state/usage-access";
+import { T, useGT, useMessages, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import {
   isAtomCommandInterrupted,
@@ -9,7 +11,10 @@ import {
 import {
   AuthProvidersManageScope,
   isManagedDriverAllowed,
+  withProviderUsageAccess,
   type ProviderAuthResponse,
+  type ProviderInstanceId,
+  type ProviderUsageAccess,
   type ServerProvider,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
@@ -24,14 +29,20 @@ import type { MenuAction } from "@react-native-menu/menu";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ControlPill } from "../../components/ui/ControlPill";
+import { ErrorBanner } from "../../components/ui/ErrorBanner";
+import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { Menu } from "../../components/ui/Menu";
+import { ProviderIcon } from "../../components/ProviderIcon";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
+import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
+import { usageProviderKind } from "../usage/usageProviders";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
@@ -59,28 +70,40 @@ export function SettingsProviderAccountsRouteScreen() {
             <T>Select a connected environment.</T>
           </Text>
         ) : (
-          selectedTargets.map((environment) => (
-            <SettingsSection key={environment.environmentId} title={environment.label}>
-              {!permittedEnvironments.has(environment.environmentId) ? (
-                <View className="gap-1 p-4">
-                  <Text className="text-base text-foreground">
-                    <T>Limited permissions</T>
-                  </Text>
-                  <Text className="text-sm text-foreground-muted">
-                    {gt(
-                      "This session can view {environment}''s providers but can't change their settings.",
-                      { environment: environment.label },
-                    )}
-                  </Text>
-                </View>
-              ) : (
-                <EnvironmentProviders
-                  environment={environment}
-                  providers={managedProviders(environment, providersByEnvironment)}
-                />
-              )}
-            </SettingsSection>
-          ))
+          selectedTargets.map((environment) => {
+            const hasManagePermission = permittedEnvironments.has(environment.environmentId);
+            const providers = managedProviders(environment, providersByEnvironment);
+            const usageProviders = providers.filter(
+              (provider) => usageProviderKind(provider.driver) !== null,
+            );
+            return (
+              <View key={environment.environmentId} className="gap-4">
+                <SettingsSection title={environment.label}>
+                  {!hasManagePermission ? (
+                    <View className="gap-1 p-4">
+                      <Text className="text-base text-foreground">
+                        <T>Limited permissions</T>
+                      </Text>
+                      <Text className="text-sm text-foreground-muted">
+                        {gt(
+                          "This session can view {environment}''s providers but can't change their settings.",
+                          { environment: environment.label },
+                        )}
+                      </Text>
+                    </View>
+                  ) : (
+                    <EnvironmentProviders environment={environment} providers={providers} />
+                  )}
+                </SettingsSection>
+                {hasManagePermission && usageProviders.length > 0 ? (
+                  <ProviderUsageAccessSection
+                    environment={environment}
+                    providers={usageProviders}
+                  />
+                ) : null}
+              </View>
+            );
+          })
         )}
       </ScreenScrollView>
     </SettingsScreen>
@@ -123,6 +146,102 @@ function EnvironmentProviders({
       ))}
       {canAddClaude ? <AddClaudeAccount environment={environment} /> : null}
     </>
+  );
+}
+
+/** Reversible per-provider usage access switches so mobile-only users can allow or revoke anytime. */
+function ProviderUsageAccessSection({
+  environment,
+  providers,
+}: {
+  readonly environment: SettingsTarget;
+  readonly providers: ReadonlyArray<ServerProvider>;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const mutateProviderInstance = useAtomCommand(serverEnvironment.mutateProviderInstance, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const canMutate = useAtomValue(
+    serverEnvironment.mutateProviderInstance.permissionAtom(environment.environmentId),
+  );
+  const liveConfig =
+    useAtomValue(serverEnvironment.configValueAtom(environment.environmentId)) ??
+    environment.serverConfig;
+  const [savingIds, setSavingIds] = useState<ReadonlySet<ProviderInstanceId>>(() => new Set());
+  const [error, setError] = useState<string | null>(null);
+
+  const toggleUsageAccess = async (provider: ServerProvider, nextAllowed: boolean) => {
+    if (!canMutate || savingIds.has(provider.instanceId)) return;
+    const config =
+      appAtomRegistry.get(serverEnvironment.configValueAtom(environment.environmentId)) ??
+      environment.serverConfig;
+    const access: ProviderUsageAccess = nextAllowed ? "allowed" : "denied";
+    setSavingIds((current) => new Set(current).add(provider.instanceId));
+    setError(null);
+    const result = await mutateProviderInstance({
+      environmentId: environment.environmentId,
+      input: {
+        patch: {},
+        providerInstanceMutation: {
+          operation: "upsert",
+          instanceId: provider.instanceId,
+          instance: withProviderUsageAccess(
+            config.settings.providerInstances[provider.instanceId],
+            provider.driver,
+            access,
+          ),
+        },
+      },
+    });
+    setSavingIds((current) => {
+      const next = new Set(current);
+      next.delete(provider.instanceId);
+      return next;
+    });
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const cause = squashAtomCommandFailure(result);
+      setError(
+        cause instanceof Error
+          ? (errorDisplayMessage(cause, m) ?? cause.message)
+          : gt("Could not save usage access"),
+      );
+    }
+  };
+
+  return (
+    <View className="gap-3">
+      <SettingsSection title={gt("Usage access")}>
+        {providers.map((provider) => {
+          const label = resolveProviderInstanceDisplayName(provider);
+          const allowed =
+            liveConfig.settings.providerInstances[provider.instanceId]?.usageAccess === "allowed";
+          const saving = savingIds.has(provider.instanceId);
+          return (
+            <ListRowLayout
+              key={provider.instanceId}
+              leading={
+                <ProviderIcon provider={provider.driver} iconUrl={provider.iconUrl} size={20} />
+              }
+              label={label}
+              description={usageAccessReadsLabel(provider.driver, messages)}
+              disabled={!canMutate || saving}
+              accessory={
+                <ThemedSwitch
+                  accessibilityLabel={gt("Usage access for {provider}", { provider: label })}
+                  disabled={!canMutate || saving}
+                  style={{ alignSelf: "center" }}
+                  value={allowed}
+                  onValueChange={(value) => void toggleUsageAccess(provider, value)}
+                />
+              }
+            />
+          );
+        })}
+      </SettingsSection>
+      {error ? <ErrorBanner message={error} /> : null}
+    </View>
   );
 }
 

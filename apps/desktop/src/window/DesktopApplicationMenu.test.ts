@@ -111,6 +111,12 @@ const layerDesktopWindow = (selectedAction: Deferred.Deferred<string>) =>
     runMainContentsCommand: (command) =>
       Deferred.succeed(selectedAction, `main-${command}`).pipe(Effect.asVoid),
     syncAppearance: Effect.void,
+    openRoomsWindow: () => Effect.die("unexpected openRoomsWindow"),
+    closeRoomsWindow: Effect.void,
+    dockRoomsToMainWindow: () => Effect.die("unexpected dockRoomsToMainWindow"),
+    openRouteInMainWindow: () => Effect.die("unexpected openRouteInMainWindow"),
+    setRoomsWindowAlwaysOnTop: () => Effect.die("unexpected setRoomsWindowAlwaysOnTop"),
+    getRoomsWindowState: Effect.succeed({ open: false, alwaysOnTop: false }),
   } satisfies DesktopWindow.DesktopWindow["Service"]);
 
 const layerElectronMenu = (

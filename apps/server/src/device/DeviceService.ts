@@ -27,7 +27,8 @@ import {
   type EasDeviceHostConfig,
   type SimlockDeviceHostConfig,
   type SshDeviceHostConfig,
-  type DeviceHostSummary,
+  DeviceHostStatuses,
+  DeviceHostSummary,
   LOCAL_DEVICE_HOST_ID,
   LOCAL_DEVICE_HOST_LABEL,
   type ThreadId,
@@ -88,6 +89,8 @@ import * as LocalDeviceHost from "./LocalDeviceHost.ts";
 export const DEVICE_HUB_ROUTE_PREFIX = "/api/device-hub";
 
 const isSshCommandError = Schema.is(SshCommandError);
+const sameHostSummary = Schema.toEquivalence(Schema.UndefinedOr(DeviceHostSummary));
+const sameHostStatus = Schema.toEquivalence(Schema.UndefinedOr(DeviceHostStatuses.value));
 
 const sshProbeFailureMessage = (error: DeviceHost.DeviceHostError): string => {
   if (SshDeviceHost.isSshConnectError(error.cause)) return error.cause.message;
@@ -253,8 +256,16 @@ export class DeviceService extends Context.Service<
   }
 >()("t3/device/DeviceService") {}
 
+type RegisteredHost = DeviceHost.DeviceHost["Service"];
+
+interface HostPublication {
+  readonly host: RegisteredHost;
+}
+
 interface ServiceState {
   readonly state: DeviceServiceState;
+  /** Actual host changes and completed listings replace the token. */
+  readonly publishedHosts: ReadonlyMap<DeviceHostId, HostPublication>;
 }
 
 export interface AgentDeviceLaunchers {
@@ -309,16 +320,17 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const initialSettings = yield* readDeviceSettings;
 
   const statePubSub = yield* PubSub.unbounded<DeviceServiceState>();
-  const initialHosts = yield* Effect.forEach(hosts.values(), (host) => host.summary);
-  let publishedHosts = new Map(hosts);
+  const initialHosts = [...hosts.values()];
+  const initialSummaries = yield* Effect.forEach(initialHosts, (host) => host.summary);
   const stateRef = yield* SynchronizedRef.make<ServiceState>({
+    publishedHosts: new Map(initialHosts.map((host) => [host.id, { host }])),
     state: {
       supportsHostRetry: true,
       supportsToolUpdate: installTool !== undefined,
       supportsToolInspection: true,
       supportsEasHosts: true,
       supportsSimlockHosts: true,
-      hosts: initialHosts,
+      hosts: initialSummaries,
       hostStatus: initialSettings.enabled ? "idle" : "disabled",
       hostStatuses: {},
       devices: [],
@@ -381,18 +393,52 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     );
 
   // Uninterruptible so a committed retirement always prunes, even if its caller is cancelled.
-  const publish = (update: (state: DeviceServiceState) => DeviceServiceState) =>
-    SynchronizedRef.modifyEffect(stateRef, ({ state }) => {
-      const next = { ...update(state), revision: state.revision + 1 };
-      const retired = state.sessions.some((session) => !next.sessions.includes(session));
+  const commit = (update: (current: ServiceState) => ServiceState) =>
+    SynchronizedRef.modifyEffect(stateRef, (current) => {
+      const updated = update(current);
+      if (updated === current) {
+        return Effect.succeed([{ next: current.state, retired: false }, current] as const);
+      }
+      const next = { ...updated.state, revision: current.state.revision + 1 };
+      const retired = current.state.sessions.some((session) => !next.sessions.includes(session));
       return PubSub.publish(statePubSub, next).pipe(
-        Effect.as([{ next, retired }, { state: next }] as const),
+        Effect.as([
+          { next, retired },
+          { ...updated, state: next },
+        ] as const),
       );
     }).pipe(
       Effect.tap(({ retired }) => (retired ? pruneLaunchers : Effect.void)),
       Effect.map(({ next }) => next),
       Effect.uninterruptible,
     );
+
+  const publish = (update: (state: DeviceServiceState) => DeviceServiceState) =>
+    commit((current) => ({ ...current, state: update(current.state) }));
+
+  const publishHost = (
+    host: RegisteredHost,
+    update: (state: DeviceServiceState) => DeviceServiceState,
+    expected?: HostPublication,
+  ) =>
+    commit((current) => {
+      const published = current.publishedHosts.get(host.id);
+      if (
+        hosts.get(host.id) !== host ||
+        published?.host !== host ||
+        (expected !== undefined && published !== expected)
+      ) {
+        return current;
+      }
+      const state = update(current.state);
+      return {
+        publishedHosts:
+          state === current.state
+            ? current.publishedHosts
+            : new Map(current.publishedHosts).set(host.id, { host }),
+        state,
+      };
+    });
 
   const resolveHost = Effect.fn("DeviceService.resolveHost")(function* (
     hostId: DeviceHostId | undefined,
@@ -408,42 +454,65 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   // Readiness phases replace the shown detail; this restores an incomplete listing's cause once ready.
   const discoveryDetails = new Map<DeviceHostId, string>();
 
-  const setHostStatus = (
+  const setHostStatus = Effect.fn("DeviceService.setHostStatus")(function* (
     hostId: DeviceHostId,
     status: DeviceServiceState["hostStatuses"][string],
-  ) =>
-    Effect.suspend(() =>
-      !hosts.has(hostId)
-        ? SynchronizedRef.get(stateRef).pipe(Effect.map(({ state }) => state))
-        : publish((state) => {
-            const previous = state.hostStatuses[hostId];
-            const detail =
-              status.detail ??
-              (status.status === "ready" &&
-              (previous?.incompletePlatforms || previous?.androidDiscoveryIncomplete)
-                ? discoveryDetails.get(hostId)
-                : undefined);
-            return {
-              ...state,
-              ...(hostId === LOCAL_DEVICE_HOST_ID
-                ? { hostStatus: status.status, hostStatusDetail: detail }
-                : {}),
-              hostStatuses: {
-                ...state.hostStatuses,
-                [hostId]: {
-                  ...(previous?.androidDiscoveryIncomplete
-                    ? { androidDiscoveryIncomplete: true }
-                    : {}),
-                  ...(previous?.incompletePlatforms
-                    ? { incompletePlatforms: previous.incompletePlatforms }
-                    : {}),
-                  ...status,
-                  ...(detail ? { detail } : {}),
-                },
-              },
-            };
-          }),
+    expectedHost?: RegisteredHost,
+    options?: { readonly refreshSummary: boolean },
+  ) {
+    const host = hosts.get(hostId);
+    const before = yield* SynchronizedRef.get(stateRef);
+    const published = before.publishedHosts.get(hostId);
+    if (
+      host === undefined ||
+      published?.host !== host ||
+      (expectedHost !== undefined && host !== expectedHost)
+    ) {
+      return before.state;
+    }
+    const summary =
+      status.status === "failed" || options?.refreshSummary ? yield* host.summary : undefined;
+    return yield* publishHost(
+      host,
+      (state) => {
+        const previous = state.hostStatuses[hostId];
+        const detail =
+          status.detail ??
+          (status.status === "ready" &&
+          (previous?.incompletePlatforms || previous?.androidDiscoveryIncomplete)
+            ? discoveryDetails.get(hostId)
+            : undefined);
+        const next = {
+          ...(previous?.androidDiscoveryIncomplete ? { androidDiscoveryIncomplete: true } : {}),
+          ...(previous?.incompletePlatforms
+            ? { incompletePlatforms: previous.incompletePlatforms }
+            : {}),
+          ...status,
+          ...(detail ? { detail } : {}),
+        };
+        const summaryChanged =
+          summary !== undefined &&
+          !sameHostSummary(
+            state.hosts.find((value) => value.id === hostId),
+            summary,
+          );
+        const statusChanged = !sameHostStatus(previous, next);
+        const localStatusChanged =
+          hostId === LOCAL_DEVICE_HOST_ID &&
+          (state.hostStatus !== status.status || state.hostStatusDetail !== detail);
+        if (!summaryChanged && !statusChanged && !localStatusChanged) return state;
+        return {
+          ...state,
+          ...(summaryChanged
+            ? { hosts: state.hosts.map((value) => (value.id === hostId ? summary : value)) }
+            : {}),
+          ...(localStatusChanged ? { hostStatus: status.status, hostStatusDetail: detail } : {}),
+          ...(statusChanged ? { hostStatuses: { ...state.hostStatuses, [hostId]: next } } : {}),
+        };
+      },
+      summary === undefined ? undefined : published,
     );
+  });
 
   const readiness: DeviceService["Service"]["readiness"] = Effect.fn("DeviceService.readiness")(
     function* (hostId) {
@@ -458,15 +527,20 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       }
       const ready = yield* host
         .ensureReady((status, detail) =>
-          setHostStatus(host.id, { status, detail }).pipe(Effect.asVoid),
+          setHostStatus(host.id, { status, detail }, host).pipe(Effect.asVoid),
         )
         .pipe(
           Effect.tapError((error) =>
-            setHostStatus(host.id, {
-              status: "failed",
-              detail:
-                (error._tag === "DeviceHostError" && actionableHostFailure(error)) || error.message,
-            }),
+            setHostStatus(
+              host.id,
+              {
+                status: "failed",
+                detail:
+                  (error._tag === "DeviceHostError" && actionableHostFailure(error)) ||
+                  error.message,
+              },
+              host,
+            ),
           ),
           Effect.mapError(
             (error) =>
@@ -518,15 +592,20 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         return null;
       const ready = yield* host
         .ensureAgentReady((phase, detail) =>
-          setHostStatus(host.id, { status: phase, detail }).pipe(Effect.asVoid),
+          setHostStatus(host.id, { status: phase, detail }, host).pipe(Effect.asVoid),
         )
         .pipe(
           Effect.tapError((error) =>
-            setHostStatus(host.id, {
-              status: "failed",
-              detail:
-                (error._tag === "DeviceHostError" && actionableHostFailure(error)) || error.message,
-            }),
+            setHostStatus(
+              host.id,
+              {
+                status: "failed",
+                detail:
+                  (error._tag === "DeviceHostError" && actionableHostFailure(error)) ||
+                  error.message,
+              },
+              host,
+            ),
           ),
           Effect.mapError(
             (error) =>
@@ -546,9 +625,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               }),
           ),
         );
-      const hostSummaries = yield* Effect.forEach(hosts.values(), (candidate) => candidate.summary);
-      yield* publish((state) => ({ ...state, hosts: hostSummaries }));
-      yield* setHostStatus(host.id, { status: "ready" });
+      yield* setHostStatus(host.id, { status: "ready" }, host, { refreshSummary: true });
       return { hostId: host.id, ...ready };
     }, lifecycleLock.withPermit);
 
@@ -573,53 +650,62 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
 
   const refresh = Effect.fn("DeviceService.refresh")(function* (ready: DeviceReadiness) {
     const host = hosts.get(ready.hostId);
+    const snapshot = yield* SynchronizedRef.get(stateRef);
+    const published = snapshot.publishedHosts.get(ready.hostId);
+    if (host === undefined || published?.host !== host) return snapshot.state;
     // A session opened while the listing ran is on a device the listing could
     // not have seen yet; only sessions from before it can be pruned by it.
     const sessionKey = (session: DeviceSession) =>
       `${session.hostId}\u0000${session.deviceId}\u0000${session.threadId}\u0000${session.openedAt}`;
-    const before = new Set((yield* SynchronizedRef.get(stateRef)).state.sessions.map(sessionKey));
+    const before = new Set(snapshot.state.sessions.map(sessionKey));
     const { devices, detail, androidDiscoveryIncomplete, incompletePlatforms } =
       yield* fetchDevices(ready);
-    const hostSummaries = yield* Effect.forEach(hosts.values(), (host) => host.summary);
+    const summary = yield* host.summary;
     return yield* lifecycleLock.withPermit(
       Effect.gen(function* () {
-        if (!(yield* readDeviceSettings).enabled || !host || hosts.get(ready.hostId) !== host)
+        if (!(yield* readDeviceSettings).enabled)
           return (yield* SynchronizedRef.get(stateRef)).state;
-        if (detail && (incompletePlatforms.length > 0 || androidDiscoveryIncomplete))
-          discoveryDetails.set(ready.hostId, detail);
-        else discoveryDetails.delete(ready.hostId);
-        return yield* publish((state) => ({
-          ...state,
-          hosts: hostSummaries,
-          ...(ready.hostId === LOCAL_DEVICE_HOST_ID ? { hostStatusDetail: detail } : {}),
-          devices: [
-            ...state.devices.filter(
-              (device) =>
-                device.hostId !== ready.hostId || incompletePlatforms.includes(device.platform),
-            ),
-            ...devices.filter((device) => !incompletePlatforms.includes(device.platform)),
-          ],
-          // A host that ends devices itself (Expo stops sessions at their limits)
-          // leaves sessions on devices it no longer lists with nothing to stream.
-          // Other hosts can miss a device for one listing, so theirs stay.
-          sessions: ready.devices.endsDevices
-            ? state.sessions.filter(
-                (session) =>
-                  session.hostId !== ready.hostId ||
-                  !before.has(sessionKey(session)) ||
-                  devices.some((device) => device.id === session.deviceId),
-              )
-            : state.sessions,
-          hostStatuses: {
-            ...state.hostStatuses,
-            [ready.hostId]: {
-              status: "ready",
-              ...(detail ? { detail } : {}),
-              ...(androidDiscoveryIncomplete ? { androidDiscoveryIncomplete } : {}),
-              ...(incompletePlatforms.length > 0 ? { incompletePlatforms } : {}),
-            },
+        return yield* publishHost(
+          host,
+          (state) => {
+            if (detail && (incompletePlatforms.length > 0 || androidDiscoveryIncomplete))
+              discoveryDetails.set(ready.hostId, detail);
+            else discoveryDetails.delete(ready.hostId);
+            return {
+              ...state,
+              hosts: state.hosts.map((value) => (value.id === host.id ? summary : value)),
+              ...(ready.hostId === LOCAL_DEVICE_HOST_ID ? { hostStatusDetail: detail } : {}),
+              devices: [
+                ...state.devices.filter(
+                  (device) =>
+                    device.hostId !== ready.hostId || incompletePlatforms.includes(device.platform),
+                ),
+                ...devices.filter((device) => !incompletePlatforms.includes(device.platform)),
+              ],
+              // A host that ends devices itself (Expo stops sessions at their limits)
+              // leaves sessions on devices it no longer lists with nothing to stream.
+              // Other hosts can miss a device for one listing, so theirs stay.
+              sessions: ready.devices.endsDevices
+                ? state.sessions.filter(
+                    (session) =>
+                      session.hostId !== ready.hostId ||
+                      !before.has(sessionKey(session)) ||
+                      devices.some((device) => device.id === session.deviceId),
+                  )
+                : state.sessions,
+              hostStatuses: {
+                ...state.hostStatuses,
+                [ready.hostId]: {
+                  status: "ready",
+                  ...(detail ? { detail } : {}),
+                  ...(androidDiscoveryIncomplete ? { androidDiscoveryIncomplete } : {}),
+                  ...(incompletePlatforms.length > 0 ? { incompletePlatforms } : {}),
+                },
+              },
+            };
           },
-        }));
+          published,
+        );
       }),
     );
   });
@@ -634,10 +720,17 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           if (ready) yield* refresh(ready);
         }).pipe(
           Effect.catch((error) =>
-            setHostStatus(host.id, {
-              status: "failed",
-              detail: error._tag === "DeviceHostUnavailableError" ? error.reason : error.message,
-            }),
+            lifecycleLock.withPermit(
+              setHostStatus(
+                host.id,
+                {
+                  status: "failed",
+                  detail:
+                    error._tag === "DeviceHostUnavailableError" ? error.reason : error.message,
+                },
+                host,
+              ),
+            ),
           ),
         ),
       { concurrency: 4 },
@@ -650,27 +743,30 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       hosts.values(),
       (host) =>
         Effect.gen(function* () {
+          const published = (yield* SynchronizedRef.get(stateRef)).publishedHosts.get(host.id);
+          if (published?.host !== host) return;
           const result = yield* (host.inspect ?? host.summary).pipe(Effect.result);
-          if (hosts.get(host.id) !== host) return;
-          if (result._tag === "Failure") {
-            yield* publish((state) => ({
-              ...state,
-              hosts: state.hosts.map((value) =>
-                value.id === host.id
-                  ? {
-                      ...value,
+          yield* publishHost(
+            host,
+            (state) => {
+              const previous = state.hosts.find((value) => value.id === host.id);
+              if (previous === undefined) return state;
+              const summary =
+                result._tag === "Success"
+                  ? result.success
+                  : {
+                      ...previous,
                       toolInspectionError:
                         "Cannot check versions. Reconnect the host and check again. Installed tools have not been changed.",
-                    }
-                  : value,
-              ),
-            }));
-            return;
-          }
-          yield* publish((state) => ({
-            ...state,
-            hosts: state.hosts.map((value) => (value.id === host.id ? result.success : value)),
-          }));
+                    };
+              if (sameHostSummary(previous, summary)) return state;
+              return {
+                ...state,
+                hosts: state.hosts.map((value) => (value.id === host.id ? summary : value)),
+              };
+            },
+            published,
+          );
         }),
       { concurrency: 4 },
     );
@@ -679,7 +775,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
 
   const retryHost: DeviceService["Service"]["retryHost"] = Effect.fn("DeviceService.retryHost")(
     function* (hostId) {
-      yield* resolveHost(hostId);
+      const host = yield* resolveHost(hostId);
       if (!(yield* readDeviceSettings).enabled) return (yield* SynchronizedRef.get(stateRef)).state;
       yield* Effect.gen(function* () {
         const ready =
@@ -687,10 +783,16 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         if (ready) yield* refresh(ready);
       }).pipe(
         Effect.catch((error) =>
-          setHostStatus(hostId, {
-            status: "failed",
-            detail: error._tag === "DeviceHostUnavailableError" ? error.reason : error.message,
-          }),
+          lifecycleLock.withPermit(
+            setHostStatus(
+              hostId,
+              {
+                status: "failed",
+                detail: error._tag === "DeviceHostUnavailableError" ? error.reason : error.message,
+              },
+              host,
+            ),
+          ),
         ),
       );
       return (yield* SynchronizedRef.get(stateRef)).state;
@@ -729,16 +831,19 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           } else if (input.agentAccessEnabled === false) {
             yield* Effect.forEach(hosts.values(), (host) => host.stopAgent, { discard: true });
           }
-          yield* publish((state) => ({
-            ...state,
-            hostStatus: nextEnabled ? "idle" : "disabled",
-            hostStatusDetail: undefined,
-            hostStatuses: {},
-            devices: nextEnabled ? state.devices : [],
-            sessions: nextEnabled ? state.sessions : [],
-            bootingDevices: nextEnabled ? state.bootingDevices : [],
-            agentAccessEnabled: nextAgentAccess,
-            onboardingCompleted: input.onboardingCompleted ?? state.onboardingCompleted,
+          yield* commit(({ state, publishedHosts }) => ({
+            publishedHosts: new Map(Array.from(publishedHosts, ([id, { host }]) => [id, { host }])),
+            state: {
+              ...state,
+              hostStatus: nextEnabled ? "idle" : "disabled",
+              hostStatusDetail: undefined,
+              hostStatuses: {},
+              devices: nextEnabled ? state.devices : [],
+              sessions: nextEnabled ? state.sessions : [],
+              bootingDevices: nextEnabled ? state.bootingDevices : [],
+              agentAccessEnabled: nextAgentAccess,
+              onboardingCompleted: input.onboardingCompleted ?? state.onboardingCompleted,
+            },
           }));
         }),
       );
@@ -1248,19 +1353,55 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     setHostStatus,
     withLifecycleLock: lifecycleLock.withPermit,
     refreshHosts: Effect.gen(function* () {
-      const summaries = yield* Effect.forEach(hosts.values(), (host) => host.summary);
-      const unchanged = (id: DeviceHostId) =>
-        hosts.has(id) && hosts.get(id) === publishedHosts.get(id);
-      yield* publish((state) => ({
-        ...state,
-        hosts: summaries,
-        hostStatuses: Object.fromEntries(
-          Object.entries(state.hostStatuses).filter(([id]) => unchanged(id)),
+      const before = (yield* SynchronizedRef.get(stateRef)).publishedHosts;
+      const observed = new Map(
+        yield* Effect.forEach([...hosts.values()], (host) =>
+          host.summary.pipe(Effect.map((summary) => [host.id, { host, summary }] as const)),
         ),
-        devices: state.devices.filter((device) => unchanged(device.hostId)),
-        sessions: state.sessions.filter((session) => unchanged(session.hostId)),
-      }));
-      publishedHosts = new Map(hosts);
+      );
+      yield* commit((current) => {
+        const { state } = current;
+        const previousSummaries = new Map(state.hosts.map((summary) => [summary.id, summary]));
+        const publishedHosts = new Map<DeviceHostId, HostPublication>();
+        const summaries: DeviceHostSummary[] = [];
+        for (const [id, host] of hosts) {
+          const publication = current.publishedHosts.get(id);
+          const observation = observed.get(id);
+          const summary = previousSummaries.get(id);
+          if (
+            publication?.host === host &&
+            (before.get(id) !== publication ||
+              observation?.host !== host ||
+              sameHostSummary(summary, observation.summary))
+          ) {
+            if (summary !== undefined) {
+              summaries.push(summary);
+              publishedHosts.set(id, publication);
+            }
+          } else if (observation?.host === host) {
+            summaries.push(observation.summary);
+            publishedHosts.set(id, { host });
+          }
+        }
+        const unchanged = (id: DeviceHostId) => {
+          const publication = publishedHosts.get(id);
+          return (
+            publication !== undefined && publication.host === current.publishedHosts.get(id)?.host
+          );
+        };
+        return {
+          publishedHosts,
+          state: {
+            ...state,
+            hosts: summaries,
+            hostStatuses: Object.fromEntries(
+              Object.entries(state.hostStatuses).filter(([id]) => unchanged(id)),
+            ),
+            devices: state.devices.filter((device) => unchanged(device.hostId)),
+            sessions: state.sessions.filter((session) => unchanged(session.hostId)),
+          },
+        };
+      });
     }),
   };
 });
@@ -1538,7 +1679,7 @@ export const make = Effect.gen(function* () {
             configured.set(host.id, { config: host, scope: hostScope });
             continue;
           }
-          const instance = yield* SshDeviceHost.make(
+          const instance: DeviceHost.DeviceHost["Service"] = yield* SshDeviceHost.make(
             host,
             (ready) =>
               (ready.agentDevice
@@ -1556,7 +1697,7 @@ export const make = Effect.gen(function* () {
               ),
             (status, detail) =>
               service
-                .setHostStatus(host.id, { status, ...(detail ? { detail } : {}) })
+                .setHostStatus(host.id, { status, ...(detail ? { detail } : {}) }, instance)
                 .pipe(Effect.asVoid),
           ).pipe(Effect.provideService(Scope.Scope, hostScope), Effect.provide(hostContext));
           hosts.set(host.id, instance);

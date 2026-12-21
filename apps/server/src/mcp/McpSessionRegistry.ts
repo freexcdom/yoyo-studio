@@ -158,6 +158,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           endpoint,
           authorizationHeader: `Bearer ${rawToken}`,
           browserToolsAvailable: scope.capabilities.has("preview"),
+          subagent: request.subagent === true,
           capabilities: scope.capabilities,
         },
       };

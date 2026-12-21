@@ -1,4 +1,5 @@
 import type { ServerProviderUpdateRequiredModel } from "@t3tools/contracts";
+import { copySnapshotProvenance } from "@t3tools/provider-core/server/driver";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
 import { codexModelFamily } from "@t3tools/shared/model";
@@ -44,8 +45,8 @@ export function applyCodexModelCatalog(
   catalog: ModelCatalog.ProviderCatalog | undefined,
 ): ServerProviderDraft {
   const updateRequiredModels = codexUpdateRequiredModels(catalog, draft);
-  return {
+  return copySnapshotProvenance(draft, {
     ...ModelCatalog.applyModelCatalog(draft, catalog, CODEX_MATCHING),
     ...(updateRequiredModels.length > 0 ? { updateRequiredModels } : {}),
-  };
+  });
 }

@@ -1,4 +1,8 @@
-import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ProviderInstanceId,
+  type DesktopBridge,
+} from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS, type ClientSettings } from "@t3tools/contracts/settings";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -357,4 +361,97 @@ it("uses the environment's model preferences after migration, including empty li
   );
   expect(merged.favorites).toEqual([]);
   expect(merged.providerModelPreferences).toEqual({});
+});
+
+describe("desktopBridge.onClientSettingsChange sync", () => {
+  it("applies cross-window broadcasts, avoids loops during persistClientSettingsUpdate, and cleans up on reset", async () => {
+    const listeners = new Set<(settings: ClientSettings) => void>();
+    const unsubscribeSpy = vi.fn();
+    vi.stubGlobal("window", {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      desktopBridge: {
+        onClientSettingsChange: vi.fn((listener: (settings: ClientSettings) => void) => {
+          listeners.add(listener);
+          return () => {
+            unsubscribeSpy();
+            listeners.delete(listener);
+          };
+        }),
+      } as unknown as DesktopBridge,
+    });
+    const emitBroadcast = (settings: ClientSettings) => {
+      for (const listener of listeners) {
+        listener(settings);
+      }
+    };
+
+    try {
+      await ensureClientSettingsHydrated();
+      expect(listeners.size).toBe(1);
+      expect(getClientSettings().broadcastMode).toBe(false);
+
+      emitBroadcast({ ...DEFAULT_CLIENT_SETTINGS, broadcastMode: true });
+      await vi.waitFor(() => {
+        expect(getClientSettings().broadcastMode).toBe(true);
+      });
+
+      // Echoing the persisted settings back via broadcast during persistClientSettingsUpdate must not loop.
+      const persist = vi.fn(async (next: ClientSettings) => {
+        emitBroadcast(next);
+      });
+      const updated = await persistClientSettingsUpdate(
+        (current) => ({ ...current, broadcastMode: false }),
+        persist,
+      );
+      expect(updated.broadcastMode).toBe(false);
+      expect(persist).toHaveBeenCalledTimes(1);
+      expect(getClientSettings().broadcastMode).toBe(false);
+
+      __resetClientSettingsPersistenceForTests();
+      expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
+      expect(listeners.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("subscribes to desktop broadcasts before awaiting initial getClientSettings() so in-flight broadcasts are not missed", async () => {
+    const listeners = new Set<(settings: ClientSettings) => void>();
+    vi.stubGlobal("window", {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      desktopBridge: {
+        onClientSettingsChange: vi.fn((listener: (settings: ClientSettings) => void) => {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        }),
+      } as unknown as DesktopBridge,
+    });
+    let finishRead!: (settings: ClientSettings) => void;
+    persistenceMocks.getClientSettings.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishRead = resolve;
+      }),
+    );
+
+    try {
+      const hydration = ensureClientSettingsHydrated();
+      expect(listeners.size).toBe(1);
+
+      for (const listener of listeners) {
+        listener({ ...DEFAULT_CLIENT_SETTINGS, broadcastMode: true });
+      }
+      finishRead({ ...DEFAULT_CLIENT_SETTINGS, broadcastMode: false, timestampFormat: "12-hour" });
+      await hydration;
+
+      await vi.waitFor(() => {
+        expect(getClientSettings().broadcastMode).toBe(true);
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

@@ -46,6 +46,7 @@ import * as PreviewPasskeys from "../preview/Passkeys.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
+import * as DesktopTrayAndHotkey from "../window/DesktopTrayAndHotkey.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopApplicationMenu from "../window/DesktopApplicationMenu.ts";
@@ -144,13 +145,13 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           selectedStorageBackend: Effect.succeedNone,
         } as unknown as ElectronSafeStorage.ElectronSafeStorage["Service"]),
         Effect.provideService(PreviewPasskeys.PreviewPasskeys, {
-          configure: Effect.void,
+          configure: stub.record("passkeys"),
         } as PreviewPasskeys.PreviewPasskeys["Service"]),
         Effect.provideService(DesktopApplicationMenu.DesktopApplicationMenu, {
           configure: stub.record("menu"),
         }),
         Effect.provideService(DesktopUpdates.DesktopUpdates, {
-          configure: Effect.void,
+          configure: stub.record("updates"),
         } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
         Effect.provideService(DesktopLinuxUrlHandler.DesktopLinuxUrlHandler, {
           register: stub.registerLinuxUrlHandler,
@@ -164,7 +165,7 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           load: () => Effect.void,
         } as unknown as DesktopLegacyLocalStorage.DesktopLegacyLocalStorage["Service"]),
         Effect.provideService(DesktopSnapShot.DesktopSnapShot, {
-          initialize: Effect.void,
+          initialize: stub.record("snapshot"),
         } as DesktopSnapShot.DesktopSnapShot["Service"]),
         Effect.provideService(DesktopState.DesktopState, {
           quitting,
@@ -227,6 +228,22 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           Layer.mock(DesktopSshEnvironment.DesktopSshEnvironment, {}),
           Layer.mock(DesktopSshPasswordPrompts.DesktopSshPasswordPrompts, {}),
           Layer.mock(DesktopTelemetryPublisher.DesktopTelemetryPublisher, {}),
+          Layer.succeed(DesktopTrayAndHotkey.DesktopTrayAndHotkey, {
+            initialize: stub.record("tray"),
+            configure: () => Effect.void,
+            getShortcutState: Effect.succeed({
+              status: "disabled" as const,
+              configuredShortcut: "",
+              accelerator: null,
+              reason: null,
+            }),
+            retryShortcut: Effect.succeed({
+              status: "disabled" as const,
+              configuredShortcut: "",
+              accelerator: null,
+              reason: null,
+            }),
+          }),
           Layer.mock(DesktopWebLinks.DesktopWebLinks, {}),
           Layer.mock(DesktopWslEnvironment.DesktopWslEnvironment, {}),
           Layer.mock(ElectronMenu.ElectronMenu, {}),
@@ -268,6 +285,7 @@ it.effect.each([false, true])(
       const historyStarted = yield* Deferred.make<void>();
       const releaseHistory = yield* Deferred.make<void>();
       const tokenRequested = yield* Deferred.make<void>();
+      const trayStarted = yield* Deferred.make<void>();
       const events: string[] = [];
       const app = yield* runStubbedDesktop({
         localEnvironmentEnabled: true,
@@ -276,7 +294,12 @@ it.effect.each([false, true])(
         record: (event) =>
           Effect.sync(() => {
             events.push(event);
-          }),
+          }).pipe(
+            Effect.andThen(
+              event === "tray" ? Deferred.succeed(trayStarted, undefined) : Effect.void,
+            ),
+            Effect.asVoid,
+          ),
         windowStarted,
         tokenRequested,
         registerLinuxUrlHandler: Deferred.succeed(registrationStarted, undefined).pipe(
@@ -306,10 +329,21 @@ it.effect.each([false, true])(
       yield* Deferred.await(registrationStarted);
       yield* Deferred.await(windowStarted);
       yield* Deferred.await(tokenRequested);
-      // The backend spawns before menus, and its token is minted without waiting for the renderer.
+      yield* Deferred.await(trayStarted);
       assert.deepEqual(
         events.filter((event) => event !== "token"),
-        ["identity", "ready", "identity", "backend", "menu", "window"],
+        [
+          "identity",
+          "ready",
+          "identity",
+          "updates",
+          "backend",
+          "window",
+          "passkeys",
+          "menu",
+          "snapshot",
+          "tray",
+        ],
       );
       assert.isAbove(events.indexOf("token"), events.indexOf("backend"));
       assert.isFalse(yield* Deferred.isDone(registrationStopped));
@@ -372,6 +406,7 @@ it.effect(
         registerLinuxUrlHandler: Effect.void,
       });
       yield* Deferred.await(windowStarted);
+      yield* Deferred.await(activationStarted);
       yield* (yield* DesktopShutdown.DesktopShutdown).request;
       yield* Fiber.join(app);
 

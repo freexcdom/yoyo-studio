@@ -694,4 +694,13 @@ describe("skipUnchangedThreadShells", () => {
       expect(sent).toEqual([1, 2, 3]);
     }),
   );
+
+  it.effect("sends a fresh-context count change when the rest of the shell is unchanged", () =>
+    Effect.gen(function* () {
+      const before = shell("a", { itemCount: 26_808, activeContextItemCount: 26_808 });
+      const after = { ...before, activeContextItemCount: 2 };
+      const sent = yield* run([updated(1, before), updated(2, after), updated(3, after)]);
+      expect(sent).toEqual([1, 2]);
+    }),
+  );
 });

@@ -222,4 +222,21 @@ describe("ElectronWindow", () => {
       assert.isTrue(current._tag === "Some" && current.value === ordinary);
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect("tracks and cleans up trusted auxiliary app windows separately from main", () =>
+    Effect.gen(function* () {
+      const electronWindow = yield* ElectronWindow.ElectronWindow;
+      const main = yield* electronWindow.create({});
+      Object.assign(main, { isDestroyed: () => false });
+      yield* electronWindow.setMain(main);
+
+      const rooms = yield* electronWindow.create({}, { auxiliary: true, trustedAppWindow: true });
+      Object.assign(rooms, { isDestroyed: () => false });
+
+      assert.deepEqual(yield* electronWindow.trustedAppWindows, [main, rooms]);
+
+      yield* electronWindow.clearTrustedAppWindow(rooms);
+      assert.deepEqual(yield* electronWindow.trustedAppWindows, [main]);
+    }).pipe(Effect.provide(layerTest)),
+  );
 });

@@ -11,17 +11,25 @@ import type {
   OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import { OrchestrationV2CheckpointJson, OrchestrationV2TurnItemJson } from "@t3tools/contracts";
 import {
   dedupeSubagentBodies,
   dedupeTurnItemBodies,
 } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
+import { commandItemOutput, commandOutputTail } from "@t3tools/shared/commandOutput";
 import {
   commandIndicatesFailure,
   compactDynamicToolOutput,
+  MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
   omitToolOutputImageData,
+  previewRecordingIdFromToolItem,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
+import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
+import * as NodeZlib from "node:zlib";
 
 // A checkpoint over vendored or generated trees can list 15k+ files; the card needs a prefix.
 const MAX_WIRE_CHECKPOINT_FILES = 200;
@@ -52,7 +60,7 @@ function truncateDetail(
 }
 
 /** Bound stored diffs to the client wire limit to avoid retaining invisible data in SQLite and heap. */
-export function boundFileChangeForStorage(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
+function boundFileChangeForStorage(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   if (item.type !== "file_change") return item;
   const { diffStr, oldStr, newStr } = item;
   const bounded = {
@@ -132,28 +140,80 @@ function capCheckpointFiles<T extends CheckpointFiles>(value: T): T {
   return capped;
 }
 
-/** Idempotent; bounded snapshots that skip `projectThreadProjectionForWire` still need it. */
-export function capProjectionCheckpointFilesForWire(
-  projection: OrchestrationV2ThreadProjection,
-): OrchestrationV2ThreadProjection {
-  const checkpoints = projection.checkpoints.map(capCheckpointFiles);
-  const turnItems = projection.turnItems.map(capCheckpointItemFiles);
-  const visibleTurnItems = projection.visibleTurnItems.map((row) => {
-    const item = capCheckpointItemFiles(row.item);
-    return item === row.item ? row : { ...row, item };
-  });
-  const unchanged = (next: ReadonlyArray<unknown>, previous: ReadonlyArray<unknown>) =>
-    next.every((value, index) => value === previous[index]);
-  return unchanged(checkpoints, projection.checkpoints) &&
-    unchanged(turnItems, projection.turnItems) &&
-    unchanged(visibleTurnItems, projection.visibleTurnItems)
-    ? projection
-    : { ...projection, checkpoints, turnItems, visibleTurnItems };
+function prepareCheckpointForWire(value: unknown): unknown {
+  if (
+    !Predicate.isObject(value) ||
+    value.filesTotal !== undefined ||
+    !Array.isArray(value.files) ||
+    value.files.length <= MAX_WIRE_CHECKPOINT_FILES
+  )
+    return value;
+
+  let additions = 0;
+  let deletions = 0;
+  for (const file of value.files as ReadonlyArray<unknown>) {
+    if (
+      !Predicate.isObject(file) ||
+      typeof file.path !== "string" ||
+      file.path.length === 0 ||
+      typeof file.kind !== "string" ||
+      !file.kind.trim() ||
+      typeof file.additions !== "number" ||
+      !Number.isSafeInteger(file.additions) ||
+      file.additions < 0 ||
+      typeof file.deletions !== "number" ||
+      !Number.isSafeInteger(file.deletions) ||
+      file.deletions < 0
+    )
+      return value;
+    additions += file.additions;
+    deletions += file.deletions;
+  }
+  return {
+    ...value,
+    files: value.files.slice(0, MAX_WIRE_CHECKPOINT_FILES),
+    filesTotal: { count: value.files.length, additions, deletions },
+  };
 }
 
-function capCheckpointItemFiles(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
-  return item.type === "checkpoint" ? capCheckpointFiles(item) : item;
+function prepareTurnItemForWire(value: unknown): unknown {
+  if (!Predicate.isObject(value)) return value;
+  if (value.type === "checkpoint") return prepareCheckpointForWire(value);
+  if (
+    value.storedOutput !== undefined &&
+    (!Predicate.isObject(value.storedOutput) || typeof value.storedOutput.omitted !== "boolean")
+  )
+    return value;
+  // These cases inspect only the fields below. The decoder validates the retained item.
+  if (
+    value.type === "handoff" ||
+    value.type === "dynamic_tool" ||
+    (value.type === "command_execution" &&
+      (value.output === undefined || typeof value.output === "string") &&
+      (value.exitCode === undefined || Number.isInteger(value.exitCode))) ||
+    (value.type === "file_change" &&
+      (value.diffStr === undefined || typeof value.diffStr === "string")) ||
+    (value.type === "subagent" &&
+      typeof value.prompt === "string" &&
+      (value.progress === undefined || typeof value.progress === "string") &&
+      (value.result === undefined || value.result === null || typeof value.result === "string"))
+  )
+    return projectTurnItemForWire(value as OrchestrationV2TurnItem);
+  return value;
 }
+
+const parsePayload = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeTurnItem = Schema.decodeUnknownEffect(OrchestrationV2TurnItemJson);
+const decodeCheckpoint = Schema.decodeUnknownEffect(OrchestrationV2CheckpointJson);
+
+// The enclosing snapshot read already owns the span for these per-row decoders.
+export const decodeWireTurnItemPayload = Effect.fnUntraced(function* (payload: string) {
+  return yield* decodeTurnItem(prepareTurnItemForWire(yield* parsePayload(payload)));
+});
+
+export const decodeWireCheckpointPayload = Effect.fnUntraced(function* (payload: string) {
+  return yield* decodeCheckpoint(prepareCheckpointForWire(yield* parsePayload(payload)));
+});
 
 export function projectTurnItemForWire(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
@@ -164,14 +224,14 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
       return projected;
     }
     case "command_execution": {
-      const { output, ...projected } = item;
+      const { output, storedOutput, ...projected } = item;
       // A successful search can print "ENOENT" or "exit code 2", so output text
       // decides only when the provider reported no exit code.
       const failed = commandIndicatesFailure(item);
       return {
         ...projected,
         ...(failed ? { outputIndicatesFailure: true } : {}),
-        ...(output?.trim() ? { outputOmitted: true } : {}),
+        ...((storedOutput?.omitted ?? Boolean(output?.trim())) ? { outputOmitted: true } : {}),
       };
     }
     case "file_change": {
@@ -188,13 +248,14 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
         result: item.result === null ? null : (truncateDetail(item.result) ?? null),
       };
     case "dynamic_tool": {
-      const { output: rawOutput, ...projected } = item;
-      const output = compactDynamicToolOutput(rawOutput);
+      const { output: rawOutput, storedOutput, ...projected } = item;
+      const output =
+        storedOutput === undefined ? compactDynamicToolOutput(rawOutput) : storedOutput.summary;
       return {
         ...projected,
         input: summarizeDynamicValue(item.input),
         ...(output === undefined ? {} : { output }),
-        ...(hasDynamicValue(rawOutput) ? { outputOmitted: true } : {}),
+        ...((storedOutput?.omitted ?? hasDynamicValue(rawOutput)) ? { outputOmitted: true } : {}),
       };
     }
     default:
@@ -252,20 +313,261 @@ function boundToolOutput(output: unknown): unknown {
   };
 }
 
+function exceedsToolOutputStorageLimit(output: unknown): boolean {
+  if (typeof output === "string") {
+    if (output.length * 6 + 2 <= MAX_ON_DEMAND_BYTES) return false;
+    if (output.length > MAX_ON_DEMAND_BYTES) return true;
+  }
+  try {
+    return Buffer.byteLength(JSON.stringify(output) ?? "", "utf8") > MAX_ON_DEMAND_BYTES;
+  } catch {
+    return true;
+  }
+}
+
+const jsonSize = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
+
+function jsonStringPrefix(value: string, budget: number): string {
+  let bytes = 2;
+  let length = 0;
+  for (const character of value) {
+    const point = character.codePointAt(0)!;
+    if (point === 34 || point === 92 || [8, 9, 10, 12, 13].includes(point)) bytes += 2;
+    else if (point < 32 || (point >= 0xd800 && point <= 0xdfff)) bytes += 6;
+    else if (point < 0x80) bytes += 1;
+    else if (point < 0x800) bytes += 2;
+    else bytes += point < 0x10000 ? 3 : 4;
+    if (bytes > budget) break;
+    length += character.length;
+  }
+  return value.slice(0, length);
+}
+
+function fitToolResultJson(value: unknown, budget: number): unknown {
+  if (jsonSize(value) <= budget) return value;
+  const images = toolOutputImages(value).map(({ mimeType }) => ({ type: "image", mimeType }));
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  const skeleton = [{ type: "text", text: "" }, ...images];
+  const textBudget = images.length === 0 ? budget : budget - jsonSize(skeleton) + 2;
+  const prefix = jsonStringPrefix(text, textBudget - jsonSize(TRUNCATION_MARKER) + 2);
+  return images.length === 0
+    ? prefix + TRUNCATION_MARKER
+    : [{ type: "text", text: prefix + TRUNCATION_MARKER }, ...images];
+}
+
+function fitToolOutputJson(value: unknown): unknown {
+  if (Predicate.isObject(value) && value[MCP_APP_OUTPUT_KEY] !== undefined && "result" in value) {
+    const { result, ...app } = value;
+    const budget = MAX_ON_DEMAND_BYTES - jsonSize({ ...app, result: null }) + 4;
+    return { ...app, result: fitToolResultJson(result, budget) };
+  }
+  return fitToolResultJson(value, MAX_ON_DEMAND_BYTES);
+}
+
+const compressDetail = (value: string, encoding: BufferEncoding) =>
+  NodeZlib.deflateRawSync(Buffer.from(value, encoding), { level: 1 }).toString("base64");
+
+function expandDetail(value: string, encoding: BufferEncoding): string | undefined {
+  try {
+    return NodeZlib.inflateRawSync(Buffer.from(value, "base64"), {
+      maxOutputLength: 8 * MAX_ON_DEMAND_BYTES,
+    }).toString(encoding);
+  } catch {
+    return undefined;
+  }
+}
+
+type StoredToolDetailBody = NonNullable<
+  NonNullable<
+    Extract<OrchestrationV2TurnItem, { type: "command_execution" | "dynamic_tool" }>["storedOutput"]
+  >["detailBody"]
+>;
+
+function encodeToolDetailBody(
+  bytes: Buffer,
+  encoding: StoredToolDetailBody["encoding"],
+): StoredToolDetailBody {
+  // At most 512 KiB before base64, split into up to three JSON strings below 256 KiB each.
+  const base64 = bytes.toString("base64");
+  const partSize = MAX_ON_DEMAND_BYTES - 4;
+  const parts: string[] = [];
+  for (let offset = 0; offset < base64.length; offset += partSize) {
+    parts.push(base64.slice(offset, offset + partSize));
+  }
+  return { encoding, parts };
+}
+
+function decodeToolDetailBody(detail: StoredToolDetailBody): Buffer | undefined {
+  const bytes = Buffer.from(detail.parts.join(""), "base64");
+  if (detail.encoding === "utf16le") {
+    return bytes.length <= 2 * MAX_ON_DEMAND_BYTES && bytes.length % 2 === 0 ? bytes : undefined;
+  }
+  return bytes.length <= MAX_ON_DEMAND_BYTES ? bytes : undefined;
+}
+
+function mapToolResult(output: unknown, map: (result: unknown) => unknown): unknown {
+  return Predicate.isObject(output) &&
+    "result" in output &&
+    readMcpAppReference(output[MCP_APP_OUTPUT_KEY]) !== undefined
+    ? { ...output, result: map(output.result) }
+    : map(output);
+}
+
+function mapToolResultText(result: unknown, map: (text: string) => string): unknown {
+  if (typeof result === "string") return map(result);
+  if (!Array.isArray(result)) return result;
+  const [first, ...images] = result;
+  if (!Predicate.isObject(first) || first.type !== "text" || typeof first.text !== "string") {
+    return result;
+  }
+  return [{ ...first, text: map(first.text) }, ...images];
+}
+
+function splitToolDetail(output: unknown) {
+  let detailBody: StoredToolDetailBody | undefined;
+  const preview = mapToolResult(output, (result) => {
+    const json = JSON.stringify(result) ?? "null";
+    if (Buffer.byteLength(json) <= MAX_ON_DEMAND_BYTES) {
+      detailBody = encodeToolDetailBody(Buffer.from(json, "utf8"), "json");
+      return null;
+    }
+    // The detail projection has already bounded the text and retained any image slots.
+    return mapToolResultText(result, (text) => {
+      detailBody = encodeToolDetailBody(Buffer.from(text, "utf16le"), "utf16le");
+      return "";
+    });
+  });
+  return { output: preview, ...(detailBody === undefined ? {} : { detailBody }) };
+}
+
+function restoreToolDetail(output: unknown, detail: StoredToolDetailBody): unknown {
+  const bytes = decodeToolDetailBody(detail);
+  if (bytes === undefined) return output;
+  if (detail.encoding === "utf16le") {
+    return mapToolResult(output, (result) =>
+      mapToolResultText(result, () => bytes.toString("utf16le")),
+    );
+  }
+  try {
+    const result: unknown = JSON.parse(bytes.toString("utf8"));
+    return mapToolResult(output, () => result);
+  } catch {
+    return output;
+  }
+}
+
+/** Keep the old detail result and wire summary of large outputs, with image bytes in asset slots. */
+export function boundTurnItemForStorage(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
+  if (
+    (item.type === "command_execution" || item.type === "dynamic_tool") &&
+    item.storedOutput !== undefined
+  ) {
+    // Providers can supply output, but only ingestion assigns storage metadata.
+    const { storedOutput: _storedOutput, ...providerItem } = item;
+    return boundTurnItemForStorage(providerItem);
+  }
+  if (item.type === "command_execution") {
+    const detail = truncateDetail(item.output, MAX_ON_DEMAND_BYTES);
+    if (detail === undefined) return item;
+    const output = exceedsToolOutputStorageLimit(detail)
+      ? jsonStringPrefix(detail, MAX_ON_DEMAND_BYTES)
+      : detail;
+    if (output === item.output) return item;
+    const remainder = detail.slice(output.length);
+    const compressed = remainder.length === 0 ? undefined : compressDetail(remainder, "utf16le");
+    const storedRemainder =
+      compressed === undefined
+        ? {}
+        : compressed.length + 2 <= MAX_ON_DEMAND_BYTES
+          ? { detailRemainder: compressed }
+          : { detailBody: encodeToolDetailBody(Buffer.from(remainder, "utf16le"), "utf16le") };
+    return {
+      ...item,
+      output,
+      ...(commandIndicatesFailure(item) ? { outputIndicatesFailure: true } : {}),
+      storedOutput: {
+        omitted: Boolean(item.output?.trim()),
+        tail: commandOutputTail(commandItemOutput(item)),
+        ...storedRemainder,
+      },
+    };
+  }
+  if (item.type !== "dynamic_tool") return boundFileChangeForStorage(item);
+  if (!exceedsToolOutputStorageLimit(item.output)) return item;
+  const summary = compactDynamicToolOutput(item.output);
+  const previewRecordingId = previewRecordingIdFromToolItem(item);
+  const detail = boundToolOutput(item.output);
+  const detailJson = JSON.stringify(detail);
+  const compressedDetail =
+    detailJson !== undefined && Buffer.byteLength(detailJson) > MAX_ON_DEMAND_BYTES
+      ? compressDetail(detailJson, "utf8")
+      : undefined;
+  const storedDetail =
+    compressedDetail === undefined
+      ? { output: detail }
+      : compressedDetail.length + 2 <= MAX_ON_DEMAND_BYTES
+        ? { output: fitToolOutputJson(detail), detailJson: compressedDetail }
+        : splitToolDetail(detail);
+  const { output, ...detailStorage } = storedDetail;
+  return {
+    ...item,
+    output,
+    storedOutput: {
+      omitted: hasDynamicValue(item.output),
+      ...(summary === undefined ? {} : { summary }),
+      ...(previewRecordingId === undefined ? {} : { previewRecordingId }),
+      ...detailStorage,
+      images: toolOutputImages(item.output).map((image) =>
+        image.data !== undefined && image.data.length > MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH
+          ? { mimeType: image.mimeType }
+          : image,
+      ),
+    },
+  };
+}
+
 export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
-    case "command_execution":
+    case "command_execution": {
+      const { storedOutput, ...detail } = item;
+      const storedBody = storedOutput?.detailBody;
+      const compressed = storedOutput?.detailRemainder;
+      const remainder =
+        storedBody?.encoding === "utf16le"
+          ? decodeToolDetailBody(storedBody)?.toString("utf16le")
+          : compressed === undefined
+            ? undefined
+            : expandDetail(compressed, "utf16le");
       return {
-        ...item,
+        ...detail,
         input: truncateDetail(item.input, MAX_ON_DEMAND_BYTES) ?? "",
-        output: truncateDetail(item.output, MAX_ON_DEMAND_BYTES),
+        output:
+          remainder === undefined
+            ? truncateDetail(item.output, MAX_ON_DEMAND_BYTES)
+            : (item.output ?? "") + remainder,
       };
-    case "dynamic_tool":
+    }
+    case "dynamic_tool": {
+      const { storedOutput, ...detail } = item;
+      let output = storedOutput === undefined ? boundToolOutput(item.output) : item.output;
+      if (storedOutput?.detailBody !== undefined) {
+        output = restoreToolDetail(output, storedOutput.detailBody);
+      } else if (storedOutput?.detailJson !== undefined) {
+        const restored = expandDetail(storedOutput.detailJson, "utf8");
+        if (restored !== undefined) {
+          try {
+            output = JSON.parse(restored);
+          } catch {
+            // The bounded preview is still readable if the stored detail is damaged.
+          }
+        }
+      }
       return {
-        ...item,
+        ...detail,
         input: boundDynamicValue(item.input),
-        output: boundToolOutput(item.output),
+        output,
       };
+    }
     case "subagent":
       return {
         ...item,

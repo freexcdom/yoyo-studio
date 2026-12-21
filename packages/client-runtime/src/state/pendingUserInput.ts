@@ -1,21 +1,31 @@
+import type { NotedUserInputAnswer } from "@t3tools/contracts";
+
 /** The question fields answer handling reads. Web and mobile question types both fit it. */
 export interface PendingUserInputQuestion {
   readonly id: string;
   readonly options: ReadonlyArray<{ readonly label: string; readonly value?: string | undefined }>;
   readonly multiSelect?: boolean | undefined;
   readonly allowCustomAnswer?: boolean | undefined;
+  readonly allowOptionNote?: boolean | undefined;
   readonly initialAnswer?: string | undefined;
   readonly required?: boolean | undefined;
+}
+
+export function allowsPendingUserInputOptionNote(
+  question: Pick<PendingUserInputQuestion, "allowCustomAnswer" | "allowOptionNote">,
+): boolean {
+  return question.allowCustomAnswer !== false && question.allowOptionNote !== false;
 }
 
 export interface PendingUserInputDraftAnswer {
   readonly selectedOptionValues?: ReadonlyArray<string>;
   readonly customAnswer?: string;
+  readonly optionNote?: string;
   readonly attachmentCount?: number;
   readonly attachmentsBlocked?: boolean;
 }
 
-export type PendingUserInputAnswer = string | ReadonlyArray<string>;
+export type PendingUserInputAnswer = string | ReadonlyArray<string> | NotedUserInputAnswer;
 
 function normalizeDraftAnswer(value: string | undefined): string | null {
   if (typeof value !== "string") return null;
@@ -77,14 +87,30 @@ export function resolvePendingUserInputAnswer(
   }
 
   const selectedOptionValues = normalizeSelectedOptionValues(question, draft?.selectedOptionValues);
+  const optionNote = allowsPendingUserInputOptionNote(question)
+    ? normalizeDraftAnswer(draft?.optionNote)
+    : null;
   if (question.multiSelect) {
-    return selectedOptionValues.length > 0
-      ? selectedOptionValues
-      : (customAnswer ??
-          (question.allowCustomAnswer !== false && (draft?.attachmentCount ?? 0) > 0 ? "" : null));
+    if (selectedOptionValues.length > 0) {
+      return optionNote !== null
+        ? {
+            selectedOptionValues: selectedOptionValues as readonly [string, ...string[]],
+            optionNote,
+          }
+        : selectedOptionValues;
+    }
+    return (
+      customAnswer ??
+      (question.allowCustomAnswer !== false && (draft?.attachmentCount ?? 0) > 0 ? "" : null)
+    );
+  }
+  const selectedOption = selectedOptionValues[0];
+  if (selectedOption !== undefined) {
+    return optionNote !== null
+      ? { selectedOptionValues: [selectedOption] as const, optionNote }
+      : selectedOption;
   }
   return (
-    selectedOptionValues[0] ??
     customAnswer ??
     (question.allowCustomAnswer !== false && (draft?.attachmentCount ?? 0) > 0 ? "" : null)
   );
@@ -99,13 +125,40 @@ export function setPendingUserInputCustomAnswer(
     return draft ?? {};
   }
 
-  const selectedOptionValues =
-    question.initialAnswer !== undefined || customAnswer.trim().length > 0
-      ? undefined
-      : normalizeSelectedOptionValues(question, draft?.selectedOptionValues);
+  const clearsPresetSelection =
+    question.initialAnswer !== undefined || customAnswer.trim().length > 0;
+  const selectedOptionValues = clearsPresetSelection
+    ? undefined
+    : normalizeSelectedOptionValues(question, draft?.selectedOptionValues);
+  const preservedOptionNote =
+    !clearsPresetSelection &&
+    selectedOptionValues &&
+    selectedOptionValues.length > 0 &&
+    typeof draft?.optionNote === "string" &&
+    draft.optionNote.length > 0
+      ? draft.optionNote
+      : undefined;
   return {
     customAnswer,
     ...(selectedOptionValues && selectedOptionValues.length > 0 ? { selectedOptionValues } : {}),
+    ...(preservedOptionNote !== undefined ? { optionNote: preservedOptionNote } : {}),
+  };
+}
+
+export function setPendingUserInputOptionNote(
+  question: PendingUserInputQuestion,
+  draft: PendingUserInputDraftAnswer | undefined,
+  optionNote: string,
+): PendingUserInputDraftAnswer {
+  if (!allowsPendingUserInputOptionNote(question)) {
+    return draft ?? {};
+  }
+
+  const selectedOptionValues = normalizeSelectedOptionValues(question, draft?.selectedOptionValues);
+  return {
+    customAnswer: "",
+    ...(selectedOptionValues.length > 0 ? { selectedOptionValues } : {}),
+    ...(optionNote.length > 0 ? { optionNote } : {}),
   };
 }
 
@@ -138,6 +191,13 @@ export function togglePendingUserInputOptionSelection(
     return draft ?? {};
   }
 
+  const preservedOptionNote =
+    question.allowCustomAnswer !== false &&
+    typeof draft?.optionNote === "string" &&
+    draft.optionNote.length > 0
+      ? draft.optionNote
+      : undefined;
+
   if (question.multiSelect) {
     const selectedOptionValues = normalizeSelectedOptionValues(
       question,
@@ -150,7 +210,10 @@ export function togglePendingUserInputOptionSelection(
     return {
       customAnswer: "",
       ...(nextSelectedOptionValues.length > 0
-        ? { selectedOptionValues: nextSelectedOptionValues }
+        ? {
+            selectedOptionValues: nextSelectedOptionValues,
+            ...(preservedOptionNote !== undefined ? { optionNote: preservedOptionNote } : {}),
+          }
         : {}),
     };
   }
@@ -158,6 +221,7 @@ export function togglePendingUserInputOptionSelection(
   return {
     customAnswer: "",
     selectedOptionValues: [resolvedOptionValue],
+    ...(preservedOptionNote !== undefined ? { optionNote: preservedOptionNote } : {}),
   };
 }
 

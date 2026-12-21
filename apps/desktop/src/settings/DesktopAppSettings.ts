@@ -32,6 +32,9 @@ export interface DesktopSettings {
   readonly linuxPasswordStore: LinuxPasswordStorePreference;
   readonly mainWindowBounds: DesktopWindowBounds | null;
   readonly mainWindowMaximized: boolean;
+  readonly roomsWindowBounds: DesktopWindowBounds | null;
+  readonly roomsWindowMaximized: boolean;
+  readonly roomsWindowAlwaysOnTop: boolean;
   readonly serverExposureMode: DesktopServerExposureMode;
   readonly tailscaleServeEnabled: boolean;
   readonly tailscaleServePort: number;
@@ -67,12 +70,29 @@ export const DEFAULT_MAIN_WINDOW_SIZE = {
   width: 1100,
   height: 780,
 } as const;
+export const MIN_ROOMS_WINDOW_SIZE = {
+  width: 520,
+  height: 480,
+} as const;
+export const RoomsWindowBoundsSchema = Schema.Struct({
+  x: Schema.Int,
+  y: Schema.Int,
+  width: Schema.Int.check(Schema.isGreaterThanOrEqualTo(MIN_ROOMS_WINDOW_SIZE.width)),
+  height: Schema.Int.check(Schema.isGreaterThanOrEqualTo(MIN_ROOMS_WINDOW_SIZE.height)),
+});
+export const DEFAULT_ROOMS_WINDOW_SIZE = {
+  width: 960,
+  height: 740,
+} as const;
 
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   localEnvironmentEnabled: true,
   linuxPasswordStore: DEFAULT_LINUX_PASSWORD_STORE,
   mainWindowBounds: null,
   mainWindowMaximized: false,
+  roomsWindowBounds: null,
+  roomsWindowMaximized: false,
+  roomsWindowAlwaysOnTop: false,
   serverExposureMode: "local-only",
   tailscaleServeEnabled: false,
   tailscaleServePort: DEFAULT_TAILSCALE_SERVE_PORT,
@@ -100,6 +120,9 @@ const DesktopSettingsDocument = Schema.Struct({
   linuxPasswordStore: optionalReadableKey(Schema.Unknown),
   mainWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
   mainWindowMaximized: optionalReadableKey(Schema.Boolean),
+  roomsWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
+  roomsWindowMaximized: optionalReadableKey(Schema.Boolean),
+  roomsWindowAlwaysOnTop: optionalReadableKey(Schema.Boolean),
   serverExposureMode: optionalReadableKey(DesktopServerExposureModeSchema),
   tailscaleServeEnabled: optionalReadableKey(Schema.Boolean),
   tailscaleServePort: optionalReadableKey(Schema.Number),
@@ -118,6 +141,7 @@ const DesktopSettingsJson = fromLenientJson(DesktopSettingsDocument);
 const decodeDesktopSettingsJson = Schema.decodeEffect(DesktopSettingsJson);
 const encodeDesktopSettingsJson = Schema.encodeEffect(DesktopSettingsJson);
 const decodeDesktopWindowBounds = Schema.decodeUnknownOption(DesktopWindowBoundsSchema);
+const decodeRoomsWindowBounds = Schema.decodeUnknownOption(RoomsWindowBoundsSchema);
 const desktopWindowBoundsEquivalence = Schema.toEquivalence(DesktopWindowBoundsSchema);
 
 const settingsChange = (settings: DesktopSettings, changed: boolean): DesktopSettingsChange => ({
@@ -159,6 +183,13 @@ export class DesktopAppSettings extends Context.Service<
     readonly setMainWindowBounds: (
       bounds: DesktopWindowBounds,
       isMaximized: boolean,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setRoomsWindowBounds: (
+      bounds: DesktopWindowBounds,
+      isMaximized: boolean,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setRoomsWindowAlwaysOnTop: (
+      alwaysOnTop: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setServerExposureMode: (
       mode: DesktopServerExposureMode,
@@ -208,12 +239,17 @@ export function normalizeMainWindowBounds(value: unknown): DesktopWindowBounds |
   return Option.getOrNull(decodeDesktopWindowBounds(value));
 }
 
+export function normalizeRoomsWindowBounds(value: unknown): DesktopWindowBounds | null {
+  return Option.getOrNull(decodeRoomsWindowBounds(value));
+}
+
 function normalizeDesktopSettingsDocument(
   parsed: DesktopSettingsDocument,
   appVersion: string,
 ): DesktopSettings {
   const defaultSettings = resolveDefaultDesktopSettings(appVersion);
   const mainWindowBounds = normalizeMainWindowBounds(parsed.mainWindowBounds);
+  const roomsWindowBounds = normalizeRoomsWindowBounds(parsed.roomsWindowBounds);
   const parsedUpdateChannel = Option.fromNullishOr(parsed.updateChannel);
   const isLegacySettings = parsed.updateChannelConfiguredByUser === undefined;
   const updateChannelConfiguredByUser =
@@ -229,6 +265,9 @@ function normalizeDesktopSettingsDocument(
     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
     mainWindowBounds,
     mainWindowMaximized: mainWindowBounds !== null && parsed.mainWindowMaximized === true,
+    roomsWindowBounds,
+    roomsWindowMaximized: roomsWindowBounds !== null && parsed.roomsWindowMaximized === true,
+    roomsWindowAlwaysOnTop: parsed.roomsWindowAlwaysOnTop === true,
     serverExposureMode:
       parsed.serverExposureMode === "network-accessible" ? "network-accessible" : "local-only",
     tailscaleServeEnabled: parsed.tailscaleServeEnabled === true,
@@ -261,6 +300,15 @@ function toDesktopSettingsDocument(
   }
   if (settings.mainWindowMaximized) {
     document.mainWindowMaximized = true;
+  }
+  if (settings.roomsWindowBounds !== null) {
+    document.roomsWindowBounds = settings.roomsWindowBounds;
+  }
+  if (settings.roomsWindowMaximized) {
+    document.roomsWindowMaximized = true;
+  }
+  if (settings.roomsWindowAlwaysOnTop !== defaults.roomsWindowAlwaysOnTop) {
+    document.roomsWindowAlwaysOnTop = settings.roomsWindowAlwaysOnTop;
   }
   if (settings.serverExposureMode !== defaults.serverExposureMode) {
     document.serverExposureMode = settings.serverExposureMode;
@@ -315,6 +363,38 @@ function setMainWindowBounds(
         ...settings,
         mainWindowBounds: bounds,
         mainWindowMaximized: isMaximized,
+      };
+}
+
+function setRoomsWindowBounds(
+  settings: DesktopSettings,
+  bounds: DesktopWindowBounds,
+  isMaximized: boolean,
+): DesktopSettings {
+  const normalized = normalizeRoomsWindowBounds(bounds);
+  if (normalized === null) {
+    return settings;
+  }
+  return settings.roomsWindowBounds !== null &&
+    desktopWindowBoundsEquivalence(settings.roomsWindowBounds, normalized) &&
+    settings.roomsWindowMaximized === isMaximized
+    ? settings
+    : {
+        ...settings,
+        roomsWindowBounds: normalized,
+        roomsWindowMaximized: isMaximized,
+      };
+}
+
+function setRoomsWindowAlwaysOnTop(
+  settings: DesktopSettings,
+  alwaysOnTop: boolean,
+): DesktopSettings {
+  return settings.roomsWindowAlwaysOnTop === alwaysOnTop
+    ? settings
+    : {
+        ...settings,
+        roomsWindowAlwaysOnTop: alwaysOnTop,
       };
 }
 
@@ -562,6 +642,26 @@ export const make = Effect.gen(function* () {
         return yield* persist((settings) => setMainWindowBounds(settings, bounds, isMaximized));
       },
     ),
+    setRoomsWindowBounds: Effect.fn("desktop.settings.setRoomsWindowBounds")(
+      function* (bounds, isMaximized) {
+        yield* Effect.annotateCurrentSpan({
+          x: bounds.x,
+          y: bounds.y,
+          width: bounds.width,
+          height: bounds.height,
+          isMaximized,
+        });
+
+        return yield* persist((settings) => setRoomsWindowBounds(settings, bounds, isMaximized));
+      },
+    ),
+    setRoomsWindowAlwaysOnTop: Effect.fn("desktop.settings.setRoomsWindowAlwaysOnTop")(
+      function* (alwaysOnTop) {
+        yield* Effect.annotateCurrentSpan({ alwaysOnTop });
+
+        return yield* persist((settings) => setRoomsWindowAlwaysOnTop(settings, alwaysOnTop));
+      },
+    ),
     setServerExposureMode: Effect.fn("desktop.settings.setServerExposureMode")(function* (mode) {
       yield* Effect.annotateCurrentSpan({ mode });
 
@@ -633,6 +733,16 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
         setMainWindowBounds: Effect.fn("DesktopAppSettings.setMainWindowBounds")(
           function (bounds, isMaximized) {
             return update((settings) => setMainWindowBounds(settings, bounds, isMaximized));
+          },
+        ),
+        setRoomsWindowBounds: Effect.fn("DesktopAppSettings.setRoomsWindowBounds")(
+          function (bounds, isMaximized) {
+            return update((settings) => setRoomsWindowBounds(settings, bounds, isMaximized));
+          },
+        ),
+        setRoomsWindowAlwaysOnTop: Effect.fn("DesktopAppSettings.setRoomsWindowAlwaysOnTop")(
+          function (alwaysOnTop) {
+            return update((settings) => setRoomsWindowAlwaysOnTop(settings, alwaysOnTop));
           },
         ),
         setServerExposureMode: Effect.fn("DesktopAppSettings.setServerExposureMode")(

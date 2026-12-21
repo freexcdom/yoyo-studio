@@ -25,6 +25,8 @@ import {
   CommandShortcut,
 } from "./ui/command";
 import { getVirtualizedScrollFadeClassName } from "./ui/scroll-area";
+import { ProjectArchiveButton } from "./ProjectArchiveButton";
+import { ProjectRowActions } from "./ProjectComboboxRow";
 import { ProjectPinButton } from "./ProjectPinButton";
 import { SearchMatchHintLine, ThreadSearchMatchExcerpt } from "./ThreadSearchMatch";
 
@@ -298,12 +300,26 @@ function CommandPaletteResultRow(props: {
         </span>
       )}
       {props.item.titleTrailingContent}
-      {props.item.kind === "action" && props.item.pin ? (
-        <ProjectPinButton
-          name={props.item.pin.name}
-          pinned={props.item.pin.pinned}
-          onToggle={props.item.pin.toggle}
-          shortcutLabel={shortcutLabelForCommand(props.keybindings, "thread.pin")}
+      {props.item.kind === "action" && (props.item.archive || props.item.pin) ? (
+        <ProjectRowActions
+          archive={
+            props.item.archive ? (
+              <ProjectArchiveButton
+                name={props.item.archive.name}
+                onArchive={props.item.archive.run}
+              />
+            ) : null
+          }
+          pin={
+            props.item.pin ? (
+              <ProjectPinButton
+                name={props.item.pin.name}
+                pinned={props.item.pin.pinned}
+                onToggle={props.item.pin.toggle}
+                shortcutLabel={shortcutLabelForCommand(props.keybindings, "thread.pin")}
+              />
+            ) : null
+          }
         />
       ) : null}
       {props.item.timestamp ? (

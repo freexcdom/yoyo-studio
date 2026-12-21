@@ -1,0 +1,522 @@
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+
+import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
+import {
+  deriveProjectRailStatuses,
+  orderProjectRailGroups,
+  resolveProjectRailShortcutAction,
+} from "./sidebarProjectRail.logic";
+
+const ENV = EnvironmentId.make("env-1");
+
+function makeGroup(projectId: string, displayName: string, pinned = false): SidebarProjectSnapshot {
+  const id = ProjectId.make(projectId);
+  return {
+    projectKey: `${ENV}:${id}`,
+    environmentId: ENV,
+    id,
+    displayName,
+    title: displayName,
+    workspaceRoot: `/repo/${projectId}`,
+    faviconPath: null,
+    projectIcon: null,
+    pinned,
+    archived: false,
+    memberProjectRefs: [{ environmentId: ENV, projectId: id }],
+    memberProjects: [],
+  } as unknown as SidebarProjectSnapshot;
+}
+
+function makeThread(
+  id: string,
+  projectId: string,
+  overrides: Partial<EnvironmentThreadShell> = {},
+): EnvironmentThreadShell {
+  return {
+    environmentId: ENV,
+    id: ThreadId.make(id),
+    projectId: ProjectId.make(projectId),
+    title: id,
+    lineage: {
+      rootThreadId: ThreadId.make(id),
+      parentThreadId: null,
+      relationshipToParent: null,
+    },
+    delegatedFrom: null,
+    workflowRun: null,
+    deletedAt: null,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    pendingSubagentRequest: null,
+    hasActionableProposedPlan: false,
+    limitRecovery: null,
+    runtime: { status: "idle", activeRunId: null, activityStartedAt: null },
+    latestRun: null,
+    lastVisitedAt: null,
+    ...overrides,
+  } as unknown as EnvironmentThreadShell;
+}
+
+describe("sidebarProjectRail.logic", () => {
+  it("orders pinned projects ahead of unpinned projects while preserving relative order", () => {
+    const a = makeGroup("a", "Alpha", false);
+    const b = makeGroup("b", "Beta", true);
+    const c = makeGroup("c", "Gamma", false);
+    const d = makeGroup("d", "Delta", true);
+    const res = orderProjectRailGroups([a, b, c, d]);
+    expect(res.pinned.map((g) => g.displayName)).toEqual(["Beta", "Delta"]);
+    expect(res.others.map((g) => g.displayName)).toEqual(["Alpha", "Gamma"]);
+    expect(res.ordered.map((g) => g.displayName)).toEqual(["Beta", "Delta", "Alpha", "Gamma"]);
+  });
+
+  it("aggregates attention > failed > unread > working per project and ignores settled/subagent threads", () => {
+    const fang = makeGroup("fang", "Workspace Alpha", true);
+    const yoyo = makeGroup("yoyo", "Yoyo Studio", true);
+    const oa = makeGroup("oa", "Demo OA", false);
+
+    const runningRuntime = {
+      status: "running",
+      activeRunId: null,
+      activityStartedAt: null,
+    } as unknown as EnvironmentThreadShell["runtime"];
+    const threads: EnvironmentThreadShell[] = [
+      makeThread("t-approval", "fang", { hasPendingApprovals: true }),
+      makeThread("t-running", "fang", { runtime: runningRuntime }),
+      makeThread("t-settled", "fang", {
+        settledOverride: "settled",
+        settledAt: "2026-11-24T00:00:00.000Z",
+        hasPendingApprovals: true,
+      }),
+      makeThread("t-subagent", "oa", {
+        lineage: {
+          rootThreadId: ThreadId.make("t-running"),
+          parentThreadId: ThreadId.make("t-running"),
+          relationshipToParent: "subagent",
+        },
+        hasPendingApprovals: true,
+      }),
+      makeThread("t-yoyo-run", "yoyo", { runtime: runningRuntime }),
+    ];
+
+    const result = deriveProjectRailStatuses({
+      scopeGroups: [fang, yoyo, oa],
+      threads,
+      localLastVisitedAtById: {},
+      delegatedUnderParent: new Set(),
+    });
+
+    expect(result.byScopeKey.get(fang.projectKey)).toMatchObject({
+      dot: "attention",
+      attentionCount: 1,
+      runningCount: 1,
+      activeCount: 2,
+    });
+    expect(result.byScopeKey.get(yoyo.projectKey)).toMatchObject({
+      dot: "working",
+      runningCount: 1,
+      activeCount: 1,
+    });
+    expect(result.byScopeKey.get(oa.projectKey)).toMatchObject({
+      dot: null,
+      activeCount: 0,
+    });
+    expect(result.all).toMatchObject({
+      dot: "attention",
+      attentionCount: 1,
+      runningCount: 2,
+      activeCount: 3,
+    });
+  });
+
+  it("excludes non-failed agent-triggered completions from unread badges when muted while keeping failures and user completions", () => {
+    const yoyo = makeGroup("yoyo", "Yoyo Studio", true);
+    const fang = makeGroup("fang", "Workspace Alpha", false);
+
+    const botCompleted = makeThread("t-bot-done", "yoyo", {
+      runtime: {
+        status: "completed",
+        activeRunId: null,
+        activityStartedAt: null,
+      } as unknown as EnvironmentThreadShell["runtime"],
+      latestRun: {
+        runId: "run-1",
+        status: "completed",
+        requestedAt: null,
+        startedAt: null,
+        completedAt: "2026-11-25T10:05:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+      lastVisitedAt: "2026-11-25T10:00:00.000Z",
+      latestRunAgentTriggered: true,
+    });
+    const botFailed = makeThread("t-bot-failed", "fang", {
+      runtime: {
+        status: "failed",
+        activeRunId: null,
+        activityStartedAt: null,
+      } as unknown as EnvironmentThreadShell["runtime"],
+      latestRun: {
+        runId: "run-2",
+        status: "failed",
+        requestedAt: null,
+        startedAt: null,
+        completedAt: "2026-11-25T10:05:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+      lastVisitedAt: "2026-11-25T10:00:00.000Z",
+      latestRunAgentTriggered: true,
+    });
+
+    const muted = deriveProjectRailStatuses({
+      scopeGroups: [yoyo, fang],
+      threads: [botCompleted, botFailed],
+      localLastVisitedAtById: {},
+      delegatedUnderParent: new Set(),
+      muteAgentTriggeredCompletions: true,
+    });
+    expect(muted.byScopeKey.get(yoyo.projectKey)).toMatchObject({
+      dot: null,
+      unreadCount: 0,
+      activeCount: 1,
+    });
+    expect(muted.byScopeKey.get(fang.projectKey)).toMatchObject({
+      dot: "failed",
+      failedCount: 1,
+      unreadCount: 0,
+    });
+    expect(muted.all).toMatchObject({
+      dot: "failed",
+      failedCount: 1,
+      unreadCount: 0,
+    });
+
+    const unmuted = deriveProjectRailStatuses({
+      scopeGroups: [yoyo, fang],
+      threads: [botCompleted, botFailed],
+      localLastVisitedAtById: {},
+      delegatedUnderParent: new Set(),
+      muteAgentTriggeredCompletions: false,
+    });
+    expect(unmuted.byScopeKey.get(yoyo.projectKey)).toMatchObject({
+      dot: "unread",
+      unreadCount: 1,
+    });
+  });
+
+  it("resolves Alt+0 and Alt+1..9 shortcuts only when unblocked with exact Alt modifier", () => {
+    const keys = ["p1", "p2", "p3"];
+    const base = {
+      altKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      isComposing: false,
+    };
+
+    expect(
+      resolveProjectRailShortcutAction({ ...base, code: "Digit0", key: "0" }, keys, false),
+    ).toEqual({ kind: "all" });
+    expect(
+      resolveProjectRailShortcutAction({ ...base, code: "Digit2", key: "2" }, keys, false),
+    ).toEqual({ kind: "project", scopeKey: "p2" });
+    expect(
+      resolveProjectRailShortcutAction({ ...base, code: "Digit9", key: "9" }, keys, false),
+    ).toBeNull();
+    // Alt+G is handled globally by GlobalSummonCoordinator so it works regardless of rail visibility or input focus.
+    expect(
+      resolveProjectRailShortcutAction({ ...base, code: "KeyG", key: "g" }, keys, false),
+    ).toBeNull();
+    // Blocked when editing input or when extra modifiers are held.
+    expect(
+      resolveProjectRailShortcutAction({ ...base, code: "Digit1", key: "1" }, keys, true),
+    ).toBeNull();
+    expect(
+      resolveProjectRailShortcutAction(
+        { ...base, ctrlKey: true, code: "Digit1", key: "1" },
+        keys,
+        false,
+      ),
+    ).toBeNull();
+  });
+
+  it("counts waiting subagent, background_task, awaited command, and blockedOnThreadWait threads as working while excluding daemon/idle/settled/failed/attention/plan-ready threads", () => {
+    const media = makeGroup("media", "图文项目", true);
+    const core = makeGroup("core", "核心项目", true);
+    const daemon = makeGroup("daemon", "后台服务", false);
+    const guard = makeGroup("guard", "边界项目", false);
+
+    const idleRuntime = {
+      status: "idle",
+      activeRunId: null,
+      activityStartedAt: null,
+    } as unknown as EnvironmentThreadShell["runtime"];
+    const runningRuntime = {
+      status: "running",
+      activeRunId: "run-active",
+      activityStartedAt: "2026-12-12T10:00:00.000Z",
+    } as unknown as EnvironmentThreadShell["runtime"];
+    const completedRuntime = {
+      status: "completed",
+      activeRunId: null,
+      activityStartedAt: null,
+    } as unknown as EnvironmentThreadShell["runtime"];
+    const failedRuntime = {
+      status: "failed",
+      activeRunId: null,
+      activityStartedAt: null,
+    } as unknown as EnvironmentThreadShell["runtime"];
+
+    const subagentWaiting = makeThread("t-media-pm", "media", {
+      runtime: idleRuntime,
+      latestRun: {
+        runId: "run-media",
+        status: "completed",
+        requestedAt: "2026-12-12T10:00:00.000Z",
+        startedAt: "2026-12-12T10:00:01.000Z",
+        completedAt: "2026-12-12T10:01:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+      lastVisitedAt: "2026-12-12T10:00:30.000Z",
+      pendingBackgroundTasks: [
+        {
+          kind: "subagent",
+          taskId: "sub-1",
+          label: "Child researcher",
+          startedAt: "2026-12-12T10:00:10.000Z",
+        },
+      ] as unknown as EnvironmentThreadShell["pendingBackgroundTasks"],
+    });
+
+    const bgTaskWaiting = makeThread("t-core-bg", "core", {
+      runtime: idleRuntime,
+      pendingBackgroundTasks: [
+        {
+          kind: "background_task",
+          taskId: "bg-1",
+          label: "Async export",
+          startedAt: "2026-12-12T10:00:10.000Z",
+        },
+      ] as unknown as EnvironmentThreadShell["pendingBackgroundTasks"],
+    });
+
+    const awaitedCmdWaiting = makeThread("t-core-cmd", "core", {
+      runtime: completedRuntime,
+      latestRun: {
+        runId: "run-cmd",
+        status: "completed",
+        requestedAt: "2026-12-12T10:00:00.000Z",
+        startedAt: "2026-12-12T10:00:01.000Z",
+        completedAt: "2026-12-12T10:01:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+      lastVisitedAt: "2026-12-12T10:00:30.000Z",
+      pendingBackgroundTasks: [
+        {
+          kind: "command",
+          taskId: "cmd-1",
+          label: "Integration tests",
+          awaited: true,
+          startedAt: "2026-12-12T10:00:10.000Z",
+        },
+      ] as unknown as EnvironmentThreadShell["pendingBackgroundTasks"],
+    });
+
+    const threadWaitBlocked = makeThread("t-core-wait", "core", {
+      runtime: runningRuntime,
+      blockedOnThreadWait: true,
+    });
+
+    // Must NOT count as working: daemon-only command/monitor, plain idle, settled, failed, attention, plan-ready.
+    const daemonOnly = makeThread("t-daemon-cmd", "daemon", {
+      runtime: completedRuntime,
+      pendingBackgroundTasks: [
+        {
+          kind: "command",
+          taskId: "dev-server",
+          label: "Dev server",
+          awaited: false,
+          startedAt: "2026-12-12T10:00:10.000Z",
+        },
+        {
+          kind: "monitor",
+          taskId: "mon-1",
+          label: "Log watcher",
+          awaited: false,
+          startedAt: "2026-12-12T10:00:10.000Z",
+        },
+      ] as unknown as EnvironmentThreadShell["pendingBackgroundTasks"],
+    });
+    const plainIdle = makeThread("t-daemon-idle", "daemon", {
+      runtime: idleRuntime,
+    });
+    const settledWithSubagent = makeThread("t-daemon-settled", "daemon", {
+      settledAt: "2026-12-12T10:05:00.000Z",
+      runtime: idleRuntime,
+      pendingBackgroundTasks: [
+        {
+          kind: "subagent",
+          taskId: "sub-settled",
+          label: "Settled child",
+          startedAt: "2026-12-12T10:00:10.000Z",
+        },
+      ] as unknown as EnvironmentThreadShell["pendingBackgroundTasks"],
+    });
+    const unseenFailedWithSubagent = makeThread("t-guard-failed", "guard", {
+      runtime: failedRuntime,
+      latestRun: {
+        runId: "run-fail",
+        status: "failed",
+        requestedAt: "2026-12-12T10:00:00.000Z",
+        startedAt: "2026-12-12T10:00:01.000Z",
+        completedAt: "2026-12-12T10:01:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+      lastVisitedAt: "2026-12-12T10:00:00.000Z",
+      pendingBackgroundTasks: [
+        {
+          kind: "subagent",
+          taskId: "sub-fail",
+          label: "Child on failed",
+          startedAt: "2026-12-12T10:00:10.000Z",
+        },
+      ] as unknown as EnvironmentThreadShell["pendingBackgroundTasks"],
+    });
+    const seenFailedWithSubagent = makeThread("t-guard-seen-fail", "guard", {
+      runtime: idleRuntime,
+      latestRun: {
+        runId: "run-fail-2",
+        status: "failed",
+        requestedAt: "2026-12-12T10:00:00.000Z",
+        startedAt: "2026-12-12T10:00:01.000Z",
+        completedAt: "2026-12-12T10:01:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+      lastVisitedAt: "2026-12-12T10:02:00.000Z",
+      pendingBackgroundTasks: [
+        {
+          kind: "subagent",
+          taskId: "sub-fail-2",
+          label: "Child on seen failed",
+          startedAt: "2026-12-12T10:00:10.000Z",
+        },
+      ] as unknown as EnvironmentThreadShell["pendingBackgroundTasks"],
+    });
+    const approvalWithSubagent = makeThread("t-guard-approval", "guard", {
+      hasPendingApprovals: true,
+      runtime: idleRuntime,
+      pendingBackgroundTasks: [
+        {
+          kind: "subagent",
+          taskId: "sub-approval",
+          label: "Child on approval",
+          startedAt: "2026-12-12T10:00:10.000Z",
+        },
+      ] as unknown as EnvironmentThreadShell["pendingBackgroundTasks"],
+    });
+    const planReadyWithSubagent = makeThread("t-daemon-plan", "daemon", {
+      interactionMode: "plan",
+      hasActionableProposedPlan: true,
+      runtime: idleRuntime,
+      latestRun: {
+        runId: "run-plan",
+        status: "completed",
+        requestedAt: "2026-12-12T10:00:00.000Z",
+        startedAt: "2026-12-12T10:00:01.000Z",
+        completedAt: "2026-12-12T10:01:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+      pendingBackgroundTasks: [
+        {
+          kind: "subagent",
+          taskId: "sub-plan",
+          label: "Child on plan ready",
+          startedAt: "2026-12-12T10:00:10.000Z",
+        },
+      ] as unknown as EnvironmentThreadShell["pendingBackgroundTasks"],
+    });
+
+    const res = deriveProjectRailStatuses({
+      scopeGroups: [media, core, daemon, guard],
+      threads: [
+        subagentWaiting,
+        bgTaskWaiting,
+        awaitedCmdWaiting,
+        threadWaitBlocked,
+        daemonOnly,
+        plainIdle,
+        settledWithSubagent,
+        unseenFailedWithSubagent,
+        seenFailedWithSubagent,
+        approvalWithSubagent,
+        planReadyWithSubagent,
+      ],
+      localLastVisitedAtById: {},
+      delegatedUnderParent: new Set(),
+    });
+
+    expect(res.byScopeKey.get(media.projectKey)).toMatchObject({
+      dot: "working",
+      runningCount: 1,
+      unreadCount: 0,
+      activeCount: 1,
+    });
+    expect(res.byScopeKey.get(core.projectKey)).toMatchObject({
+      dot: "working",
+      runningCount: 3,
+      unreadCount: 0,
+      activeCount: 3,
+    });
+    expect(res.byScopeKey.get(daemon.projectKey)).toMatchObject({
+      dot: null,
+      runningCount: 0,
+      activeCount: 3,
+    });
+    expect(res.byScopeKey.get(guard.projectKey)).toMatchObject({
+      dot: "attention",
+      attentionCount: 1,
+      failedCount: 1,
+      runningCount: 0,
+      activeCount: 3,
+    });
+    expect(res.all).toMatchObject({
+      dot: "attention",
+      attentionCount: 1,
+      failedCount: 1,
+      runningCount: 4,
+      unreadCount: 0,
+      activeCount: 10,
+    });
+
+    // Reverse state: clearing pendingBackgroundTasks immediately clears the working dot & count.
+    const clearedMedia = makeThread("t-media-pm", "media", {
+      runtime: completedRuntime,
+      latestRun: subagentWaiting.latestRun,
+      lastVisitedAt: "2026-12-12T10:05:00.000Z",
+      pendingBackgroundTasks: [],
+    });
+    const afterClear = deriveProjectRailStatuses({
+      scopeGroups: [media],
+      threads: [clearedMedia],
+      localLastVisitedAtById: {},
+      delegatedUnderParent: new Set(),
+    });
+    expect(afterClear.byScopeKey.get(media.projectKey)).toMatchObject({
+      dot: null,
+      runningCount: 0,
+      unreadCount: 0,
+      activeCount: 1,
+    });
+    expect(afterClear.all).toMatchObject({
+      dot: null,
+      runningCount: 0,
+      unreadCount: 0,
+      activeCount: 1,
+    });
+  });
+});

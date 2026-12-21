@@ -240,11 +240,10 @@ export function attachmentsToReleaseOnUploadCapabilityLoss(
 }
 
 function isOnlyFileNames(text: string, files: ReadonlyArray<File>): boolean {
+  const lines = text.split(/\r?\n/).filter((line) => line.length > 0);
+  if (lines.length === 0) return false;
   const names = new Set(files.map((file) => file.name));
-  return text
-    .split(/\r?\n/)
-    .filter((line) => line.length > 0)
-    .every((line) => names.has(line));
+  return lines.every((line) => names.has(line));
 }
 
 /**
@@ -261,6 +260,24 @@ export function clipboardHtmlImageContent(html: string): "only-image" | "image-a
 function isPastedImageFile(file: File): boolean {
   const classification = classifyComposerAttachmentFile(file);
   return classification === "image" || classification === "unsupported-image";
+}
+
+/**
+ * macOS Universal Clipboard fetches a photo from the phone on demand, so a first paste can offer
+ * only an image Chromium cannot read yet: an item with no file, or an empty file.
+ */
+export function clipboardImageNotReady(input: {
+  readonly types: ReadonlyArray<string>;
+  readonly files: ReadonlyArray<File>;
+  readonly folders: ReadonlyArray<File>;
+  readonly unreadyImages: number;
+}): boolean {
+  // Text, HTML and links beside the image paste as usual.
+  if (input.types.some((type) => type !== "Files") || input.folders.length > 0) return false;
+  if (input.files.length === 0) return input.unreadyImages > 0;
+  return input.files.every(
+    (file) => file.size === 0 && classifyComposerAttachmentFile(file) === "image",
+  );
 }
 
 /** The images of a message copied with its text: they attach while the text pastes as text. */
@@ -298,6 +315,6 @@ export function shouldHandleComposerAttachmentPaste(input: {
   // Rich text sources (Word, Pages) add a picture of the text. Copy Image adds the image URL as
   // text beside an <img>, and a Finder copy adds the file names.
   return (
-    hasImage && (input.htmlIsOnlyImage === true || isOnlyFileNames(input.plainText, input.files))
+    isOnlyFileNames(input.plainText, input.files) || (hasImage && input.htmlIsOnlyImage === true)
   );
 }

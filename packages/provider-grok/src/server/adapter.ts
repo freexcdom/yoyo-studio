@@ -449,6 +449,7 @@ export function makeGrokAcpAdapterFlavor(
     isProviderWakeNotification: isXAiTaskCompletedWakeNotification,
     deferFinalizeForBackgroundWork: true,
     enablePostSettleContinuation: true,
+    supportsComputeModeInstructions: false,
     ...(options.assertComplete === undefined ? {} : { assertComplete: options.assertComplete }),
   };
 }

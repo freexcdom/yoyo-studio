@@ -13,6 +13,7 @@ import {
   type ClaudeSettings,
   type CodexSettings,
   ProviderDriverKind,
+  type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
   type ResolvedProviderInstanceEnvironment,
   ProviderInstanceId,
@@ -35,8 +36,10 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import { ChildProcessSpawner } from "effect/process";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
@@ -46,7 +49,15 @@ import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ResetCreditCoordinator from "./resetCreditCoordinator.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import { makeProviderInstanceRegistry } from "./ProviderInstanceRegistry.ts";
+import * as ProviderInstanceRegistryHydration from "./ProviderInstanceRegistryHydration.ts";
+import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
+import * as ProviderRegistry from "./ProviderRegistry.ts";
+import {
+  readProviderStatusCacheEntry,
+  resolveProviderStatusCachePath,
+} from "./providerStatusCache.ts";
 import { ProviderDriverError } from "./Errors.ts";
 import * as ProviderInstallationGate from "./ProviderInstallationGate.ts";
 import * as ProviderOrchestrationAdapterInfrastructure from "./ProviderOrchestrationAdapterInfrastructure.ts";
@@ -54,7 +65,18 @@ import * as PortScanner from "../preview/PortScanner.ts";
 import * as ProviderHostLive from "./ProviderHostLive.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
-import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import {
+  copySnapshotProvenance,
+  readSnapshotRetentionKey,
+  tagSnapshotRetentionKey,
+  type AnyProviderDriver,
+  type ProviderInstance,
+} from "@t3tools/provider-core/server/driver";
+import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import * as Stream from "effect/Stream";
+import { DEFAULT_SERVER_SETTINGS, type ServerProvider } from "@t3tools/contracts";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 
 vi.mock("@anthropic-ai/claude-agent-sdk", { spy: true });
 
@@ -170,53 +192,51 @@ const makeTildeProviderFixtures = Effect.fn(
   };
 });
 
-describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
-  const layerBaseDeps = ServerConfig.layerTest(process.cwd(), {
-    prefix: "provider-instance-registry-test",
-  }).pipe(
-    Layer.provideMerge(
-      Layer.mock(CodexManagedTokenBroker.CodexManagedTokenBroker)({
-        endpoint: Effect.succeed("unused-private-pipe"),
-      }),
+const layerBaseDeps = ServerConfig.layerTest(process.cwd(), {
+  prefix: "provider-instance-registry-test",
+}).pipe(
+  Layer.provideMerge(
+    Layer.mock(CodexManagedTokenBroker.CodexManagedTokenBroker)({
+      endpoint: Effect.succeed("unused-private-pipe"),
+    }),
+  ),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provideMerge(
+    Layer.mock(CodexInstallation.CodexInstallation)({
+      managedDirectory: "unused-managed-installation",
+    }),
+  ),
+  Layer.provideMerge(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
+  Layer.provideMerge(Layer.mock(SecretResolver.SecretResolver)({})),
+  Layer.provideMerge(
+    Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+      getEnvironmentId: Effect.succeed(EnvironmentId.make("00000000-0000-4000-8000-000000000001")),
+    }),
+  ),
+  Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
+  Layer.provideMerge(ServerSettings.layerTest()),
+  Layer.provideMerge(layerTestHttpClient),
+  Layer.provideMerge(ServerSettings.layerTest()),
+  Layer.provideMerge(
+    Layer.succeed(
+      ProviderEventLoggers.ProviderEventLoggers,
+      ProviderEventLoggers.NoOpProviderEventLoggers,
     ),
-    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-    Layer.provideMerge(
-      Layer.mock(CodexInstallation.CodexInstallation)({
-        managedDirectory: "unused-managed-installation",
-      }),
-    ),
-    Layer.provideMerge(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
-    Layer.provideMerge(Layer.mock(SecretResolver.SecretResolver)({})),
-    Layer.provideMerge(
-      Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
-        getEnvironmentId: Effect.succeed(
-          EnvironmentId.make("00000000-0000-4000-8000-000000000001"),
-        ),
-      }),
-    ),
-    Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
-    Layer.provideMerge(ServerSettings.layerTest()),
-    Layer.provideMerge(layerTestHttpClient),
-    Layer.provideMerge(ServerSettings.layerTest()),
-    Layer.provideMerge(
-      Layer.succeed(
-        ProviderEventLoggers.ProviderEventLoggers,
-        ProviderEventLoggers.NoOpProviderEventLoggers,
-      ),
-    ),
-    Layer.provideMerge(ProviderLatestVersions.layer),
-    Layer.provideMerge(McpProviderSessions.layer),
-    Layer.provideMerge(ProviderInstallationGate.layer),
-    Layer.provideMerge(ModelManifest.layerTest),
-    Layer.provideMerge(ResetCreditCoordinator.layerTest),
-  );
-  const layerBase = ProviderHostLive.layer.pipe(Layer.provideMerge(layerBaseDeps));
-  const layerTest = ProviderOrchestrationAdapterInfrastructure.layer.pipe(
-    Layer.provide(SqlitePersistence.layerMemory),
-    Layer.provideMerge(PortScanner.layerTest),
-    Layer.provideMerge(layerBase),
-  );
+  ),
+  Layer.provideMerge(ProviderLatestVersions.layer),
+  Layer.provideMerge(McpProviderSessions.layer),
+  Layer.provideMerge(ProviderInstallationGate.layer),
+  Layer.provideMerge(ModelManifest.layerTest),
+  Layer.provideMerge(ResetCreditCoordinator.layerTest),
+);
+const layerBase = ProviderHostLive.layer.pipe(Layer.provideMerge(layerBaseDeps));
+const layerTest = ProviderOrchestrationAdapterInfrastructure.layer.pipe(
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provideMerge(PortScanner.layerTest),
+  Layer.provideMerge(layerBase),
+);
 
+describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
   it.effect.each(["replacement", "removal", "creation failure"] as const)(
     "detaches retired provider scopes after repeated %s",
     (scenario) =>
@@ -653,6 +673,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
           [claudeId]: {
             driver: ProviderDriverKind.make("claudeAgent"),
             enabled: true,
+            usageAccess: "allowed",
             config: makeClaudeConfig({
               enabled: true,
               binaryPath: fixtures.claudeBinaryPath,
@@ -733,12 +754,16 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  const redeemClaudeReset = (claim: { result: string; usageFailsAfterClaim: boolean }) =>
+  const makeClaudeResetRegistry = (
+    claim: { result: string; usageFailsAfterClaim: boolean },
+    usageAccess: "allowed" | undefined,
+  ) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const fixtures = yield* makeTildeProviderFixtures();
       const marker = path.join(fixtures.claudeHomePath, "redeemed");
+      let usageReads = 0;
       yield* fs.writeFileString(
         path.join(fixtures.claudeHomePath, ".credentials.json"),
         '{"claudeAiOauth":{"accessToken":"fake-token"}}',
@@ -750,6 +775,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       const client = HttpClient.make((request) =>
         Effect.gen(function* () {
           if (request.url.endsWith("/api/oauth/usage")) {
+            usageReads += 1;
             return HttpClientResponse.fromWeb(
               request,
               Response.json({
@@ -769,26 +795,32 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         }),
       );
       const instanceId = ProviderInstanceId.make("claude_reset");
-      const { registry } = yield* makeProviderInstanceRegistry({
+      const entry: ProviderInstanceConfig = {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        ...(usageAccess === undefined ? {} : { usageAccess }),
+        environment: [
+          { name: "T3_CLAUDE_RESET_MARKER", value: marker, sensitive: false },
+          ...(claim.usageFailsAfterClaim
+            ? [{ name: "T3_CLAUDE_USAGE_FAILS_AFTER_CLAIM", value: "1", sensitive: false }]
+            : []),
+        ],
+        config: makeClaudeConfig({
+          enabled: true,
+          binaryPath: fixtures.claudeBinaryPath,
+          homePath: fixtures.claudeHomePath,
+        }),
+      };
+      const { registry, mutator } = yield* makeProviderInstanceRegistry({
         drivers: [ClaudeDriver],
-        configMap: {
-          [instanceId]: {
-            driver: ProviderDriverKind.make("claudeAgent"),
-            enabled: true,
-            environment: [
-              { name: "T3_CLAUDE_RESET_MARKER", value: marker, sensitive: false },
-              ...(claim.usageFailsAfterClaim
-                ? [{ name: "T3_CLAUDE_USAGE_FAILS_AFTER_CLAIM", value: "1", sensitive: false }]
-                : []),
-            ],
-            config: makeClaudeConfig({
-              enabled: true,
-              binaryPath: fixtures.claudeBinaryPath,
-              homePath: fixtures.claudeHomePath,
-            }),
-          },
-        },
+        configMap: { [instanceId]: entry },
       }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      return { registry, mutator, instanceId, entry, usageReads: () => usageReads };
+    });
+
+  const redeemClaudeReset = (claim: { result: string; usageFailsAfterClaim: boolean }) =>
+    Effect.gen(function* () {
+      const { registry, instanceId } = yield* makeClaudeResetRegistry(claim, "allowed");
       const instance = yield* registry.getInstance(instanceId);
       expect(instance).toBeDefined();
       const before = yield* instance!.snapshot.refresh;
@@ -801,6 +833,37 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       Effect.provideService(HostProcess.Platform, "linux"),
       Effect.provide(layerTest),
     );
+
+  it.live.skipIf(windowsHost)(
+    "reads Claude's sign-in for its organization and reset credits only once usage access is allowed",
+    () =>
+      Effect.gen(function* () {
+        const { registry, mutator, instanceId, entry, usageReads } = yield* makeClaudeResetRegistry(
+          { result: "reset", usageFailsAfterClaim: false },
+          undefined,
+        );
+        const instance = yield* registry.getInstance(instanceId);
+        const before = yield* instance!.snapshot.refresh;
+        expect(before.usageLimits?.windows[0]?.usedPercent).toBe(100);
+        expect(before.usageLimits?.resetCredits).toBeUndefined();
+        expect(before.auth.workspaceId).toBeUndefined();
+        expect(usageReads()).toBe(0);
+
+        // The limits-only refresh waits for usage access too.
+        yield* instance!.snapshot.refreshUsage!();
+        const limitsOnly = yield* instance!.snapshot.getSnapshot;
+        expect(limitsOnly.usageLimits?.resetCredits).toBeUndefined();
+        expect(limitsOnly.auth.workspaceId).toBeUndefined();
+        expect(usageReads()).toBe(0);
+
+        yield* mutator.reconcile({ [instanceId]: { ...entry, usageAccess: "allowed" } });
+        // Granting access keeps the running instance, so its sessions survive.
+        expect(yield* registry.getInstance(instanceId)).toBe(instance);
+        const after = yield* instance!.snapshot.refresh;
+        expect(after.usageLimits?.resetCredits?.nextCreditId).toBe("grant_a");
+        expect(after.auth.workspaceId).toBe("fake-org");
+      }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.provide(layerTest)),
+  );
 
   it.live.skipIf(windowsHost)("refreshes Claude usage after redeeming a reset", () =>
     Effect.gen(function* () {
@@ -1153,4 +1216,1781 @@ describe("ProviderInstanceRegistry secret environment", () => {
       expect(yield* registry.listUnavailable).toEqual([]);
     });
   });
+});
+
+describe("ProviderInstanceRegistry + ProviderRegistry retention provenance integration", () => {
+  it.effect(
+    "preserves snapshot retention provenance through withLivePresentation restamp across boot, refresh, rename, and snapshotForCwd without triggering stale retry loops",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const driverKind = ProviderDriverKind.make("codex");
+        const instanceId = ProviderInstanceId.make("codex");
+        const retentionKey = "local\0/bin/codex\0/home/.codex\0sha256:live";
+        let checkProviderCalls = 0;
+
+        const basePending: ServerProvider = {
+          instanceId,
+          driver: driverKind,
+          displayName: "Codex",
+          enabled: true,
+          installed: false,
+          version: null,
+          status: "warning",
+          auth: { status: "unknown" },
+          checkedAt: "2026-11-30T00:00:00.000Z",
+          message: "Codex provider status has not been checked in this session yet.",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        };
+
+        const driver: AnyProviderDriver = {
+          driverKind,
+          metadata: { displayName: "Codex" },
+          configSchema: Schema.Struct({ enabled: Schema.Boolean }),
+          defaultConfig: () => ({ enabled: true }),
+          create: (input) =>
+            Effect.gen(function* () {
+              const managed = yield* makeManagedServerProvider({
+                resolveMaintenance: () =>
+                  Effect.succeed(
+                    makeManualOnlyProviderMaintenanceCapabilities({
+                      provider: driverKind,
+                      packageName: null,
+                    }),
+                  ),
+                getSettings: Effect.succeed({ enabled: input.enabled }),
+                streamSettings: Stream.empty,
+                haveSettingsChanged: () => false,
+                initialSnapshot: () => Effect.succeed(basePending),
+                checkProvider: Effect.sync(() => {
+                  checkProviderCalls += 1;
+                  return tagSnapshotRetentionKey(
+                    {
+                      ...basePending,
+                      installed: true,
+                      version: "0.171.0",
+                      status: "ready",
+                      auth: {
+                        status: "authenticated",
+                        type: "chatgpt",
+                        email: "boss@example.com",
+                        workspaceId: "ws-1",
+                      },
+                      checkedAt: `2026-11-30T00:00:0${checkProviderCalls}.000Z`,
+                      models: [
+                        {
+                          slug: "gpt-6.2-sol",
+                          name: "GPT-6.2-Sol",
+                          isCustom: false,
+                          isDefault: true,
+                          capabilities: null,
+                        },
+                      ],
+                    } satisfies ServerProvider,
+                    retentionKey,
+                  );
+                }),
+              }).pipe(
+                Effect.provide(
+                  Layer.succeed(
+                    ProviderHost.ProviderHost,
+                    ProviderHost.ProviderHost.of({
+                      compatibility: () => Effect.undefined,
+                      paths: {
+                        cwd: process.cwd(),
+                        baseDir: config.baseDir,
+                        stateDir: config.stateDir,
+                        providerStatusCacheDir: config.providerStatusCacheDir,
+                        attachmentsDir: config.attachmentsDir,
+                      },
+                      settings: {
+                        get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+                        withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+                        changes: Stream.empty,
+                        subscribe: Effect.succeed(Stream.empty),
+                      },
+                      shouldRunBackgroundWork: () => Effect.succeed(false),
+                      resolveAttachmentPath: () => null,
+                      credentials: () => Effect.die("unused"),
+                    }),
+                  ),
+                ),
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderDriverError({
+                      driver: driverKind,
+                      instanceId: input.instanceId,
+                      detail: cause.message,
+                      cause,
+                    }),
+                ),
+              );
+
+              return {
+                instanceId: input.instanceId,
+                driverKind,
+                continuationIdentity: {
+                  driverKind,
+                  continuationKey: "codex:home:/home/.codex",
+                },
+                modelRetentionKey: "local\0/bin/codex\0/home/.codex",
+                resolveModelRetentionKey: Effect.succeed(retentionKey),
+                displayName: input.displayName,
+                accentColor: input.accentColor,
+                enabled: input.enabled,
+                snapshot: managed,
+                snapshotForCwd: () =>
+                  managed.getSnapshot.pipe(
+                    Effect.map((machineSnapshot) =>
+                      copySnapshotProvenance(machineSnapshot, { ...machineSnapshot, skills: [] }),
+                    ),
+                  ),
+                orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+                textGeneration: {} as ProviderInstance["textGeneration"],
+              } satisfies ProviderInstance;
+            }),
+        };
+
+        const configMap: ProviderInstanceConfigMap = {
+          [instanceId]: {
+            driver: driverKind,
+            displayName: "Codex",
+            config: { enabled: true },
+          },
+        };
+        const resolver = Layer.succeed(SecretResolver.SecretResolver, {
+          label: (provider) => Effect.succeed(provider),
+          read: () => Effect.succeed([]),
+          invalidate: () => Effect.void,
+        });
+
+        // Build real ProviderInstanceRegistry (wraps instances with withLivePresentation / restamp) + real ProviderRegistry.
+        const built = yield* makeProviderInstanceRegistry({
+          drivers: [driver],
+          configMap,
+        }).pipe(Effect.provide(resolver));
+
+        const registryLayer = ProviderRegistry.layer.pipe(
+          Layer.provide(
+            Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, built.registry),
+          ),
+          Layer.provide(
+            Layer.succeed(
+              ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+              built.mutator,
+            ),
+          ),
+          Layer.provide(ModelManifest.layerTest),
+          Layer.provide(ProviderLatestVersions.layer),
+        );
+
+        yield* Effect.gen(function* () {
+          const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+          const afterRefresh = yield* providerRegistry.refreshInstance(instanceId);
+          expect(afterRefresh[0]?.status).toBe("ready");
+          expect(afterRefresh[0]?.auth.status).toBe("authenticated");
+          expect(afterRefresh[0]?.models.map((model) => model.slug)).toEqual(["gpt-6.2-sol"]);
+          const callsAfterInitial = checkProviderCalls;
+          expect(callsAfterInitial).toBeLessThanOrEqual(2);
+
+          // Verify disk cache persisted with exact retention key.
+          const filePath = yield* resolveProviderStatusCachePath({
+            cacheDir: config.providerStatusCacheDir,
+            instanceId,
+          });
+          const cached = yield* readProviderStatusCacheEntry(filePath);
+          expect(cached?.modelRetentionKey).toBe(retentionKey);
+          expect(cached?.provider.models.map((model) => model.slug)).toEqual(["gpt-6.2-sol"]);
+
+          // Live presentation rename (displayName + accentColor) actively mutates restamp output; provenance must survive!
+          yield* built.mutator.reconcile({
+            [instanceId]: {
+              driver: driverKind,
+              displayName: "Yoyo Codex",
+              accentColor: "#ff6600",
+              config: { enabled: true },
+            },
+          });
+          const afterRename = yield* providerRegistry.refreshInstance(instanceId);
+          expect(afterRename[0]?.status).toBe("ready");
+          expect(afterRename[0]?.displayName).toBe("Yoyo Codex");
+          expect(afterRename[0]?.accentColor).toBe("#ff6600");
+          expect(afterRename[0]?.models.map((model) => model.slug)).toEqual(["gpt-6.2-sol"]);
+          expect(checkProviderCalls).toBe(callsAfterInitial + 1);
+
+          // snapshotForCwd wrapped by withLivePresentation.restamp must also preserve provenance.
+          const wrapped = yield* built.registry.getInstance(instanceId);
+          const cwdSnap = yield* wrapped!.snapshotForCwd!("/workspace");
+          expect(readSnapshotRetentionKey(cwdSnap)).toBe(retentionKey);
+          expect(cwdSnap.displayName).toBe("Yoyo Codex");
+        }).pipe(Effect.provide(registryLayer), Effect.scoped);
+      }).pipe(
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), {
+            prefix: "t3-codex-instance-registry-e2e-",
+          }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+        ),
+      ),
+  );
+
+  it.effect(
+    "increments usageAccessGeneration and notifies onUsageAccessChanged immediately on toggle",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("usage-toggle-instance");
+        const driverKind = ProviderDriverKind.make("codex");
+        const events: Array<{ readonly allowed: boolean; readonly generation: number }> = [];
+        const deniedNotified = yield* Deferred.make<void>();
+        const allowedNotified = yield* Deferred.make<void>();
+
+        const driver: AnyProviderDriver<never> = {
+          driverKind,
+          metadata: { displayName: "UsageToggle" },
+          configSchema: Schema.Record(Schema.String, Schema.Unknown),
+          defaultConfig: () => ({}),
+          create: ({
+            usageAccess = Effect.succeed(false),
+            usageAccessGeneration = Effect.succeed(0),
+          }) =>
+            Effect.succeed({
+              instanceId,
+              driverKind,
+              continuationIdentity: {
+                driverKind,
+                continuationKey: `${driverKind}:instance:${instanceId}`,
+              },
+              displayName: "UsageToggle",
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () =>
+                  Effect.succeed({
+                    provider: driverKind,
+                    installed: true,
+                    version: "1.0.0",
+                    install: { available: false },
+                    update: { available: false },
+                  } as never),
+                getSnapshot: Effect.succeed({
+                  instanceId,
+                  driver: driverKind,
+                  displayName: "UsageToggle",
+                  enabled: true,
+                  installed: true,
+                  version: "1.0.0",
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  checkedAt: "2026-04-10T00:00:00.000Z",
+                  models: [],
+                  slashCommands: [],
+                  skills: [],
+                }),
+                refresh: Effect.die("unexpected full refresh"),
+                streamChanges: Stream.empty,
+                applyUsageLimits: () => Effect.void,
+                onUsageAccessChanged: (allowed) =>
+                  Effect.gen(function* () {
+                    const currentAllowed = yield* usageAccess;
+                    const generation = yield* usageAccessGeneration;
+                    expect(currentAllowed).toBe(allowed);
+                    events.push({ allowed, generation });
+                    if (!allowed) yield* Deferred.succeed(deniedNotified, undefined);
+                    else yield* Deferred.succeed(allowedNotified, undefined);
+                  }),
+              },
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            } satisfies ProviderInstance),
+        };
+
+        const resolver = Layer.succeed(SecretResolver.SecretResolver, {
+          label: (provider) => Effect.succeed(provider),
+          read: () => Effect.succeed([]),
+          invalidate: () => Effect.void,
+        });
+        const built = yield* makeProviderInstanceRegistry({
+          drivers: [driver],
+          configMap: {
+            [instanceId]: {
+              driver: driverKind,
+              usageAccess: "allowed",
+              config: {},
+            },
+          },
+        }).pipe(Effect.provide(resolver));
+
+        yield* built.mutator.reconcile({
+          [instanceId]: {
+            driver: driverKind,
+            usageAccess: "denied",
+            config: {},
+          },
+        });
+        yield* Deferred.await(deniedNotified);
+
+        yield* built.mutator.reconcile({
+          [instanceId]: {
+            driver: driverKind,
+            usageAccess: "allowed",
+            config: {},
+          },
+        });
+        yield* Deferred.await(allowedNotified);
+
+        expect(events).toEqual([
+          { allowed: false, generation: 1 },
+          { allowed: true, generation: 2 },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "detects back-to-back allowed -> denied -> allowed in ProviderInstanceRegistryHydration watcher via authoritative revocation generation and blocks stale probe writeback",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("codex");
+        const driverKind = ProviderDriverKind.make("codex");
+        const probe0Release = yield* Deferred.make<void>();
+        const probe1Started = yield* Deferred.make<void>();
+        const probe1Release = yield* Deferred.make<void>();
+        let probeCalls = 0;
+
+        const makeSnap = (
+          checkedAt: string,
+          usedPercent: number,
+          email: string,
+        ): ServerProvider => ({
+          instanceId,
+          driver: driverKind,
+          displayName: "Codex",
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          auth: { status: "authenticated", type: "cached_token", email },
+          checkedAt,
+          models: [],
+          slashCommands: [],
+          skills: [],
+          usageLimits: {
+            checkedAt,
+            windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent }],
+          },
+        });
+
+        const settingsLayer = ServerSettings.ServerSettingsService.layerTest({
+          providerInstances: {
+            [instanceId]: {
+              driver: driverKind,
+              displayName: "Codex",
+              enabled: true,
+              usageAccess: "allowed",
+              config: {},
+            },
+          },
+        }).pipe(Layer.provide(NodeServices.layer));
+
+        const hostLayer = Layer.succeed(
+          ProviderHost.ProviderHost,
+          ProviderHost.ProviderHost.of({
+            compatibility: () => Effect.undefined,
+            paths: {
+              cwd: process.cwd(),
+              baseDir: process.cwd(),
+              stateDir: process.cwd(),
+              providerStatusCacheDir: process.cwd(),
+              attachmentsDir: process.cwd(),
+            },
+            settings: {
+              get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+              withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+              changes: Stream.empty,
+              subscribe: Effect.succeed(Stream.empty),
+            },
+            shouldRunBackgroundWork: () => Effect.succeed(false),
+            resolveAttachmentPath: () => null,
+            credentials: () => Effect.die("unused"),
+          }),
+        );
+
+        const resolverLayer = Layer.succeed(SecretResolver.SecretResolver, {
+          label: (provider) => Effect.succeed(provider),
+          read: () => Effect.succeed([]),
+          invalidate: () => Effect.void,
+        });
+
+        yield* Effect.gen(function* () {
+          const serverSettings = yield* ServerSettings.ServerSettingsService;
+          const settingsChanges = yield* serverSettings.subscribeChanges;
+          const initialSettings = yield* serverSettings.getSettings;
+          const initialConfigMap =
+            ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap(initialSettings);
+
+          const driver: AnyProviderDriver<never> = {
+            driverKind,
+            metadata: { displayName: "Codex" },
+            configSchema: Schema.Record(Schema.String, Schema.Unknown),
+            defaultConfig: () => ({}),
+            create: ({
+              usageAccess = Effect.succeed(false),
+              usageAccessGeneration = Effect.succeed(0),
+            }) =>
+              Effect.gen(function* () {
+                const managed = yield* makeManagedServerProvider<{ readonly enabled: boolean }>({
+                  resolveMaintenance: () =>
+                    Effect.succeed({
+                      provider: driverKind,
+                      installed: true,
+                      version: "1.0.0",
+                      install: { available: false },
+                      update: { available: false },
+                    } as never),
+                  getSettings: Effect.succeed({ enabled: true }),
+                  streamSettings: Stream.empty,
+                  haveSettingsChanged: () => false,
+                  initialSnapshot: () =>
+                    Effect.succeed({
+                      instanceId,
+                      driver: driverKind,
+                      displayName: "Codex",
+                      enabled: true,
+                      installed: false,
+                      version: null,
+                      status: "warning",
+                      auth: { status: "unknown" },
+                      checkedAt: "2026-04-10T00:00:00.000Z",
+                      models: [],
+                      slashCommands: [],
+                      skills: [],
+                    }),
+                  usageAccess,
+                  usageAccessGeneration,
+                  usageAccessPolicy: "needsUsageAccess",
+                  clearAuthEmailOnUsageRevoke: true,
+                  checkProvider: Effect.gen(function* () {
+                    probeCalls += 1;
+                    if (probeCalls === 1) {
+                      yield* Deferred.await(probe0Release);
+                      return makeSnap("2026-04-10T00:00:01.000Z", 20, "initial@x.ai");
+                    }
+                    if (probeCalls === 2) {
+                      yield* Deferred.succeed(probe1Started, undefined);
+                      yield* Deferred.await(probe1Release);
+                      return makeSnap("2026-04-10T00:00:02.000Z", 88, "stale@x.ai");
+                    }
+                    return makeSnap("2026-04-10T00:00:03.000Z", 12, "fresh@x.ai");
+                  }),
+                  refreshInterval: "1 hour",
+                }).pipe(
+                  Effect.provide(hostLayer),
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderDriverError({
+                        driver: driverKind,
+                        instanceId,
+                        detail: cause.message,
+                        cause,
+                      }),
+                  ),
+                );
+                return {
+                  instanceId,
+                  driverKind,
+                  continuationIdentity: {
+                    driverKind,
+                    continuationKey: `${driverKind}:instance:${instanceId}`,
+                  },
+                  displayName: "Codex",
+                  enabled: true,
+                  snapshot: managed,
+                  orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+                  textGeneration: {} as ProviderInstance["textGeneration"],
+                } satisfies ProviderInstance;
+              }),
+          };
+
+          const built = yield* makeProviderInstanceRegistry({
+            drivers: [driver],
+            configMap: { [instanceId]: initialConfigMap[instanceId]! },
+            getUsageAccessRevocationGeneration: serverSettings.getUsageAccessRevocationGeneration,
+            getUsageAccessState: serverSettings.getUsageAccessState,
+          }).pipe(Effect.provide(resolverLayer));
+
+          const watcherLayer = ProviderInstanceRegistryHydration.layerSettingsWatcher(
+            settingsChanges,
+            initialSettings,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(
+                ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+                built.mutator,
+              ),
+            ),
+            Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, serverSettings)),
+          );
+          yield* Layer.build(watcherLayer);
+
+          const live = (yield* built.registry.getInstance(instanceId))!;
+          const initialPublish = yield* Stream.take(live.snapshot.streamChanges, 1).pipe(
+            Stream.runHead,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(probe0Release, undefined);
+          yield* Fiber.join(initialPublish);
+          expect((yield* live.snapshot.getSnapshot).auth.email).toBe("initial@x.ai");
+
+          // Start probe #2 (would return stale 88% / stale@x.ai).
+          const observedSnapshots: Array<ServerProvider> = [];
+          const freshPublished = yield* Deferred.make<void>();
+          const collector = yield* live.snapshot.streamChanges.pipe(
+            Stream.runForEach((snap) =>
+              Effect.gen(function* () {
+                observedSnapshots.push(snap);
+                if (snap.usageLimits?.windows[0]?.usedPercent === 12) {
+                  yield* Deferred.succeed(freshPublished, undefined);
+                }
+              }),
+            ),
+            Effect.forkChild,
+          );
+          const staleRefresh = yield* live.snapshot.refresh.pipe(Effect.forkChild);
+          yield* Deferred.await(probe1Started);
+
+          // Back-to-back allowed -> denied -> allowed before watcher drains or probe #2 resolves.
+          yield* serverSettings.updateSettings({
+            providerInstances: {
+              [instanceId]: {
+                driver: driverKind,
+                displayName: "Codex",
+                enabled: true,
+                usageAccess: "denied",
+                config: {},
+              },
+            },
+          });
+          yield* serverSettings.updateSettings({
+            providerInstances: {
+              [instanceId]: {
+                driver: driverKind,
+                displayName: "Codex",
+                enabled: true,
+                usageAccess: "allowed",
+                config: {},
+              },
+            },
+          });
+
+          // Release pre-revocation probe #2 and wait for post-re-grant probe #3 triggered by the hydration watcher.
+          yield* Deferred.succeed(probe1Release, undefined);
+          yield* Fiber.join(staleRefresh);
+          yield* Deferred.await(freshPublished);
+          yield* Fiber.interrupt(collector);
+
+          const finalSnap = yield* live.snapshot.getSnapshot;
+          expect(finalSnap.usageLimits?.windows[0]?.usedPercent).toBe(12);
+          expect(finalSnap.auth.email).toBe("fresh@x.ai");
+          expect(
+            observedSnapshots.some(
+              (snap) =>
+                snap.usageLimits?.windows[0]?.usedPercent === 88 ||
+                snap.auth.email === "stale@x.ai",
+            ),
+          ).toBe(false);
+        }).pipe(Effect.provide(settingsLayer), Effect.scoped);
+      }),
+  );
+
+  it.effect(
+    "immediately sees usageAccess revocation committed to ServerSettingsService while reconcile is blocked on another instance's secret resolution",
+    () =>
+      Effect.gen(function* () {
+        const targetId = ProviderInstanceId.make("codex-live");
+        const siblingId = ProviderInstanceId.make("sibling-secret");
+        const driverKind = ProviderDriverKind.make("codex");
+        const secretRef: SecretReference = {
+          provider: SecretProviderId.make("personal"),
+          reference: "op://Private/Sibling/key",
+        };
+        const settingsLayer = ServerSettings.ServerSettingsService.layerTest({
+          providerInstances: {
+            [targetId]: {
+              driver: driverKind,
+              displayName: "Codex Live",
+              enabled: true,
+              usageAccess: "allowed",
+              config: {},
+            },
+          },
+        }).pipe(Layer.provide(NodeServices.layer));
+
+        yield* Effect.gen(function* () {
+          const serverSettings = yield* ServerSettings.ServerSettingsService;
+          const settingsChanges = yield* serverSettings.subscribeChanges;
+          const initialSettings = yield* serverSettings.getSettings;
+          const initialConfigMap =
+            ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap(initialSettings);
+
+          const secretReadStarted = yield* Deferred.make<void>();
+          const secretReadRelease = yield* Deferred.make<void>();
+          const resolverLayer = Layer.succeed(SecretResolver.SecretResolver, {
+            label: (provider) => Effect.succeed(provider),
+            read: (references) =>
+              Deferred.succeed(secretReadStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(secretReadRelease)),
+                Effect.as(references.map(() => "resolved-secret")),
+              ),
+            invalidate: () => Effect.void,
+          });
+
+          const hostLayer = Layer.succeed(
+            ProviderHost.ProviderHost,
+            ProviderHost.ProviderHost.of({
+              compatibility: () => Effect.undefined,
+              paths: {
+                cwd: process.cwd(),
+                baseDir: process.cwd(),
+                stateDir: process.cwd(),
+                providerStatusCacheDir: process.cwd(),
+                attachmentsDir: process.cwd(),
+              },
+              settings: {
+                get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+                withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+                changes: Stream.empty,
+                subscribe: Effect.succeed(Stream.empty),
+              },
+              shouldRunBackgroundWork: () => Effect.succeed(false),
+              resolveAttachmentPath: () => null,
+              credentials: () => Effect.die("unused"),
+            }),
+          );
+          const probe0Release = yield* Deferred.make<void>();
+          let targetProbeCalls = 0;
+          let targetUsageReads = 0;
+
+          const makeSnap = (
+            instanceId: ProviderInstanceId,
+            checkedAt: string,
+            usageLimits: ServerProvider["usageLimits"],
+          ): ServerProvider => ({
+            instanceId,
+            driver: driverKind,
+            displayName: instanceId === targetId ? "Codex Live" : "Sibling Secret",
+            enabled: true,
+            installed: true,
+            version: "1.0.0",
+            status: "ready",
+            auth: { status: "authenticated", type: "chatgpt", label: "ChatGPT" },
+            checkedAt,
+            models: [],
+            slashCommands: [],
+            skills: [],
+            usageLimits,
+          });
+
+          const driver: AnyProviderDriver = {
+            driverKind,
+            metadata: { displayName: "Codex" },
+            configSchema: Schema.Unknown,
+            defaultConfig: () => ({}),
+            create: ({
+              instanceId,
+              usageAccess = Effect.succeed(false),
+              usageAccessGeneration = Effect.succeed(0),
+            }) =>
+              Effect.gen(function* () {
+                const managed = yield* makeManagedServerProvider<{ readonly enabled: boolean }>({
+                  resolveMaintenance: () =>
+                    Effect.succeed({
+                      provider: driverKind,
+                      installed: true,
+                      version: "1.0.0",
+                      install: { available: false },
+                      update: { available: false },
+                    } as never),
+                  getSettings: Effect.succeed({ enabled: true }),
+                  streamSettings: Stream.empty,
+                  haveSettingsChanged: () => false,
+                  initialSnapshot: () =>
+                    Effect.succeed(makeSnap(instanceId, "2026-04-10T00:00:00.000Z", undefined)),
+                  usageAccess,
+                  usageAccessGeneration,
+                  usageAccessPolicy: "needsUsageAccess",
+                  checkProvider: Effect.gen(function* () {
+                    if (instanceId !== targetId) {
+                      return makeSnap(instanceId, "2026-04-10T00:00:01.000Z", undefined);
+                    }
+                    targetProbeCalls += 1;
+                    if (targetProbeCalls === 1) {
+                      yield* Deferred.await(probe0Release);
+                    }
+                    const allowedNow = usageAccess ? yield* usageAccess : false;
+                    if (!allowedNow) {
+                      return makeSnap(instanceId, "2026-04-10T00:00:02.000Z", {
+                        checkedAt: "2026-04-10T00:00:02.000Z",
+                        windows: [],
+                        needsUsageAccess: true,
+                      });
+                    }
+                    targetUsageReads += 1;
+                    return makeSnap(instanceId, "2026-04-10T00:00:02.000Z", {
+                      checkedAt: "2026-04-10T00:00:02.000Z",
+                      windows: [
+                        { id: "five_hour", kind: "session", label: "Session", usedPercent: 35 },
+                      ],
+                    });
+                  }),
+                  refreshInterval: "1 hour",
+                }).pipe(
+                  Effect.provide(hostLayer),
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderDriverError({
+                        driver: driverKind,
+                        instanceId,
+                        detail: cause.message,
+                        cause,
+                      }),
+                  ),
+                );
+                return {
+                  instanceId,
+                  driverKind,
+                  continuationIdentity: {
+                    driverKind,
+                    continuationKey: `${driverKind}:instance:${instanceId}`,
+                  },
+                  displayName: instanceId === targetId ? "Codex Live" : "Sibling Secret",
+                  enabled: true,
+                  snapshot: managed,
+                  orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+                  textGeneration: {} as ProviderInstance["textGeneration"],
+                } satisfies ProviderInstance;
+              }),
+          };
+
+          const built = yield* makeProviderInstanceRegistry({
+            drivers: [driver],
+            configMap: { [targetId]: initialConfigMap[targetId]! },
+            getUsageAccessRevocationGeneration: serverSettings.getUsageAccessRevocationGeneration,
+            getUsageAccessState: serverSettings.getUsageAccessState,
+          }).pipe(Effect.provide(resolverLayer));
+
+          const watcherLayer = ProviderInstanceRegistryHydration.layerSettingsWatcher(
+            settingsChanges,
+            initialSettings,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(
+                ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+                built.mutator,
+              ),
+            ),
+            Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, serverSettings)),
+          );
+          yield* Layer.build(watcherLayer);
+
+          const target = (yield* built.registry.getInstance(targetId))!;
+          const initialPublish = yield* Stream.take(target.snapshot.streamChanges, 1).pipe(
+            Stream.runHead,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(probe0Release, undefined);
+          yield* Fiber.join(initialPublish);
+          expect(targetUsageReads).toBe(1);
+          expect((yield* target.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent).toBe(
+            35,
+          );
+
+          // Commit revocation on targetId AND add siblingId with a secret so reconcile blocks
+          // in SecretResolver.read before it can update targetId's entry or call onUsageAccessChanged.
+          yield* serverSettings.updateSettings({
+            providerInstances: {
+              [targetId]: {
+                driver: driverKind,
+                displayName: "Codex Live",
+                enabled: true,
+                usageAccess: "denied",
+                config: {},
+              },
+              [siblingId]: {
+                driver: driverKind,
+                displayName: "Sibling Secret",
+                enabled: true,
+                config: {},
+                environment: [{ name: "OPENAI_API_KEY", value: secretRef, sensitive: true }],
+              },
+            },
+          });
+          yield* Deferred.await(secretReadStarted);
+
+          // While reconcile is still blocked on siblingId's secret, trigger a brand-new probe on targetId.
+          // Because usageAccess reads live from ServerSettingsService.getUsageAccessState, it sees
+          // allowed === false immediately -> 0 additional reads, 0 quota windows published.
+          const observedPostRevoke: Array<ServerProvider> = [];
+          const collector = yield* target.snapshot.streamChanges.pipe(
+            Stream.runForEach((snap) =>
+              Effect.sync(() => {
+                observedPostRevoke.push(snap);
+              }),
+            ),
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+
+          const probedWhileReconcileBlocked = yield* target.snapshot.refresh;
+          expect(targetUsageReads).toBe(1);
+          expect(probedWhileReconcileBlocked.usageLimits?.needsUsageAccess).toBe(true);
+          expect(probedWhileReconcileBlocked.usageLimits?.windows).toEqual([]);
+          expect(
+            observedPostRevoke.some((snap) => (snap.usageLimits?.windows.length ?? 0) > 0),
+          ).toBe(false);
+
+          yield* Fiber.interrupt(collector);
+          yield* Deferred.succeed(secretReadRelease, undefined);
+        }).pipe(Effect.provide(settingsLayer), Effect.scoped);
+      }),
+  );
+
+  it.effect(
+    "live-sanitizes ProviderRegistry.getProviders across Antigravity, Grok, and Claude without calling refresh when reconcile is blocked on another instance",
+    () =>
+      Effect.gen(function* () {
+        const agyId = ProviderInstanceId.make("antigravity-live");
+        const grokId = ProviderInstanceId.make("grok-live");
+        const claudeId = ProviderInstanceId.make("claude-live");
+        const siblingId = ProviderInstanceId.make("sibling-blocked");
+        const agyKind = ProviderDriverKind.make("antigravity");
+        const grokKind = ProviderDriverKind.make("grok");
+        const claudeKind = ProviderDriverKind.make("claudeAgent");
+        const secretRef: SecretReference = {
+          provider: SecretProviderId.make("personal"),
+          reference: "op://Private/SiblingBlocked/key",
+        };
+        const settingsLayer = ServerSettings.ServerSettingsService.layerTest({
+          providerInstances: {
+            [agyId]: {
+              driver: agyKind,
+              displayName: "Antigravity Live",
+              enabled: true,
+              usageAccess: "allowed",
+              config: {},
+            },
+            [grokId]: {
+              driver: grokKind,
+              displayName: "Grok Live",
+              enabled: true,
+              usageAccess: "allowed",
+              config: {},
+            },
+            [claudeId]: {
+              driver: claudeKind,
+              displayName: "Claude Live",
+              enabled: true,
+              usageAccess: "allowed",
+              config: {},
+            },
+          },
+        }).pipe(Layer.provide(NodeServices.layer));
+
+        yield* Effect.gen(function* () {
+          const serverSettings = yield* ServerSettings.ServerSettingsService;
+          const settingsChanges = yield* serverSettings.subscribeChanges;
+          const initialSettings = yield* serverSettings.getSettings;
+          const initialConfigMap =
+            ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap(initialSettings);
+
+          const secretReadStarted = yield* Deferred.make<void>();
+          const secretReadRelease = yield* Deferred.make<void>();
+          const resolverLayer = Layer.succeed(SecretResolver.SecretResolver, {
+            label: (provider) => Effect.succeed(provider),
+            read: (references) =>
+              Deferred.succeed(secretReadStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(secretReadRelease)),
+                Effect.as(references.map(() => "resolved-secret")),
+              ),
+            invalidate: () => Effect.void,
+          });
+
+          const hostLayer = Layer.succeed(
+            ProviderHost.ProviderHost,
+            ProviderHost.ProviderHost.of({
+              compatibility: () => Effect.undefined,
+              paths: {
+                cwd: process.cwd(),
+                baseDir: process.cwd(),
+                stateDir: process.cwd(),
+                providerStatusCacheDir: process.cwd(),
+                attachmentsDir: process.cwd(),
+              },
+              settings: {
+                get: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+                withSnapshot: (use) => use(DEFAULT_SERVER_SETTINGS),
+                changes: Stream.empty,
+                subscribe: Effect.succeed(Stream.empty),
+              },
+              shouldRunBackgroundWork: () => Effect.succeed(false),
+              resolveAttachmentPath: () => null,
+              credentials: () => Effect.die("unused"),
+            }),
+          );
+
+          const makeManagedDriver = (opts: {
+            readonly driverKind: ProviderDriverKind;
+            readonly policy: "needsUsageAccess" | "stripRestrictedFields";
+            readonly clearAuthEmailOnUsageRevoke?: boolean;
+            readonly snapshotFor: (instanceId: ProviderInstanceId) => ServerProvider;
+          }): AnyProviderDriver => ({
+            driverKind: opts.driverKind,
+            metadata: { displayName: opts.driverKind },
+            configSchema: Schema.Unknown,
+            defaultConfig: () => ({}),
+            create: ({
+              instanceId,
+              usageAccess = Effect.succeed(false),
+              usageAccessGeneration = Effect.succeed(0),
+            }) =>
+              Effect.gen(function* () {
+                const snap = opts.snapshotFor(instanceId);
+                const managed = yield* makeManagedServerProvider<{ readonly enabled: boolean }>({
+                  resolveMaintenance: () =>
+                    Effect.succeed({
+                      provider: opts.driverKind,
+                      installed: true,
+                      version: "1.0.0",
+                      install: { available: false },
+                      update: { available: false },
+                    } as never),
+                  getSettings: Effect.succeed({ enabled: true }),
+                  streamSettings: Stream.empty,
+                  haveSettingsChanged: () => false,
+                  initialSnapshot: () => Effect.succeed(snap),
+                  usageAccess,
+                  usageAccessGeneration,
+                  usageAccessPolicy: opts.policy,
+                  ...(opts.clearAuthEmailOnUsageRevoke === true
+                    ? { clearAuthEmailOnUsageRevoke: true }
+                    : {}),
+                  checkProvider: Effect.succeed(snap),
+                  refreshInterval: "1 hour",
+                }).pipe(
+                  Effect.provide(hostLayer),
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderDriverError({
+                        driver: opts.driverKind,
+                        instanceId,
+                        detail: cause.message,
+                        cause,
+                      }),
+                  ),
+                );
+                return {
+                  instanceId,
+                  driverKind: opts.driverKind,
+                  continuationIdentity: {
+                    driverKind: opts.driverKind,
+                    continuationKey: `${opts.driverKind}:instance:${instanceId}`,
+                  },
+                  displayName: snap.displayName,
+                  enabled: true,
+                  snapshot: managed,
+                  orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+                  textGeneration: {} as ProviderInstance["textGeneration"],
+                } satisfies ProviderInstance;
+              }),
+          });
+
+          const agyDriver = makeManagedDriver({
+            driverKind: agyKind,
+            policy: "needsUsageAccess",
+            snapshotFor: (instanceId) => ({
+              instanceId,
+              driver: agyKind,
+              displayName: "Antigravity Live",
+              enabled: true,
+              installed: true,
+              version: "1.0.0",
+              status: "ready",
+              auth: { status: "authenticated", type: "oauth-personal", label: "Google" },
+              checkedAt: "2026-04-10T00:00:01.000Z",
+              models: [],
+              slashCommands: [],
+              skills: [],
+              usageLimits: {
+                checkedAt: "2026-04-10T00:00:01.000Z",
+                windows: [{ id: "gemini-5h", kind: "session", label: "Gemini", usedPercent: 50 }],
+              },
+            }),
+          });
+          const grokDriver = makeManagedDriver({
+            driverKind: grokKind,
+            policy: "needsUsageAccess",
+            clearAuthEmailOnUsageRevoke: true,
+            snapshotFor: (instanceId) => ({
+              instanceId,
+              driver: grokKind,
+              displayName: "Grok Live",
+              enabled: true,
+              installed: true,
+              version: "1.0.0",
+              status: "ready",
+              auth: {
+                status: "authenticated",
+                type: "cached_token",
+                label: "Grok",
+                email: "grok@x.ai",
+              },
+              checkedAt: "2026-04-10T00:00:01.000Z",
+              models: [],
+              slashCommands: [],
+              skills: [],
+              usageLimits: {
+                checkedAt: "2026-04-10T00:00:01.000Z",
+                windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 40 }],
+              },
+            }),
+          });
+          const claudeDriver = makeManagedDriver({
+            driverKind: claudeKind,
+            policy: "stripRestrictedFields",
+            snapshotFor: (instanceId) => ({
+              instanceId,
+              driver: claudeKind,
+              displayName: "Claude Live",
+              enabled: true,
+              installed: true,
+              version: "2.1.76",
+              status: "ready",
+              auth: {
+                status: "authenticated",
+                type: "oauth",
+                label: "Claude Max",
+                workspaceId: "org-secret-1",
+              },
+              checkedAt: "2026-04-10T00:00:01.000Z",
+              models: [],
+              slashCommands: [],
+              skills: [],
+              usageLimits: {
+                checkedAt: "2026-04-10T00:00:01.000Z",
+                windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 25 }],
+                resetCredits: { availableCount: 1, nextCreditId: "grant_a" },
+              },
+            }),
+          });
+
+          const built = yield* makeProviderInstanceRegistry({
+            drivers: [agyDriver, grokDriver, claudeDriver],
+            configMap: {
+              [agyId]: initialConfigMap[agyId]!,
+              [grokId]: initialConfigMap[grokId]!,
+              [claudeId]: initialConfigMap[claudeId]!,
+            },
+            getUsageAccessRevocationGeneration: serverSettings.getUsageAccessRevocationGeneration,
+            getUsageAccessState: serverSettings.getUsageAccessState,
+          }).pipe(Effect.provide(resolverLayer));
+
+          const watcherLayer = ProviderInstanceRegistryHydration.layerSettingsWatcher(
+            settingsChanges,
+            initialSettings,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(
+                ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+                built.mutator,
+              ),
+            ),
+            Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, serverSettings)),
+          );
+          yield* Layer.build(watcherLayer);
+
+          const registryServiceLayer = ProviderRegistry.layer.pipe(
+            Layer.provide(
+              Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, built.registry),
+            ),
+            Layer.provide(
+              Layer.succeed(
+                ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+                built.mutator,
+              ),
+            ),
+            Layer.provide(ModelManifest.layerTest),
+            Layer.provide(ProviderLatestVersions.layer),
+            Layer.provide(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-live-sanitize-registry-" }),
+            ),
+            Layer.provide(NodeServices.layer),
+          );
+          const providerRegistry = yield* ProviderRegistry.ProviderRegistry.pipe(
+            Effect.provide(registryServiceLayer),
+          );
+
+          // Populate all 3 snapshots initially while usageAccess === "allowed".
+          yield* providerRegistry.refresh();
+          const before = yield* providerRegistry.getProviders;
+          expect(
+            before.find((p) => p.instanceId === agyId)?.usageLimits?.windows[0]?.usedPercent,
+          ).toBe(50);
+          expect(before.find((p) => p.instanceId === grokId)?.auth.email).toBe("grok@x.ai");
+          expect(
+            before.find((p) => p.instanceId === grokId)?.usageLimits?.windows[0]?.usedPercent,
+          ).toBe(40);
+          expect(before.find((p) => p.instanceId === claudeId)?.auth.workspaceId).toBe(
+            "org-secret-1",
+          );
+          expect(
+            before.find((p) => p.instanceId === claudeId)?.usageLimits?.resetCredits?.nextCreditId,
+          ).toBe("grant_a");
+
+          // Revoke all 3 instances in ServerSettingsService AND add siblingId with a secret so
+          // reconcile blocks inside SecretResolver.read without updating any live instance.
+          yield* serverSettings.updateSettings({
+            providerInstances: {
+              [agyId]: {
+                driver: agyKind,
+                displayName: "Antigravity Live",
+                enabled: true,
+                usageAccess: "denied",
+                config: {},
+              },
+              [grokId]: {
+                driver: grokKind,
+                displayName: "Grok Live",
+                enabled: true,
+                usageAccess: "denied",
+                config: {},
+              },
+              [claudeId]: {
+                driver: claudeKind,
+                displayName: "Claude Live",
+                enabled: true,
+                usageAccess: "denied",
+                config: {},
+              },
+              [siblingId]: {
+                driver: claudeKind,
+                displayName: "Sibling Blocked",
+                enabled: true,
+                config: {},
+                environment: [{ name: "ANTHROPIC_API_KEY", value: secretRef, sensitive: true }],
+              },
+            },
+          });
+          yield* Deferred.await(secretReadStarted);
+
+          // WITHOUT calling any refresh(): read ProviderRegistry.getProviders & direct getSnapshot.
+          const afterRevoke = yield* providerRegistry.getProviders;
+          const agyAfter = afterRevoke.find((p) => p.instanceId === agyId)!;
+          const grokAfter = afterRevoke.find((p) => p.instanceId === grokId)!;
+          const claudeAfter = afterRevoke.find((p) => p.instanceId === claudeId)!;
+          expect(agyAfter.usageLimits).toMatchObject({ windows: [], needsUsageAccess: true });
+          expect(grokAfter.usageLimits).toMatchObject({ windows: [], needsUsageAccess: true });
+          expect(grokAfter.auth.email).toBeUndefined();
+          expect(claudeAfter.auth.workspaceId).toBeUndefined();
+          expect(claudeAfter.usageLimits?.resetCredits).toBeUndefined();
+          expect(claudeAfter.usageLimits?.windows[0]?.usedPercent).toBe(25);
+
+          expect(
+            (yield* (yield* built.registry.getInstance(grokId))!.snapshot.getSnapshot).auth.email,
+          ).toBeUndefined();
+          expect(
+            (yield* (yield* built.registry.getInstance(claudeId))!.snapshot.getSnapshot).usageLimits
+              ?.resetCredits,
+          ).toBeUndefined();
+
+          // Rapid re-grant while reconcile is STILL blocked and NO refresh() has run:
+          // pre-revocation data must STILL remain masked because revocationGeneration advanced!
+          yield* serverSettings.updateSettings({
+            providerInstances: {
+              [agyId]: {
+                driver: agyKind,
+                displayName: "Antigravity Live",
+                enabled: true,
+                usageAccess: "allowed",
+                config: {},
+              },
+              [grokId]: {
+                driver: grokKind,
+                displayName: "Grok Live",
+                enabled: true,
+                usageAccess: "allowed",
+                config: {},
+              },
+              [claudeId]: {
+                driver: claudeKind,
+                displayName: "Claude Live",
+                enabled: true,
+                usageAccess: "allowed",
+                config: {},
+              },
+              [siblingId]: {
+                driver: claudeKind,
+                displayName: "Sibling Blocked",
+                enabled: true,
+                config: {},
+                environment: [{ name: "ANTHROPIC_API_KEY", value: secretRef, sensitive: true }],
+              },
+            },
+          });
+          const afterFastRegrant = yield* providerRegistry.getProviders;
+          expect(afterFastRegrant.find((p) => p.instanceId === agyId)?.usageLimits).toMatchObject({
+            windows: [],
+            needsUsageAccess: true,
+          });
+          expect(afterFastRegrant.find((p) => p.instanceId === grokId)?.auth.email).toBeUndefined();
+          expect(
+            afterFastRegrant.find((p) => p.instanceId === claudeId)?.auth.workspaceId,
+          ).toBeUndefined();
+          expect(
+            afterFastRegrant.find((p) => p.instanceId === claudeId)?.usageLimits?.resetCredits,
+          ).toBeUndefined();
+
+          yield* Deferred.succeed(secretReadRelease, undefined);
+
+          // Removing an allowed custom instance and reconciling must cause sanitizeProvidersForLiveUsageAccess
+          // to fail closed and drop the stale pre-removal snapshot instead of returning it verbatim.
+          yield* serverSettings.updateProviderInstance({ operation: "remove", instanceId: grokId });
+          yield* built.mutator.reconcile(
+            ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap(
+              yield* serverSettings.getSettings,
+            ),
+          );
+          const sanitizedAfterRemoval =
+            yield* providerRegistry.sanitizeProvidersForLiveUsageAccess!(before);
+          expect(sanitizedAfterRemoval.find((p) => p.instanceId === grokId)).toBeUndefined();
+          expect(sanitizedAfterRemoval.find((p) => p.instanceId === agyId)).toBeDefined();
+          expect(sanitizedAfterRemoval.find((p) => p.instanceId === claudeId)).toBeDefined();
+        }).pipe(Effect.provide(settingsLayer), Effect.scoped);
+      }),
+  );
+
+  it.effect(
+    "rejects Claude reset-credit redemption immediately with 0 credential reads when revocation is committed while reconcile is blocked",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const claudeHome = yield* baseFs.makeTempDirectoryScoped({
+          prefix: "t3-claude-redeem-revoke-",
+        });
+        const credentialsPath = path.join(claudeHome, ".credentials.json");
+        yield* baseFs.writeFileString(
+          credentialsPath,
+          JSON.stringify({ claudeAiOauth: { accessToken: "secret-oauth-token" } }),
+        );
+        yield* baseFs.writeFileString(
+          path.join(claudeHome, ".claude.json"),
+          JSON.stringify({ oauthAccount: { organizationUuid: "org-redeem-1" } }),
+        );
+
+        let credentialFileReads = 0;
+        const spyFs = FileSystem.FileSystem.of({
+          ...baseFs,
+          readFileString: (filePath, encoding) =>
+            Effect.suspend(() => {
+              if (path.resolve(filePath) === path.resolve(credentialsPath)) {
+                credentialFileReads += 1;
+              }
+              return baseFs.readFileString(filePath, encoding);
+            }),
+          readFile: (filePath) =>
+            Effect.suspend(() => {
+              if (path.resolve(filePath) === path.resolve(credentialsPath)) {
+                credentialFileReads += 1;
+              }
+              return baseFs.readFile(filePath);
+            }),
+        });
+
+        let httpRequests = 0;
+        const client = HttpClient.make((request) =>
+          Effect.sync(() => {
+            httpRequests += 1;
+            if (request.url.endsWith("/api/oauth/usage")) {
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  cedar_ember: {
+                    eligible: true,
+                    next_grant_id: "grant_a",
+                    grants: [{ id: "grant_a", resets_left: 1, usable_now: true }],
+                  },
+                }),
+              );
+            }
+            return HttpClientResponse.fromWeb(request, Response.json({ result: "reset" }));
+          }),
+        );
+
+        const query = vi.spyOn(ClaudeSdk, "query").mockImplementation(
+          () =>
+            ({
+              initializationResult: () =>
+                Promise.resolve({
+                  commands: [],
+                  account: {
+                    email: "claude-redeem@example.com",
+                    subscriptionType: "max",
+                    tokenSource: "oauth",
+                  },
+                }),
+              usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
+                rate_limits_available: true,
+                rate_limits: {
+                  five_hour: { utilization: 100, resets_at: "2026-07-18T14:39:00Z" },
+                },
+              }),
+            }) as unknown as ReturnType<typeof ClaudeSdk.query>,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
+
+        const spawner = ChildProcessSpawner.make((command) => {
+          const { args } = command as unknown as { readonly args: ReadonlyArray<string> };
+          const joined = args.join(" ");
+          if (joined.includes("--version")) {
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.encodeText(Stream.make("2.1.76 (Claude Code)\n")),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          }
+          if (joined.includes("auth status")) {
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(2),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.encodeText(
+                  Stream.make(
+                    JSON.stringify({
+                      loggedIn: true,
+                      authMethod: "claude.ai",
+                      subscriptionType: "max",
+                    }),
+                  ),
+                ),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          }
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(3),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.encodeText(
+                Stream.make(
+                  `${JSON.stringify({
+                    type: "rate_limit_event",
+                    rate_limit_info: {
+                      rateLimitType: "five_hour",
+                      utilization: 1,
+                      resetsAt: 1_790_000_000,
+                    },
+                  })}\n${JSON.stringify({
+                    type: "result",
+                    subtype: "success",
+                    result: "ok",
+                  })}\n`,
+                ),
+              ),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        });
+
+        const claudeId = ProviderInstanceId.make("claude-redeem-live");
+        const siblingId = ProviderInstanceId.make("sibling-redeem-blocked");
+        const claudeKind = ProviderDriverKind.make("claudeAgent");
+        const secretRef: SecretReference = {
+          provider: SecretProviderId.make("personal"),
+          reference: "op://Private/SiblingRedeem/key",
+        };
+        const claudeConfig = makeClaudeConfig({
+          enabled: true,
+          binaryPath: "claude",
+          homePath: claudeHome,
+        });
+
+        const settingsLayer = ServerSettings.ServerSettingsService.layerTest({
+          providerInstances: {
+            [claudeId]: {
+              driver: claudeKind,
+              displayName: "Claude Redeem",
+              enabled: true,
+              usageAccess: "allowed",
+              config: claudeConfig,
+            },
+          },
+        }).pipe(Layer.provide(NodeServices.layer));
+
+        yield* Effect.gen(function* () {
+          const serverSettings = yield* ServerSettings.ServerSettingsService;
+          const settingsChanges = yield* serverSettings.subscribeChanges;
+          const initialSettings = yield* serverSettings.getSettings;
+          const initialConfigMap =
+            ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap(initialSettings);
+
+          const secretReadStarted = yield* Deferred.make<void>();
+          const secretReadRelease = yield* Deferred.make<void>();
+          const resolverLayer = Layer.succeed(SecretResolver.SecretResolver, {
+            label: (provider) => Effect.succeed(provider),
+            read: (references) =>
+              Deferred.succeed(secretReadStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(secretReadRelease)),
+                Effect.as(references.map(() => "resolved-secret")),
+              ),
+            invalidate: () => Effect.void,
+          });
+
+          const built = yield* makeProviderInstanceRegistry<ClaudeDriverEnv>({
+            drivers: [ClaudeDriver],
+            configMap: { [claudeId]: initialConfigMap[claudeId]! },
+            getUsageAccessRevocationGeneration: serverSettings.getUsageAccessRevocationGeneration,
+            getUsageAccessState: serverSettings.getUsageAccessState,
+          }).pipe(
+            Effect.provide(resolverLayer),
+            Effect.provideService(FileSystem.FileSystem, spyFs),
+            Effect.provideService(HttpClient.HttpClient, client),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(HostProcess.Platform, "linux"),
+          );
+
+          const watcherLayer = ProviderInstanceRegistryHydration.layerSettingsWatcher(
+            settingsChanges,
+            initialSettings,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(
+                ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+                built.mutator,
+              ),
+            ),
+            Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, serverSettings)),
+          );
+          yield* Layer.build(watcherLayer);
+
+          const claudeInstance = (yield* built.registry.getInstance(claudeId))!;
+          const initialSnap = yield* claudeInstance.snapshot.refresh;
+          expect(initialSnap.auth.workspaceId).toBe("org-redeem-1");
+          expect(initialSnap.usageLimits?.resetCredits?.nextCreditId).toBe("grant_a");
+          const credentialReadsBeforeRevoke = credentialFileReads;
+          const httpRequestsBeforeRevoke = httpRequests;
+
+          // Revoke usageAccess on Claude AND add siblingId with a secret so reconcile blocks.
+          yield* serverSettings.updateSettings({
+            providerInstances: {
+              [claudeId]: {
+                driver: claudeKind,
+                displayName: "Claude Redeem",
+                enabled: true,
+                usageAccess: "denied",
+                config: claudeConfig,
+              },
+              [siblingId]: {
+                driver: claudeKind,
+                displayName: "Sibling Blocked",
+                enabled: true,
+                config: claudeConfig,
+                environment: [{ name: "ANTHROPIC_API_KEY", value: secretRef, sensitive: true }],
+              },
+            },
+          });
+          yield* Deferred.await(secretReadStarted);
+
+          // Without calling refresh(): direct redemption must fail immediately with 0 credential reads and 0 HTTP calls!
+          const deniedOutcome = yield* claudeInstance.consumeResetCredit!(undefined).pipe(
+            Effect.result,
+          );
+          expect(deniedOutcome._tag).toBe("Failure");
+          expect(credentialFileReads).toBe(credentialReadsBeforeRevoke);
+          expect(httpRequests).toBe(httpRequestsBeforeRevoke);
+
+          // Even after rapid re-grant while reconcile is still blocked and no new probe ran:
+          // cached pre-revocation resetCredits are stripped live -> returns "noCredit" with 0 credential reads!
+          yield* serverSettings.updateSettings({
+            providerInstances: {
+              [claudeId]: {
+                driver: claudeKind,
+                displayName: "Claude Redeem",
+                enabled: true,
+                usageAccess: "allowed",
+                config: claudeConfig,
+              },
+              [siblingId]: {
+                driver: claudeKind,
+                displayName: "Sibling Blocked",
+                enabled: true,
+                config: claudeConfig,
+                environment: [{ name: "ANTHROPIC_API_KEY", value: secretRef, sensitive: true }],
+              },
+            },
+          });
+          const staleRegrantOutcome = yield* claudeInstance.consumeResetCredit!(undefined).pipe(
+            Effect.result,
+          );
+          expect(staleRegrantOutcome).toEqual(
+            expect.objectContaining({ _tag: "Success", success: "noCredit" }),
+          );
+          expect(credentialFileReads).toBe(credentialReadsBeforeRevoke);
+          expect(httpRequests).toBe(httpRequestsBeforeRevoke);
+
+          yield* Deferred.succeed(secretReadRelease, undefined);
+        }).pipe(Effect.provide(settingsLayer), Effect.scoped);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "aborts Claude reset-credit redemption with 0 HTTP requests when usageAccess is revoked while reading .credentials.json",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const claudeHome = yield* baseFs.makeTempDirectoryScoped({
+          prefix: "t3-claude-redeem-inflight-cred-",
+        });
+        const credentialsPath = path.join(claudeHome, ".credentials.json");
+        yield* baseFs.writeFileString(
+          credentialsPath,
+          JSON.stringify({ claudeAiOauth: { accessToken: "secret-oauth-token" } }),
+        );
+        yield* baseFs.writeFileString(
+          path.join(claudeHome, ".claude.json"),
+          JSON.stringify({ oauthAccount: { organizationUuid: "org-redeem-2" } }),
+        );
+
+        const credReadStarted = yield* Deferred.make<void>();
+        const credReadRelease = yield* Deferred.make<void>();
+        let gateCredentialsRead = false;
+        const spyFs = FileSystem.FileSystem.of({
+          ...baseFs,
+          readFileString: (filePath, encoding) =>
+            Effect.suspend(() => {
+              if (gateCredentialsRead && path.resolve(filePath) === path.resolve(credentialsPath)) {
+                gateCredentialsRead = false;
+                return Deferred.succeed(credReadStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(credReadRelease)),
+                  Effect.andThen(baseFs.readFileString(filePath, encoding)),
+                );
+              }
+              return baseFs.readFileString(filePath, encoding);
+            }),
+        });
+
+        let redeemHttpRequests = 0;
+        const client = HttpClient.make((request) =>
+          Effect.sync(() => {
+            if (request.url.endsWith("/api/oauth/usage")) {
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  cedar_ember: {
+                    eligible: true,
+                    next_grant_id: "grant_b",
+                    grants: [{ id: "grant_b", resets_left: 1, usable_now: true }],
+                  },
+                }),
+              );
+            }
+            if (request.url.includes("/reset_rate_limits")) {
+              redeemHttpRequests += 1;
+            }
+            return HttpClientResponse.fromWeb(request, Response.json({ result: "reset" }));
+          }),
+        );
+
+        const query = vi.spyOn(ClaudeSdk, "query").mockImplementation(
+          () =>
+            ({
+              initializationResult: () =>
+                Promise.resolve({
+                  commands: [],
+                  account: {
+                    email: "claude-redeem2@example.com",
+                    subscriptionType: "max",
+                    tokenSource: "oauth",
+                  },
+                }),
+              usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
+                rate_limits_available: true,
+                rate_limits: {
+                  five_hour: { utilization: 100, resets_at: "2026-07-18T14:39:00Z" },
+                },
+              }),
+            }) as unknown as ReturnType<typeof ClaudeSdk.query>,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
+
+        const spawner = ChildProcessSpawner.make((command) => {
+          const { args } = command as unknown as { readonly args: ReadonlyArray<string> };
+          const joined = args.join(" ");
+          if (joined.includes("--version")) {
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.encodeText(Stream.make("2.1.76 (Claude Code)\n")),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          }
+          if (joined.includes("auth status")) {
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(2),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.encodeText(
+                  Stream.make(
+                    JSON.stringify({
+                      loggedIn: true,
+                      authMethod: "claude.ai",
+                      subscriptionType: "max",
+                    }),
+                  ),
+                ),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          }
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(3),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.encodeText(
+                Stream.make(
+                  `${JSON.stringify({
+                    type: "rate_limit_event",
+                    rate_limit_info: {
+                      rateLimitType: "five_hour",
+                      utilization: 1,
+                      resetsAt: 1_790_000_000,
+                    },
+                  })}\n${JSON.stringify({
+                    type: "result",
+                    subtype: "success",
+                    result: "ok",
+                  })}\n`,
+                ),
+              ),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        });
+
+        const claudeId = ProviderInstanceId.make("claude-redeem-inflight");
+        const claudeKind = ProviderDriverKind.make("claudeAgent");
+        const claudeConfig = makeClaudeConfig({
+          enabled: true,
+          binaryPath: "claude",
+          homePath: claudeHome,
+        });
+
+        const settingsLayer = ServerSettings.ServerSettingsService.layerTest({
+          providerInstances: {
+            [claudeId]: {
+              driver: claudeKind,
+              displayName: "Claude Redeem Inflight",
+              enabled: true,
+              usageAccess: "allowed",
+              config: claudeConfig,
+            },
+          },
+        }).pipe(Layer.provide(NodeServices.layer));
+
+        yield* Effect.gen(function* () {
+          const serverSettings = yield* ServerSettings.ServerSettingsService;
+          const initialSettings = yield* serverSettings.getSettings;
+          const initialConfigMap =
+            ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap(initialSettings);
+
+          const built = yield* makeProviderInstanceRegistry<ClaudeDriverEnv>({
+            drivers: [ClaudeDriver],
+            configMap: { [claudeId]: initialConfigMap[claudeId]! },
+            getUsageAccessRevocationGeneration: serverSettings.getUsageAccessRevocationGeneration,
+            getUsageAccessState: serverSettings.getUsageAccessState,
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, spyFs),
+            Effect.provideService(HttpClient.HttpClient, client),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(HostProcess.Platform, "linux"),
+          );
+
+          const claudeInstance = (yield* built.registry.getInstance(claudeId))!;
+          const initialSnap = yield* claudeInstance.snapshot.refresh;
+          expect(initialSnap.usageLimits?.resetCredits?.nextCreditId).toBe("grant_b");
+
+          // Arm the Deferred gate on .credentials.json, start redemption, and revoke mid-read.
+          gateCredentialsRead = true;
+          const redeemFiber = yield* claudeInstance.consumeResetCredit!(undefined).pipe(
+            Effect.result,
+            Effect.forkChild,
+          );
+          yield* Deferred.await(credReadStarted);
+
+          yield* serverSettings.updateSettings({
+            providerInstances: {
+              [claudeId]: {
+                driver: claudeKind,
+                displayName: "Claude Redeem Inflight",
+                enabled: true,
+                usageAccess: "denied",
+                config: claudeConfig,
+              },
+            },
+          });
+
+          yield* Deferred.succeed(credReadRelease, undefined);
+          const outcome = yield* Fiber.join(redeemFiber);
+          expect(outcome._tag).toBe("Failure");
+          expect(redeemHttpRequests).toBe(0);
+        }).pipe(Effect.provide(settingsLayer), Effect.scoped);
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

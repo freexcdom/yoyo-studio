@@ -67,4 +67,13 @@ describe("filterSettingsSections", () => {
   it("drops sections that start empty", () => {
     expect(filterSettingsSections([{ rows: [] }, ...SECTIONS], "").length).toBe(SECTIONS.length);
   });
+
+  it("finds Threads by auto-lighten and fresh context keywords", () => {
+    const sections = [
+      { title: "Server settings", rows: [{ id: "SettingsThreads", label: "Threads" }] },
+    ];
+    for (const query of ["auto-lighten", "long threads", "fresh context"]) {
+      expect(filterSettingsSections(sections, query)).toEqual(sections);
+    }
+  });
 });

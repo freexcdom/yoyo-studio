@@ -11,6 +11,7 @@ import { RELEASED_COMPLETION_GRACE_MS } from "./ThreadNotificationCoordinator.lo
 const state = vi.hoisted(() => ({
   mode: "notifications",
   inApp: false,
+  muteAgentTriggeredCompletions: true,
   toast: vi.fn(),
   closeToast: vi.fn(),
   shells: null as unknown as { set: (id: string, value: unknown) => void },
@@ -76,6 +77,7 @@ vi.mock(import("../hooks/useSettings"), async (original) => ({
   getClientSettings: (() => ({
     notificationMode: state.mode,
     inAppNotificationsEnabled: state.inApp,
+    muteAgentTriggeredCompletions: state.muteAgentTriggeredCompletions,
   })) as never,
 }));
 vi.mock(import("../threadNotifications"), async (original) => ({
@@ -117,8 +119,11 @@ const thread = {
   hasPendingApprovals: false,
   hasPendingUserInput: false,
   pendingRequestId: "request-1",
-  session: null as { status: string } | null,
+  session: null as { status: string; lastErrorClass?: string | null } | null,
   latestTurn: { turnId: "turn", state: "running", completedAt: null as string | null },
+  latestUserMessageAt: null as string | null,
+  latestUserAuthoredMessageAt: undefined as string | null | undefined,
+  latestRunAgentTriggered: undefined as boolean | undefined,
 };
 let focused = false;
 let visibility = "visible";
@@ -160,7 +165,22 @@ function toV2ThreadShell(input: typeof thread) {
         ? { id: input.pendingRequestId, kind: "command", createdAt: SHELL_NOW }
         : null,
     latestVisibleMessage: null,
-    latestUserMessageAt: null,
+    latestUserMessageAt: input.latestUserMessageAt
+      ? DateTime.makeUnsafe(input.latestUserMessageAt)
+      : null,
+    ...(input.latestUserAuthoredMessageAt === undefined
+      ? {}
+      : {
+          latestUserAuthoredMessageAt: input.latestUserAuthoredMessageAt
+            ? DateTime.makeUnsafe(input.latestUserAuthoredMessageAt)
+            : null,
+        }),
+    ...(input.session?.lastErrorClass === undefined
+      ? {}
+      : { lastErrorClass: input.session.lastErrorClass }),
+    ...(input.latestRunAgentTriggered === undefined
+      ? {}
+      : { latestRunAgentTriggered: input.latestRunAgentTriggered }),
     hasActionableProposedPlan: false,
     itemCount: 0,
     visibleItemCount: 0,
@@ -199,6 +219,7 @@ function setup() {
   stack.defer(() => testRegistry.dispose());
   state.mode = "notifications";
   state.inApp = false;
+  state.muteAgentTriggeredCompletions = true;
   state.settingsListeners.clear();
   registry.set(environmentIdsAtom, ["one", "two"]);
   state.shells.set("one", shell());
@@ -466,4 +487,92 @@ it("opening a thread or removing its environment closes only its in-app toasts, 
   state.inApp = false;
   app.changeSettings();
   expect(state.closeToast.mock.calls.slice(3)).toEqual([["one-other"]]);
+});
+
+it("mutes agent-triggered completions (toast, desktop, sound, badge) while still alerting approvals, inputs, limits, and failures", async () => {
+  await using app = setup();
+  state.mode = "notifications-and-sound";
+  state.inApp = true;
+  state.muteAgentTriggeredCompletions = true;
+  focused = false;
+
+  const agentBase = {
+    latestUserMessageAt: "2026-09-13T07:04:00.000Z",
+    latestUserAuthoredMessageAt: "2026-09-13T07:00:00.000Z",
+    latestRunAgentTriggered: true,
+  };
+  state.shells.set("one", shell(agentBase));
+  app.start();
+
+  // Agent-triggered completion is completely muted (no desktop notification, no toast, no sound, no badge).
+  state.shells.set(
+    "one",
+    shell({
+      ...agentBase,
+      latestTurn: { turnId: "turn", state: "completed", completedAt: "2026-09-13T07:05:00.000Z" },
+    }),
+  );
+  expect(TestNotification.sent).toHaveLength(0);
+  expect(state.toast).not.toHaveBeenCalled();
+  expect(state.sound).not.toHaveBeenCalled();
+  expect(state.badge).not.toHaveBeenCalledWith(1);
+
+  // A user-started run steered by a bot advances latestUserMessageAt past latestUserAuthoredMessageAt,
+  // but latestRunAgentTriggered is false so the user still receives the completion alert.
+  state.shells.set(
+    "one",
+    shell({
+      ...agentBase,
+      latestRunAgentTriggered: false,
+      latestTurn: {
+        turnId: "turn-steered",
+        state: "completed",
+        completedAt: "2026-09-13T07:05:30.000Z",
+      },
+    }),
+  );
+  expect(TestNotification.sent.map(({ title }) => title)).toEqual(["Thread completed"]);
+
+  // Approvals, user input, usage limits, and failures MUST still notify even for agent-triggered turns.
+  state.shells.set("one", shell({ ...agentBase, hasPendingApprovals: true }));
+  state.shells.set(
+    "one",
+    shell({ ...agentBase, hasPendingUserInput: true, pendingRequestId: "request-2" }),
+  );
+  state.shells.set(
+    "one",
+    shell({
+      ...agentBase,
+      session: { status: "error", lastErrorClass: "usage_limit" },
+      latestTurn: { turnId: "turn-2", state: "error", completedAt: "2026-09-13T07:06:00.000Z" },
+    }),
+  );
+  state.shells.set(
+    "one",
+    shell({
+      ...agentBase,
+      session: { status: "error", lastErrorClass: null },
+      latestTurn: { turnId: "turn-3", state: "error", completedAt: "2026-09-13T07:07:00.000Z" },
+    }),
+  );
+  expect(TestNotification.sent.map(({ title }) => title)).toEqual([
+    "Thread completed",
+    "Approval needed",
+    "Input needed",
+    "Usage limit reached",
+    "Thread failed",
+  ]);
+
+  // Turning the setting off restores completion alerts for agent-triggered turns.
+  state.muteAgentTriggeredCompletions = false;
+  app.changeSettings();
+  state.shells.set(
+    "one",
+    shell({
+      ...agentBase,
+      latestTurn: { turnId: "turn-4", state: "completed", completedAt: "2026-09-13T07:08:00.000Z" },
+    }),
+  );
+  expect(TestNotification.sent.at(-1)?.title).toBe("Thread completed");
+  expect(state.sound).toHaveBeenCalled();
 });

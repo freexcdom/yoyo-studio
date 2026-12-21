@@ -1,4 +1,8 @@
-import type { ProviderUserInputAnswers, UserInputQuestion } from "@t3tools/contracts";
+import {
+  isNotedUserInputAnswer,
+  type ProviderUserInputAnswers,
+  type UserInputQuestion,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -1209,12 +1213,47 @@ function normalizeAnswerForXAi(
   question: XAiAskUserQuestionRequestParams["questions"][number],
   answer: unknown,
 ): NormalizedXAiAnswer | undefined {
+  const optionByLabel = new Map(question.options.map((option) => [option.label, option]));
+  if (isNotedUserInputAnswer(answer)) {
+    const values = answerValues(answer.selectedOptionValues);
+    const noteText = trimmed(answer.optionNote);
+    if (values.length === 0 && !noteText) {
+      return undefined;
+    }
+    const resolvedValues = values.map((value) => ({
+      value,
+      option: optionByLabel.get(value),
+    }));
+    const selectedLabels = resolvedValues.flatMap(({ option }) => (option ? [option.label] : []));
+    const notes = [
+      ...resolvedValues.flatMap(({ option, value }) => (option ? [] : [value])),
+      ...(noteText ? [noteText] : []),
+    ];
+    const preview =
+      question.multiSelect === true
+        ? undefined
+        : resolvedValues.map(({ option }) => trimmed(option?.preview)).find((value) => value);
+
+    const annotation =
+      preview || notes.length > 0
+        ? {
+            ...(preview ? { preview } : {}),
+            ...(notes.length > 0 ? { notes: notes.join("\n") } : {}),
+          }
+        : undefined;
+
+    return {
+      questionText: question.question,
+      selectedLabels: selectedLabels.length > 0 ? selectedLabels : ["Other"],
+      ...(annotation ? { annotation } : {}),
+    };
+  }
+
   const values = answerValues(answer);
   if (values.length === 0) {
     return undefined;
   }
 
-  const optionByLabel = new Map(question.options.map((option) => [option.label, option]));
   const resolvedValues = values.map((value) => ({
     value,
     option: optionByLabel.get(value),

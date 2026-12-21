@@ -376,6 +376,45 @@ describe("resolveSidebarRowStatus", () => {
       expect(resolveThreadStatusPill({ thread: stopped })).toBeNull();
     }
   });
+  it("mutes agent-triggered non-failed unseen completions when enabled while keeping failures and user turns", () => {
+    const botCompleted = {
+      ...failed,
+      runtime: { ...failedRuntime, status: "completed" as const, lastError: null },
+      latestRun: { ...makeLatestRun(), status: "completed" as const },
+      lastVisitedAt: "2026-03-09T10:01:00.000Z",
+      latestRunAgentTriggered: true,
+    };
+    const userCompleted = {
+      ...botCompleted,
+      latestRunAgentTriggered: false,
+    };
+    const botFailed = {
+      ...failed,
+      lastVisitedAt: "2026-03-09T10:01:00.000Z",
+      latestRunAgentTriggered: true,
+    };
+
+    expect(hasUnseenCompletion(botCompleted, { muteAgentTriggeredCompletions: true })).toBe(false);
+    expect(hasUnseenCompletion(botCompleted, { muteAgentTriggeredCompletions: false })).toBe(true);
+    expect(
+      resolveThreadStatusPill({ thread: botCompleted, muteAgentTriggeredCompletions: true }),
+    ).toBeNull();
+    expect(
+      resolveSidebarFolderDot([botCompleted], { muteAgentTriggeredCompletions: true }),
+    ).toBeNull();
+    expect(resolveSidebarFolderDot([botCompleted], { muteAgentTriggeredCompletions: false })).toBe(
+      "unread",
+    );
+
+    expect(hasUnseenCompletion(userCompleted, { muteAgentTriggeredCompletions: true })).toBe(true);
+    expect(
+      resolveThreadStatusPill({ thread: userCompleted, muteAgentTriggeredCompletions: true }),
+    ).toMatchObject({ label: "Completed" });
+    expect(hasUnseenCompletion(botFailed, { muteAgentTriggeredCompletions: true })).toBe(true);
+    expect(resolveSidebarFolderDot([botFailed], { muteAgentTriggeredCompletions: true })).toBe(
+      "failed",
+    );
+  });
 });
 
 describe("searchSidebarThreads", () => {

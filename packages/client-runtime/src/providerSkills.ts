@@ -3,11 +3,16 @@ import {
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
   PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
+  type ProjectId,
   type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
+  type ServerSettings,
+  type ThreadToolOverrides,
 } from "@t3tools/contracts";
+import { isSameOrInsideProjectPath, normalizeProjectPathForComparison } from "@t3tools/shared/path";
+import { mergeProjectDisabledSkills } from "@t3tools/shared/projectSettings";
 import { Atom } from "effect/reactivity";
 
 import { deadlineStore } from "./clock.ts";
@@ -119,11 +124,207 @@ function hasCurrentProviderWorkspaceSnapshot(
   );
 }
 
+export interface ResolveProviderSkillsOptions {
+  readonly settings?:
+    | Partial<
+        Pick<
+          ServerSettings,
+          | "disabledSkills"
+          | "projectSettingsOverrides"
+          | "disabledGlobalSkillNames"
+          | "disabledSkillsByProject"
+        >
+      >
+    | null
+    | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly projects?:
+    | ReadonlyArray<{
+        readonly id?: ProjectId | undefined;
+        readonly projectId?: ProjectId | undefined;
+        readonly workspaceRoot: string;
+        readonly deletedAt?: unknown;
+      }>
+    | undefined;
+  /** All providers in the environment so same-named skills aggregate paths identically to server tools.list. */
+  readonly providers?: ReadonlyArray<ServerProvider> | null | undefined;
+  /** Thread-level skill switches, applied by native skill name on top of settings policy. */
+  readonly toolOverrides?: ThreadToolOverrides | null | undefined;
+}
+
+function extractProviderSkillFolderSlug(skillPath: string): string | null {
+  const normalized = normalizePathSeparators(skillPath).trim().replace(/\/+$/, "");
+  if (!normalized) return null;
+  const segments = normalized.split("/").filter((segment) => segment.length > 0);
+  if (segments.length < 2) return null;
+  const last = segments[segments.length - 1]?.toLowerCase();
+  if (last !== "skill.md") return null;
+  const parent = segments[segments.length - 2]?.trim();
+  return parent && parent.length > 0 ? parent.toLowerCase() : null;
+}
+
+function isSkillMatchedBySet(
+  skill: Pick<ServerProviderSkill, "name" | "path">,
+  disabledSet: ReadonlySet<string>,
+): boolean {
+  if (disabledSet.size === 0) return false;
+  const normalizedName = skill.name.trim().toLowerCase();
+  if (normalizedName.length > 0 && disabledSet.has(normalizedName)) {
+    return true;
+  }
+  const folderSlug = extractProviderSkillFolderSlug(skill.path);
+  return folderSlug !== null && disabledSet.has(folderSlug);
+}
+
+function resolveProjectIdForSkills(
+  cwd: string | null | undefined,
+  options: ResolveProviderSkillsOptions | undefined,
+): ProjectId | null {
+  if (options?.projectId) {
+    return options.projectId;
+  }
+  if (!cwd || !options?.projects || options.projects.length === 0) {
+    return null;
+  }
+  let bestId: ProjectId | null = null;
+  let bestLength = -1;
+  for (const project of options.projects) {
+    if (project.deletedAt != null) continue;
+    const candidateId = project.id ?? project.projectId;
+    if (!candidateId || !project.workspaceRoot) continue;
+    if (!isSameOrInsideProjectPath(project.workspaceRoot, cwd)) continue;
+    const rootLength = normalizeProjectPathForComparison(project.workspaceRoot).length;
+    if (rootLength > bestLength) {
+      bestLength = rootLength;
+      bestId = candidateId;
+    }
+  }
+  return bestId;
+}
+
+function applySkillDisablePolicy(
+  provider: ServerProvider,
+  skills: ServerProvider["skills"],
+  cwd: string | null | undefined,
+  options: ResolveProviderSkillsOptions | undefined,
+): ServerProvider["skills"] {
+  if (skills.length === 0) {
+    return skills;
+  }
+  const settings = options?.settings;
+  const projectId = resolveProjectIdForSkills(cwd, options);
+
+  const baseDisabledSet = new Set<string>();
+  if (settings) {
+    for (const name of settings.disabledGlobalSkillNames ?? []) {
+      const normalized = name.trim().toLowerCase();
+      if (normalized.length > 0) {
+        baseDisabledSet.add(normalized);
+      }
+    }
+    if (projectId) {
+      for (const name of settings.disabledSkillsByProject?.[projectId] ?? []) {
+        const normalized = name.trim().toLowerCase();
+        if (normalized.length > 0) {
+          baseDisabledSet.add(normalized);
+        }
+      }
+    }
+    const projectDisabled = mergeProjectDisabledSkills(
+      settings.disabledSkills ?? [],
+      projectId ? settings.projectSettingsOverrides?.[projectId]?.disabledSkills : undefined,
+    );
+    for (const name of projectDisabled) {
+      const normalized = name.trim().toLowerCase();
+      if (normalized.length > 0) {
+        baseDisabledSet.add(normalized);
+      }
+    }
+  }
+
+  const threadOverrideByName = new Map<string, boolean>();
+  for (const [name, on] of Object.entries(options?.toolOverrides?.skills ?? {})) {
+    const normalized = name.trim().toLowerCase();
+    if (normalized.length > 0) {
+      threadOverrideByName.set(normalized, on);
+    }
+  }
+
+  const hasPolicyDisabledSkill = skills.some((skill) => skill.disabledByPolicy === true);
+  if (baseDisabledSet.size === 0 && threadOverrideByName.size === 0 && !hasPolicyDisabledSkill) {
+    return skills;
+  }
+
+  // Aggregate paths for same-named skills across all providers in the workspace so completions
+  // match server-side resolveAgentTools/listAgentTools regardless of selected provider or ordering.
+  const allProviders: ServerProvider[] = [];
+  if (options?.providers && options.providers.length > 0) {
+    for (const candidate of options.providers) {
+      allProviders.push(candidate);
+    }
+    if (!allProviders.includes(provider)) {
+      allProviders.push(provider);
+    }
+  } else {
+    allProviders.push(provider);
+  }
+
+  const pathsByNameKey = new Map<string, Set<string>>();
+  for (const candidateProvider of allProviders) {
+    const candidateSkills =
+      resolveProviderWorkspaceSnapshot(candidateProvider, cwd)?.skills ?? candidateProvider.skills;
+    for (const candidateSkill of candidateSkills) {
+      if (!candidateSkill.enabled && candidateSkill.disabledByPolicy !== true) {
+        continue;
+      }
+      const key = candidateSkill.name.trim().toLowerCase();
+      if (key.length === 0) continue;
+      let pathSet = pathsByNameKey.get(key);
+      if (!pathSet) {
+        pathSet = new Set<string>();
+        pathsByNameKey.set(key, pathSet);
+      }
+      pathSet.add(candidateSkill.path);
+    }
+  }
+
+  let changed = false;
+  const filtered = skills.map((skill) => {
+    // Only skills transitioned true -> false by T3 policy (`disabledByPolicy: true`) can be
+    // re-enabled by thread overrides or policy removal; provider-native disables always stay off.
+    if (!skill.enabled && skill.disabledByPolicy !== true) {
+      return skill;
+    }
+    const normalizedName = skill.name.trim().toLowerCase();
+    const aggregatedPaths = pathsByNameKey.get(normalizedName);
+    let settingsDisabled = isSkillMatchedBySet(skill, baseDisabledSet);
+    if (!settingsDisabled && aggregatedPaths) {
+      for (const pathValue of aggregatedPaths) {
+        const slug = extractProviderSkillFolderSlug(pathValue);
+        if (slug !== null && baseDisabledSet.has(slug)) {
+          settingsDisabled = true;
+          break;
+        }
+      }
+    }
+    const explicitOverride = threadOverrideByName.get(normalizedName);
+    const finalEnabled = explicitOverride !== undefined ? explicitOverride : !settingsDisabled;
+    if (skill.enabled === finalEnabled) {
+      return skill;
+    }
+    changed = true;
+    return { ...skill, enabled: finalEnabled };
+  });
+  return changed ? filtered : skills;
+}
+
 export function resolveProviderSkillsForCwd(
   provider: ServerProvider,
   cwd: string | null | undefined,
+  options?: ResolveProviderSkillsOptions,
 ): ServerProvider["skills"] {
-  return resolveProviderWorkspaceSnapshot(provider, cwd)?.skills ?? provider.skills;
+  const baseSkills = resolveProviderWorkspaceSnapshot(provider, cwd)?.skills ?? provider.skills;
+  return applySkillDisablePolicy(provider, baseSkills, cwd, options);
 }
 
 export function resolveProviderSlashCommandsForCwd(

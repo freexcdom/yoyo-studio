@@ -2,8 +2,11 @@ import { assert, describe, it } from "@effect/vitest";
 
 import {
   AGENT_FEEDBACK_INSTRUCTIONS,
+  buildComputeModeInstructions,
   buildRuntimeInstructions,
+  COMPUTE_MODE_INSTRUCTIONS,
   PULL_REQUEST_LINKING_INSTRUCTIONS,
+  stripComputeModeInstructions,
 } from "./runtimeInstructions.ts";
 
 describe("buildRuntimeInstructions", () => {
@@ -153,5 +156,121 @@ describe("buildRuntimeInstructions", () => {
     assert.isAbove(shown, 0);
     assert.include(block, `\n- Not listed: ${128 - shown} more\n</workspace_folders>`);
     assert.isBelow(new TextEncoder().encode(block).length, 4000);
+  });
+
+  it("omits compute mode when undefined and injects silent routing rules for each tier", () => {
+    assert.equal(buildComputeModeInstructions(undefined), "");
+    assert.notInclude(buildRuntimeInstructions({ harness: "Codex" }), "<compute_mode");
+
+    for (const computeMode of ["mixed", "google_only", "codex_only"] as const) {
+      const standalone = buildComputeModeInstructions(computeMode);
+      assert.include(standalone, `<compute_mode mode="${computeMode}">`);
+      assert.include(standalone, COMPUTE_MODE_INSTRUCTIONS[computeMode]);
+      assert.include(standalone, "</compute_mode>");
+
+      const combined = buildRuntimeInstructions({
+        harness: "Antigravity",
+        pullRequestLinking: false,
+        computeMode,
+      });
+      assert.include(combined, standalone);
+    }
+
+    assert.include(buildComputeModeInstructions("google_only"), "Gemini Helium");
+    assert.include(buildComputeModeInstructions("google_only"), "Do not wait for Codex");
+    assert.include(buildComputeModeInstructions("codex_only"), "gpt-6.3-astra");
+    assert.include(buildComputeModeInstructions("codex_only"), "Do not wait for Google");
+  });
+
+  it("strips exact injected computeMode blocks without altering user indentation or mid-message quotes", () => {
+    for (const mode of ["mixed", "google_only", "codex_only"] as const) {
+      const injected = buildComputeModeInstructions(mode);
+      const splitMidTag = `${injected.slice(0, 7)}\n${injected.slice(7)}`;
+      const splitMidBody = `${injected.slice(0, 40)}\r\n${injected.slice(40)}`;
+      assert.equal(stripComputeModeInstructions(injected), "");
+      assert.equal(stripComputeModeInstructions(splitMidTag), "");
+      assert.equal(stripComputeModeInstructions(splitMidBody), "");
+      assert.equal(stripComputeModeInstructions(`帮我看看顶部栏\n\n${injected}`), "帮我看看顶部栏");
+      assert.equal(
+        stripComputeModeInstructions(`帮我看看顶部栏\n${splitMidBody}`),
+        "帮我看看顶部栏",
+      );
+      assert.equal(
+        stripComputeModeInstructions(`    const x = 1;\n\n${injected}`),
+        "    const x = 1;",
+      );
+      const multiFolderPolicy = {
+        cwd: "/work/app",
+        workspace: {
+          folders: [
+            { name: "api", path: "/work/api", isGitRepository: true },
+            { name: "web", path: "/work/web", isGitRepository: true },
+          ],
+          extraRoots: [],
+        },
+      } as const;
+      const multiFolderRuntime = buildRuntimeInstructions({
+        harness: "Antigravity",
+        pullRequestLinking: false,
+        computeMode: mode,
+        runtimePolicy: multiFolderPolicy,
+      });
+      const expectedWithoutComputeMode = buildRuntimeInstructions({
+        harness: "Antigravity",
+        pullRequestLinking: false,
+        runtimePolicy: multiFolderPolicy,
+      });
+      assert.equal(stripComputeModeInstructions(multiFolderRuntime), expectedWithoutComputeMode);
+
+      // Verbatim user quotes mid-message or inline must not be deleted.
+      const midQuote = `用户引用：\n${injected}\n这是什么？`;
+      assert.equal(stripComputeModeInstructions(midQuote), midQuote);
+      const inlineQuote = `> ${injected}`;
+      assert.equal(stripComputeModeInstructions(inlineQuote), inlineQuote);
+
+      // Multi-folder runtime instructions split inside </runtime_info>, <compute_mode>, and <workspace_folders>.
+      const splitMultiFolder = multiFolderRuntime
+        .replace("</runtime_info>", "</runtime_\ninfo>")
+        .replace("<compute_mode", "<compute_\nmode")
+        .replace("<workspace_folders>", "<workspace_\nfolders>")
+        .replace("</workspace_folders>", "</workspace_\nfolders>");
+      const strippedMultiFolder = stripComputeModeInstructions(`检查多目录\n\n${splitMultiFolder}`);
+      assert.notInclude(strippedMultiFolder, "<compute_mode");
+      assert.notInclude(strippedMultiFolder, "<compute_\nmode");
+      assert.notInclude(strippedMultiFolder, "Global compute mode:");
+      assert.include(strippedMultiFolder, "</runtime_\ninfo>");
+      assert.include(strippedMultiFolder, "<workspace_\nfolders>");
+
+      // Fenced xml user quote containing full runtime instructions + trailing real injected block:
+      // must keep the quoted fenced block verbatim and strip only the trailing injected block.
+      const singleRuntime = buildRuntimeInstructions({
+        harness: "Antigravity",
+        pullRequestLinking: false,
+        computeMode: mode,
+      });
+      const fencedPrompt = `请看示例：\n\`\`\`xml\n${singleRuntime}\n\`\`\`\n\n${singleRuntime}`;
+      const strippedFenced = stripComputeModeInstructions(fencedPrompt);
+      assert.equal(
+        strippedFenced,
+        `请看示例：\n\`\`\`xml\n${singleRuntime}\n\`\`\`\n\n${singleRuntime.replace(`\n\n${injected}`, "")}`,
+      );
+
+      // Fenced xml user quote with truncated `<workspace_folders>\n...` followed by a real
+      // trailing multi-folder runtime block: must preserve the quoted block and strip only the real trailing one.
+      const quotedMixedRuntime = buildRuntimeInstructions({
+        harness: "Antigravity",
+        pullRequestLinking: false,
+        computeMode: "mixed",
+      });
+      const truncatedFencePrompt = `截断日志：\n\`\`\`xml\n${quotedMixedRuntime}\n\n<workspace_folders>\n...\n\`\`\`\n\n${multiFolderRuntime}`;
+      const strippedTruncatedFence = stripComputeModeInstructions(truncatedFencePrompt);
+      assert.equal(
+        strippedTruncatedFence,
+        `截断日志：\n\`\`\`xml\n${quotedMixedRuntime}\n\n<workspace_folders>\n...\n\`\`\`\n\n${expectedWithoutComputeMode}`,
+      );
+    }
+
+    const userAuthored = 'Fix <compute_mode mode="mixed">custom example</compute_mode> parsing';
+    assert.equal(stripComputeModeInstructions(userAuthored), userAuthored);
   });
 });

@@ -11,7 +11,14 @@ import * as Semaphore from "effect/Semaphore";
 import * as Electron from "electron";
 import { msg } from "gt-i18n";
 
-import { type DesktopSnapShotEvent, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
+import {
+  type DesktopMainWindowRouteTarget,
+  type DesktopRoomsWindowOpenInput,
+  type DesktopRoomsWindowState,
+  type DesktopRoomsWindowTarget,
+  type DesktopSnapShotEvent,
+  DEFAULT_CLIENT_SETTINGS,
+} from "@t3tools/contracts";
 
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopClerk from "../app/DesktopClerk.ts";
@@ -25,8 +32,12 @@ import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import {
+  MAIN_WINDOW_NAVIGATE_ROOMS_CHANNEL,
+  MAIN_WINDOW_NAVIGATE_ROUTE_CHANNEL,
   MENU_ACTION_CHANNEL,
   QUIT_SHORTCUT_CHANNEL,
+  ROOMS_WINDOW_NAVIGATE_CHANNEL,
+  ROOMS_WINDOW_STATE_CHANNEL,
   SNAP_SHOT_EVENT_CHANNEL,
   TRACKPAD_SCROLL_BEGIN_CHANNEL,
   TRACKPAD_SCROLL_END_CHANNEL,
@@ -147,6 +158,21 @@ export class DesktopWindow extends Context.Service<
     readonly zoomMain: (direction: MainWindowZoomDirection) => Effect.Effect<void>;
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
+    readonly setCloseToTray?: (enabled: boolean) => Effect.Effect<void>;
+    readonly openRoomsWindow: (
+      input?: DesktopRoomsWindowOpenInput,
+    ) => Effect.Effect<DesktopRoomsWindowState, DesktopWindowError>;
+    readonly closeRoomsWindow: Effect.Effect<void>;
+    readonly dockRoomsToMainWindow: (
+      input?: DesktopRoomsWindowTarget,
+    ) => Effect.Effect<void, DesktopWindowError>;
+    readonly openRouteInMainWindow: (
+      target: DesktopMainWindowRouteTarget,
+    ) => Effect.Effect<void, DesktopWindowError>;
+    readonly setRoomsWindowAlwaysOnTop: (
+      alwaysOnTop: boolean,
+    ) => Effect.Effect<DesktopRoomsWindowState>;
+    readonly getRoomsWindowState: Effect.Effect<DesktopRoomsWindowState>;
   }
 >()("@t3tools/desktop/window/DesktopWindow") {}
 
@@ -239,6 +265,14 @@ function readDisplayBoundsOrEmpty(): readonly DisplayBounds[] {
   }
 }
 
+function readDisplayAreasOrEmpty(): readonly DisplayBounds[] {
+  try {
+    return Electron.screen.getAllDisplays().map((display) => display.workArea ?? display.bounds);
+  } catch {
+    return [];
+  }
+}
+
 function windowBoundsEqual(
   left: DesktopAppSettings.DesktopWindowBounds,
   right: DesktopAppSettings.DesktopWindowBounds,
@@ -262,6 +296,108 @@ export function resolveInitialMainWindowBounds(
     return persistedBounds;
   }
   return DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE;
+}
+
+function resolveInitialRoomsWindowBounds(
+  persistedBounds: DesktopAppSettings.DesktopWindowBounds | null,
+  displays: readonly DisplayBounds[],
+): DesktopAppSettings.DesktopWindowBounds | { readonly width: number; readonly height: number } {
+  if (
+    persistedBounds !== null &&
+    displays.some((display) => windowFitsWithinDisplay(persistedBounds, display))
+  ) {
+    return persistedBounds;
+  }
+  const target = displays[0];
+  if (target === undefined) {
+    return DesktopAppSettings.DEFAULT_ROOMS_WINDOW_SIZE;
+  }
+  const maxWidth = Math.max(1, Math.floor(target.width));
+  const maxHeight = Math.max(1, Math.floor(target.height));
+  const width = Math.min(DesktopAppSettings.DEFAULT_ROOMS_WINDOW_SIZE.width, maxWidth);
+  const height = Math.min(DesktopAppSettings.DEFAULT_ROOMS_WINDOW_SIZE.height, maxHeight);
+  if (
+    width === DesktopAppSettings.DEFAULT_ROOMS_WINDOW_SIZE.width &&
+    height === DesktopAppSettings.DEFAULT_ROOMS_WINDOW_SIZE.height
+  ) {
+    return DesktopAppSettings.DEFAULT_ROOMS_WINDOW_SIZE;
+  }
+  return { width, height };
+}
+
+function isWindowUsablyVisibleOnDisplay(
+  windowBounds: DisplayBounds,
+  displayBounds: DisplayBounds,
+): boolean {
+  const horizontalOverlap =
+    Math.min(windowBounds.x + windowBounds.width, displayBounds.x + displayBounds.width) -
+    Math.max(windowBounds.x, displayBounds.x);
+  const verticalOverlap =
+    Math.min(windowBounds.y + windowBounds.height, displayBounds.y + displayBounds.height) -
+    Math.max(windowBounds.y, displayBounds.y);
+  const minVisibleWidth = Math.min(120, Math.max(1, windowBounds.width));
+  const minVisibleHeight = Math.min(60, Math.max(1, windowBounds.height));
+  const titlebarReachable =
+    windowBounds.y >= displayBounds.y - SAVED_BOUNDS_EDGE_TOLERANCE_PX &&
+    windowBounds.y <= displayBounds.y + displayBounds.height - 40;
+  return (
+    horizontalOverlap >= minVisibleWidth && verticalOverlap >= minVisibleHeight && titlebarReachable
+  );
+}
+
+function resolveVisibleReuseBounds(
+  currentBounds: DisplayBounds,
+  displays: readonly DisplayBounds[],
+): DesktopAppSettings.DesktopWindowBounds | null {
+  if (displays.length === 0) return null;
+  if (displays.some((display) => isWindowUsablyVisibleOnDisplay(currentBounds, display))) {
+    return null;
+  }
+  const target = displays[0]!;
+  const width = Math.min(
+    Math.max(1, Math.round(currentBounds.width)),
+    Math.max(1, Math.floor(target.width)),
+  );
+  const height = Math.min(
+    Math.max(1, Math.round(currentBounds.height)),
+    Math.max(1, Math.floor(target.height)),
+  );
+  return {
+    x: Math.round(target.x + Math.max(0, (target.width - width) / 2)),
+    y: Math.round(target.y + Math.max(0, (target.height - height) / 2)),
+    width,
+    height,
+  };
+}
+
+function mergeRoomsWindowTarget(
+  previous: DesktopRoomsWindowTarget | undefined,
+  next: DesktopRoomsWindowTarget | undefined,
+): DesktopRoomsWindowTarget {
+  const roomId = next?.roomId !== undefined ? next.roomId : previous?.roomId;
+  const view = next?.view !== undefined ? next.view : previous?.view;
+  return {
+    ...(roomId !== undefined ? { roomId } : {}),
+    ...(view !== undefined ? { view } : {}),
+  };
+}
+
+function buildDesktopRoomsWindowUrl(
+  applicationUrl: string,
+  target?: DesktopRoomsWindowTarget,
+): string {
+  const url = new URL(applicationUrl);
+  const params = new URLSearchParams();
+  params.set("standalone", "1");
+  const roomId = target?.roomId?.trim();
+  if (roomId) {
+    params.set("room", roomId);
+  }
+  if (target?.view && target.view !== "timeline") {
+    params.set("view", target.view);
+  }
+  url.hash = `/rooms?${params.toString()}`;
+  return url.toString();
 }
 
 function buildConnectingSplashDataUrl(shouldUseDarkColors: boolean): string {
@@ -400,17 +536,223 @@ export const make = Effect.gen(function* () {
   const backendReadyRef = yield* Ref.make(false);
   let backendHasStarted = false;
   let mainClosedDuringStartup = false;
+  let closeToTrayEnabled = environment.platform !== "darwin";
   const splashWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
   const context = yield* Effect.context<DesktopWindowRuntimeServices>();
   const runFork = Effect.runForkWith(context);
   const runPromise = Effect.runPromiseWith(context);
   const mainWindowMutex = yield* Semaphore.make(1);
+  const roomsWindowMutex = yield* Semaphore.make(1);
+  const roomsWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+  const closingRoomsWindows = new WeakSet<Electron.BrowserWindow>();
   const pendingMainReveals = new WeakMap<Electron.BrowserWindow, Effect.Effect<void>>();
+  const pendingRoomsReveals = new WeakMap<Electron.BrowserWindow, Effect.Effect<void>>();
+  const latestRoomsTargets = new WeakMap<Electron.BrowserWindow, DesktopRoomsWindowTarget>();
   const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
     Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
   );
+  const revealRooms = Effect.fn("desktop.window.revealRooms")((window: Electron.BrowserWindow) =>
+    Effect.suspend(() => pendingRoomsReveals.get(window) ?? electronWindow.reveal(window)),
+  );
   let flushMainWindowBounds: Effect.Effect<void> = Effect.void;
-  let remoteRequestHeaderOwner: Electron.BrowserWindow | null = null;
+  let flushRoomsWindowBounds: Effect.Effect<void> = Effect.void;
+  let roomsAlwaysOnTopOverride: boolean | null = null;
+  const remoteRequestHeaderSessions = new Map<
+    Pick<Electron.Session, "webRequest">,
+    { readonly webContentsIds: Set<number>; readonly detach: () => void }
+  >();
+  const attachRemoteRequestHeaders = (
+    session: Pick<Electron.Session, "webRequest">,
+    webContentsId: number,
+  ): (() => void) => {
+    let entry = remoteRequestHeaderSessions.get(session);
+    if (entry === undefined) {
+      const webContentsIds = new Set<number>();
+      const detach = installMainWindowRemoteRequestHeaderPolicy(session, {
+        desktopOrigin: getDesktopOrigin(environment.isDevelopment),
+        additionalWebContentsIds: () => webContentsIds,
+        clerkFrontendApiHostname: DesktopClerk.desktopClerkFrontendApiHostname,
+        devServerOrigin: Option.getOrUndefined(
+          Option.map(environment.devServerUrl, (url) => url.origin),
+        ),
+        isDevelopment: environment.isDevelopment,
+      });
+      entry = { webContentsIds, detach };
+      remoteRequestHeaderSessions.set(session, entry);
+    }
+    entry.webContentsIds.add(webContentsId);
+    let detached = false;
+    return () => {
+      if (detached) return;
+      detached = true;
+      const current = remoteRequestHeaderSessions.get(session);
+      if (current === undefined) return;
+      current.webContentsIds.delete(webContentsId);
+      if (current.webContentsIds.size === 0) {
+        remoteRequestHeaderSessions.delete(session);
+        current.detach();
+      }
+    };
+  };
+  const isRoomsWindowLive = (window: Electron.BrowserWindow): boolean =>
+    !window.isDestroyed() && !closingRoomsWindows.has(window);
+  const contextMenuContents = new WeakSet<Electron.WebContents>();
+
+  const installContextMenu = (
+    ownerWindow: Electron.BrowserWindow,
+    contents: Electron.WebContents,
+    isBrowserContents = false,
+  ): void => {
+    if (contextMenuContents.has(contents)) return;
+    contextMenuContents.add(contents);
+    contents.on("context-menu", (event, params) => {
+      event.preventDefault();
+      if (contents.isDestroyed() || ownerWindow.isDestroyed()) return;
+      // Right-clicking a guest may leave native editing roles targeting the host renderer.
+      contents.focus();
+
+      const menuTemplate: Electron.MenuItemConstructorOptions[] = [];
+
+      if (isBrowserContents) {
+        menuTemplate.push(
+          {
+            label: m(msg("Reload")),
+            click: () => {
+              if (!contents.isDestroyed()) contents.reload();
+            },
+          },
+          { type: "separator" },
+        );
+      }
+
+      if (params.misspelledWord) {
+        for (const suggestion of params.dictionarySuggestions.slice(0, 5)) {
+          menuTemplate.push({
+            label: suggestion,
+            click: () => {
+              if (!contents.isDestroyed()) contents.replaceMisspelling(suggestion);
+            },
+          });
+        }
+        if (params.dictionarySuggestions.length === 0) {
+          menuTemplate.push({ label: m(msg("No suggestions")), enabled: false });
+        }
+        menuTemplate.push({ type: "separator" });
+      }
+
+      if (Option.isSome(ElectronShell.parseSafeExternalUrl(params.linkURL))) {
+        menuTemplate.push(
+          {
+            label: m(msg("Copy Link")),
+            click: () => {
+              void runPromise(electronShell.copyText(params.linkURL));
+            },
+          },
+          { type: "separator" },
+        );
+      }
+
+      const mailtoAddress = parseMailtoAddress(params.linkURL);
+      if (Option.isSome(mailtoAddress)) {
+        menuTemplate.push(
+          {
+            label: m(msg("Copy Email Address")),
+            click: () => {
+              void runPromise(electronShell.copyText(mailtoAddress.value));
+            },
+          },
+          { type: "separator" },
+        );
+      }
+
+      if (params.mediaType === "image") {
+        menuTemplate.push({
+          label: m(msg("Copy Image")),
+          click: () => {
+            void runPromise(
+              Effect.tryPromise({
+                try: () => copyContextMenuImage(contents, params),
+                catch: (cause) => new ContextMenuImageCopyError({ cause }),
+              }).pipe(Effect.catch(() => logWindowWarning("failed to copy context-menu image"))),
+            );
+          },
+        });
+        menuTemplate.push({ type: "separator" });
+      }
+
+      menuTemplate.push(
+        {
+          role: "cut",
+          label: m(msg("Cut", { $context: "Edit menu item" })),
+          enabled: params.editFlags.canCut,
+        },
+        {
+          role: "copy",
+          label: m(msg("Copy", { $context: "Edit menu item" })),
+          enabled: params.editFlags.canCopy,
+        },
+        {
+          role: "paste",
+          label: m(msg("Paste", { $context: "Edit menu item" })),
+          enabled: params.editFlags.canPaste,
+        },
+        {
+          role: "selectAll",
+          label: m(msg("Select All", { $context: "Edit menu item" })),
+          enabled: params.editFlags.canSelectAll,
+        },
+      );
+
+      void runPromise(
+        electronMenu.popupTemplate({
+          window: ownerWindow,
+          template: menuTemplate,
+          ...(params.frame ? { frame: params.frame } : {}),
+        }),
+      );
+    });
+    contents.on("did-create-window", (popup) => {
+      installContextMenu(popup, popup.webContents, isBrowserContents);
+    });
+  };
+
+  const sendToWindowWhenReady = (
+    targetWindow: Electron.BrowserWindow,
+    channel: string,
+    payload: unknown,
+  ): void => {
+    if (targetWindow.isDestroyed()) return;
+    const send = () => {
+      if (!targetWindow.isDestroyed()) {
+        targetWindow.webContents.send(channel, payload);
+      }
+    };
+    if (targetWindow.webContents.isLoadingMainFrame()) {
+      targetWindow.webContents.once("did-finish-load", send);
+      return;
+    }
+    send();
+  };
+
+  const broadcastRoomsWindowState = Effect.fn("desktop.window.broadcastRoomsWindowState")(
+    function* (state: DesktopRoomsWindowState) {
+      const main = yield* electronWindow.main;
+      if (Option.isSome(main) && !main.value.isDestroyed()) {
+        main.value.webContents.send(ROOMS_WINDOW_STATE_CHANNEL, state);
+      }
+      const rooms = yield* Ref.get(roomsWindowRef);
+      if (Option.isSome(rooms) && isRoomsWindowLive(rooms.value)) {
+        rooms.value.webContents.send(ROOMS_WINDOW_STATE_CHANNEL, state);
+      }
+    },
+  );
+
+  const readCurrentRoomsAlwaysOnTop = Effect.gen(function* () {
+    if (roomsAlwaysOnTopOverride !== null) {
+      return roomsAlwaysOnTopOverride;
+    }
+    return (yield* desktopSettings.get).roomsWindowAlwaysOnTop;
+  });
 
   const dismissConnectingSplash = Effect.gen(function* () {
     const splash = yield* Ref.getAndSet(splashWindowRef, Option.none());
@@ -649,124 +991,6 @@ export const make = Effect.gen(function* () {
       }
     });
 
-    const contextMenuContents = new WeakSet<Electron.WebContents>();
-    const installContextMenu = (
-      ownerWindow: Electron.BrowserWindow,
-      contents: Electron.WebContents,
-      isBrowserContents = false,
-    ): void => {
-      if (contextMenuContents.has(contents)) return;
-      contextMenuContents.add(contents);
-      contents.on("context-menu", (event, params) => {
-        event.preventDefault();
-        if (contents.isDestroyed() || ownerWindow.isDestroyed()) return;
-        // Right-clicking a guest may leave native editing roles targeting the host renderer.
-        contents.focus();
-
-        const menuTemplate: Electron.MenuItemConstructorOptions[] = [];
-
-        if (isBrowserContents) {
-          menuTemplate.push(
-            {
-              label: m(msg("Reload")),
-              click: () => {
-                if (!contents.isDestroyed()) contents.reload();
-              },
-            },
-            { type: "separator" },
-          );
-        }
-
-        if (params.misspelledWord) {
-          for (const suggestion of params.dictionarySuggestions.slice(0, 5)) {
-            menuTemplate.push({
-              label: suggestion,
-              click: () => {
-                if (!contents.isDestroyed()) contents.replaceMisspelling(suggestion);
-              },
-            });
-          }
-          if (params.dictionarySuggestions.length === 0) {
-            menuTemplate.push({ label: m(msg("No suggestions")), enabled: false });
-          }
-          menuTemplate.push({ type: "separator" });
-        }
-
-        if (Option.isSome(ElectronShell.parseSafeExternalUrl(params.linkURL))) {
-          menuTemplate.push(
-            {
-              label: m(msg("Copy Link")),
-              click: () => {
-                void runPromise(electronShell.copyText(params.linkURL));
-              },
-            },
-            { type: "separator" },
-          );
-        }
-
-        const mailtoAddress = parseMailtoAddress(params.linkURL);
-        if (Option.isSome(mailtoAddress)) {
-          menuTemplate.push(
-            {
-              label: m(msg("Copy Email Address")),
-              click: () => {
-                void runPromise(electronShell.copyText(mailtoAddress.value));
-              },
-            },
-            { type: "separator" },
-          );
-        }
-
-        if (params.mediaType === "image") {
-          menuTemplate.push({
-            label: m(msg("Copy Image")),
-            click: () => {
-              void runPromise(
-                Effect.tryPromise({
-                  try: () => copyContextMenuImage(contents, params),
-                  catch: (cause) => new ContextMenuImageCopyError({ cause }),
-                }).pipe(Effect.catch(() => logWindowWarning("failed to copy context-menu image"))),
-              );
-            },
-          });
-          menuTemplate.push({ type: "separator" });
-        }
-
-        menuTemplate.push(
-          {
-            role: "cut",
-            label: m(msg("Cut", { $context: "Edit menu item" })),
-            enabled: params.editFlags.canCut,
-          },
-          {
-            role: "copy",
-            label: m(msg("Copy", { $context: "Edit menu item" })),
-            enabled: params.editFlags.canCopy,
-          },
-          {
-            role: "paste",
-            label: m(msg("Paste", { $context: "Edit menu item" })),
-            enabled: params.editFlags.canPaste,
-          },
-          {
-            role: "selectAll",
-            label: m(msg("Select All", { $context: "Edit menu item" })),
-            enabled: params.editFlags.canSelectAll,
-          },
-        );
-
-        void runPromise(
-          electronMenu.popupTemplate({
-            window: ownerWindow,
-            template: menuTemplate,
-            ...(params.frame ? { frame: params.frame } : {}),
-          }),
-        );
-      });
-      contents.on("did-create-window", (popup) => {
-        installContextMenu(popup, popup.webContents, isBrowserContents);
-      });
-    };
     installContextMenu(window, window.webContents);
     window.webContents.on("did-attach-webview", (_event, contents) => {
       installContextMenu(window, contents, true);
@@ -860,8 +1084,16 @@ export const make = Effect.gen(function* () {
     window.on("move", scheduleBoundsPersist);
     window.on("maximize", scheduleBoundsPersist);
     window.on("unmaximize", scheduleBoundsPersist);
-    window.on("close", () => {
+    window.on("close", (event) => {
       runFork(flushBoundsPersist);
+      if (
+        environment.platform !== "darwin" &&
+        closeToTrayEnabled &&
+        !Effect.runSyncWith(context)(Ref.get(desktopState.quitting))
+      ) {
+        event.preventDefault();
+        window.hide();
+      }
     });
 
     if (environment.platform === "darwin") {
@@ -1039,18 +1271,9 @@ export const make = Effect.gen(function* () {
 
     // Desktop IPC only answers the main window, so register it before its renderer can call in.
     yield* electronWindow.setMain(window);
-    remoteRequestHeaderOwner = window;
-    const detachRemoteRequestHeaders = installMainWindowRemoteRequestHeaderPolicy(
+    const detachRemoteRequestHeaders = attachRemoteRequestHeaders(
       window.webContents.session,
-      {
-        desktopOrigin: getDesktopOrigin(environment.isDevelopment),
-        mainWebContentsId: window.webContents.id,
-        clerkFrontendApiHostname: DesktopClerk.desktopClerkFrontendApiHostname,
-        devServerOrigin: Option.getOrUndefined(
-          Option.map(environment.devServerUrl, (url) => url.origin),
-        ),
-        isDevelopment: environment.isDevelopment,
-      },
+      window.webContents.id,
     );
     loadApplication();
     if (environment.isDevelopment) {
@@ -1061,10 +1284,7 @@ export const make = Effect.gen(function* () {
       if (!backendHasStarted) mainClosedDuringStartup = true;
       clearDevelopmentLoadRetry();
       clearBoundsPersist();
-      if (remoteRequestHeaderOwner === window) {
-        remoteRequestHeaderOwner = null;
-        detachRemoteRequestHeaders();
-      }
+      detachRemoteRequestHeaders();
       void runPromise(electronWindow.clearMain(Option.some(window)));
     });
 
@@ -1189,6 +1409,580 @@ export const make = Effect.gen(function* () {
     yield* dispatch;
   });
 
+  const getLiveRoomsWindow = Effect.gen(function* () {
+    const current = yield* Ref.get(roomsWindowRef);
+    if (Option.isNone(current)) return Option.none<Electron.BrowserWindow>();
+    if (!isRoomsWindowLive(current.value)) {
+      if (current.value.isDestroyed()) {
+        yield* Ref.update(roomsWindowRef, (stored) =>
+          Option.isSome(stored) && stored.value === current.value ? Option.none() : stored,
+        );
+      }
+      return Option.none<Electron.BrowserWindow>();
+    }
+    return current;
+  });
+
+  const persistRoomsAlwaysOnTop = Effect.fn("desktop.window.persistRoomsAlwaysOnTop")(function* (
+    alwaysOnTop: boolean,
+  ) {
+    roomsAlwaysOnTopOverride = alwaysOnTop;
+    yield* desktopSettings.setRoomsWindowAlwaysOnTop(alwaysOnTop).pipe(
+      Effect.asVoid,
+      Effect.catch((error) =>
+        logWindowWarning("failed to persist rooms window always-on-top preference", {
+          message: error.message,
+        }),
+      ),
+    );
+  });
+
+  const openRoomsWindow = Effect.fn("desktop.window.openRoomsWindow")(function* (
+    input?: DesktopRoomsWindowOpenInput,
+  ): Effect.fn.Return<DesktopRoomsWindowState, DesktopWindowError> {
+    if (yield* Ref.get(desktopState.quitting)) {
+      return { open: false, alwaysOnTop: false };
+    }
+    const persistedSettings = yield* desktopSettings.get;
+    const existing = yield* getLiveRoomsWindow;
+    if (Option.isSome(existing)) {
+      const window = existing.value;
+      let nextAlwaysOnTop = yield* readCurrentRoomsAlwaysOnTop;
+      if (!isRoomsWindowLive(window)) {
+        return { open: false, alwaysOnTop: nextAlwaysOnTop };
+      }
+      if (input?.alwaysOnTop !== undefined) {
+        nextAlwaysOnTop = input.alwaysOnTop;
+        yield* persistRoomsAlwaysOnTop(nextAlwaysOnTop);
+        if (!isRoomsWindowLive(window)) {
+          return { open: false, alwaysOnTop: nextAlwaysOnTop };
+        }
+        window.setAlwaysOnTop(nextAlwaysOnTop);
+      }
+      if (!isRoomsWindowLive(window)) {
+        return { open: false, alwaysOnTop: nextAlwaysOnTop };
+      }
+      const currentBounds = window.isMinimized() ? window.getNormalBounds() : window.getBounds();
+      const repositioned = resolveVisibleReuseBounds(currentBounds, readDisplayAreasOrEmpty());
+      if (repositioned !== null) {
+        if (window.isMinimized()) window.restore();
+        window.setBounds(repositioned);
+      }
+      const target: DesktopRoomsWindowTarget = {
+        ...(input?.roomId !== undefined ? { roomId: input.roomId } : {}),
+        ...(input?.view !== undefined ? { view: input.view } : {}),
+      };
+      if (target.roomId !== undefined || target.view !== undefined) {
+        latestRoomsTargets.set(
+          window,
+          mergeRoomsWindowTarget(latestRoomsTargets.get(window), target),
+        );
+        sendToWindowWhenReady(window, ROOMS_WINDOW_NAVIGATE_CHANNEL, target);
+      }
+      yield* revealRooms(window);
+      if (!isRoomsWindowLive(window)) {
+        return { open: false, alwaysOnTop: nextAlwaysOnTop };
+      }
+      const state: DesktopRoomsWindowState = { open: true, alwaysOnTop: nextAlwaysOnTop };
+      yield* broadcastRoomsWindowState(state);
+      return state;
+    }
+
+    const targetAlwaysOnTop =
+      input?.alwaysOnTop ?? roomsAlwaysOnTopOverride ?? persistedSettings.roomsWindowAlwaysOnTop;
+    if (
+      input?.alwaysOnTop !== undefined &&
+      input.alwaysOnTop !== persistedSettings.roomsWindowAlwaysOnTop
+    ) {
+      yield* persistRoomsAlwaysOnTop(input.alwaysOnTop);
+    } else {
+      roomsAlwaysOnTopOverride = targetAlwaysOnTop;
+    }
+
+    const applicationUrl = getDesktopUrl(environment.isDevelopment);
+    const iconPaths = yield* assets.iconPaths;
+    const iconOption = getIconOption(iconPaths, environment.platform);
+    const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
+    const persistedBounds = persistedSettings.roomsWindowBounds;
+    const displayAreasResult = yield* Effect.sync(() => {
+      try {
+        return {
+          _tag: "Success" as const,
+          areas: Electron.screen
+            .getAllDisplays()
+            .map((display) => display.workArea ?? display.bounds),
+        };
+      } catch (cause) {
+        return { _tag: "Failure" as const, cause };
+      }
+    });
+    const displayAreas =
+      displayAreasResult._tag === "Success"
+        ? displayAreasResult.areas
+        : yield* logWindowWarning("failed to read connected displays; using rooms defaults", {
+            cause: displayAreasResult.cause,
+          }).pipe(Effect.as<readonly DisplayBounds[]>([]));
+    const initialBounds = resolveInitialRoomsWindowBounds(persistedBounds, displayAreas);
+    const restoredPersistedBounds = persistedBounds !== null && initialBounds === persistedBounds;
+    if (persistedBounds !== null && !restoredPersistedBounds) {
+      yield* logWindowWarning("saved rooms window bounds could not be restored; using defaults");
+    }
+    if (yield* Ref.get(desktopState.quitting)) {
+      return { open: false, alwaysOnTop: targetAlwaysOnTop };
+    }
+
+    const window = yield* electronWindow.create(
+      {
+        ...initialBounds,
+        minWidth: Math.min(DesktopAppSettings.MIN_ROOMS_WINDOW_SIZE.width, initialBounds.width),
+        minHeight: Math.min(DesktopAppSettings.MIN_ROOMS_WINDOW_SIZE.height, initialBounds.height),
+        show: false,
+        alwaysOnTop: targetAlwaysOnTop,
+        autoHideMenuBar: true,
+        ...(environment.platform === "darwin" ? { disableAutoHideCursor: true } : {}),
+        backgroundColor: getInitialWindowBackgroundColor(shouldUseDarkColors),
+        ...iconOption,
+        title: environment.displayName,
+        ...getWindowTitleBarOptions(shouldUseDarkColors, environment.platform),
+        webPreferences: {
+          preload: environment.preloadPath,
+          backgroundThrottling: false,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          webviewTag: false,
+          disableHtmlFullscreenWindowResize: true,
+        },
+      },
+      { auxiliary: true, trustedAppWindow: true },
+    );
+    if (yield* Ref.get(desktopState.quitting)) {
+      yield* electronWindow.destroyAll;
+      return { open: false, alwaysOnTop: targetAlwaysOnTop };
+    }
+
+    pendingRoomsReveals.set(window, Effect.void);
+    latestRoomsTargets.set(window, mergeRoomsWindowTarget(undefined, input));
+    yield* rendererHistory.register(window.webContents, { surface: "rooms" });
+    if (environment.platform === "darwin") {
+      window.setAutoHideCursor(false);
+    }
+
+    const detachRemoteRequestHeaders = attachRemoteRequestHeaders(
+      window.webContents.session,
+      window.webContents.id,
+    );
+    yield* Ref.set(roomsWindowRef, Option.some(window));
+
+    let boundsPersistFiber: Fiber.Fiber<void, never> | undefined;
+    let pendingBoundsPersistFiber: Fiber.Fiber<void, never> | undefined;
+    let boundsPersistenceEnabled = persistedBounds === null || restoredPersistedBounds;
+    let lastPersistableState: {
+      readonly bounds: DesktopAppSettings.DesktopWindowBounds;
+      readonly isMaximized: boolean;
+    } | null = null;
+    const readPersistableState = () => {
+      if (window.isDestroyed()) {
+        return null;
+      }
+      if (window.isMinimized()) {
+        return lastPersistableState;
+      }
+      const isMaximized = window.isMaximized();
+      const bounds =
+        window.isFullScreen() || isMaximized
+          ? normalBoundsOnWindowDisplay(
+              window.getNormalBounds(),
+              window.getBounds(),
+              readDisplayBoundsOrEmpty(),
+            )
+          : window.getBounds();
+      const persistableBounds = DesktopAppSettings.normalizeRoomsWindowBounds({
+        x: Math.round(bounds.x),
+        y: Math.round(bounds.y),
+        width: Math.round(bounds.width),
+        height: Math.round(bounds.height),
+      });
+      lastPersistableState =
+        persistableBounds === null ? null : { bounds: persistableBounds, isMaximized };
+      return lastPersistableState;
+    };
+    const fallbackWindowBounds = boundsPersistenceEnabled
+      ? null
+      : (readPersistableState()?.bounds ?? null);
+    const fallbackWindowMaximized = persistedSettings.roomsWindowMaximized;
+    const persistCurrentBounds = (): Fiber.Fiber<void, never> | undefined => {
+      if (!boundsPersistenceEnabled) {
+        return pendingBoundsPersistFiber;
+      }
+      const state = readPersistableState();
+      if (state === null) {
+        return pendingBoundsPersistFiber;
+      }
+      pendingBoundsPersistFiber = runFork(
+        desktopSettings.setRoomsWindowBounds(state.bounds, state.isMaximized).pipe(
+          Effect.asVoid,
+          Effect.catch((error) =>
+            logWindowWarning("failed to persist rooms window bounds", {
+              message: error.message,
+            }),
+          ),
+        ),
+      );
+      return pendingBoundsPersistFiber;
+    };
+    const scheduleBoundsPersist = () => {
+      const state = readPersistableState();
+      if (
+        !boundsPersistenceEnabled &&
+        (state === null ||
+          (fallbackWindowBounds !== null &&
+            windowBoundsEqual(state.bounds, fallbackWindowBounds) &&
+            state.isMaximized === fallbackWindowMaximized))
+      ) {
+        return;
+      }
+      boundsPersistenceEnabled = true;
+      if (boundsPersistFiber !== undefined) {
+        const fiber = boundsPersistFiber;
+        boundsPersistFiber = undefined;
+        runFork(Fiber.interrupt(fiber));
+      }
+      boundsPersistFiber = runFork(
+        Effect.sleep(MAIN_WINDOW_BOUNDS_PERSIST_DEBOUNCE_MS).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              boundsPersistFiber = undefined;
+              void persistCurrentBounds();
+            }),
+          ),
+        ),
+      );
+    };
+    const clearBoundsPersist = () => {
+      if (boundsPersistFiber === undefined) {
+        return;
+      }
+      const fiber = boundsPersistFiber;
+      boundsPersistFiber = undefined;
+      runFork(Fiber.interrupt(fiber));
+    };
+    const flushBoundsPersist = Effect.sync(() => {
+      clearBoundsPersist();
+      return persistCurrentBounds();
+    }).pipe(
+      Effect.flatMap((fiber) =>
+        fiber === undefined ? Effect.void : Fiber.join(fiber).pipe(Effect.asVoid),
+      ),
+    );
+    flushRoomsWindowBounds = flushBoundsPersist;
+
+    installContextMenu(window, window.webContents);
+    window.webContents.setWindowOpenHandler(({ url }) => {
+      if (Option.isSome(ElectronShell.parseSafeExternalUrl(url))) {
+        void runPromise(electronShell.openExternal(url));
+      }
+      return { action: "deny" };
+    });
+    window.webContents.on("will-navigate", (event, url) => {
+      if (
+        isSameOriginRendererNavigation({
+          applicationUrl,
+          navigationUrl: url,
+        })
+      ) {
+        return;
+      }
+      event.preventDefault();
+      if (Option.isSome(ElectronShell.parseSafeExternalUrl(url))) {
+        void runPromise(electronShell.openExternal(url));
+      }
+    });
+    window.webContents.on("zoom-changed", (_event, direction) => {
+      if (window.isDestroyed()) return;
+      const webContents = window.webContents;
+      webContents.setZoomLevel(webContents.getZoomLevel() + (direction === "in" ? 0.5 : -0.5));
+      if (environment.platform === "darwin") syncMacosWindowButtons(window);
+    });
+
+    window.on("page-title-updated", (event, title) => {
+      if (title.trim() !== "") return;
+      event.preventDefault();
+      window.setTitle(environment.displayName);
+    });
+    window.on("resize", scheduleBoundsPersist);
+    window.on("move", scheduleBoundsPersist);
+    window.on("maximize", scheduleBoundsPersist);
+    window.on("unmaximize", scheduleBoundsPersist);
+    window.on("close", () => {
+      closingRoomsWindows.add(window);
+      pendingRoomsReveals.delete(window);
+      runFork(flushBoundsPersist);
+    });
+
+    if (environment.platform === "darwin") {
+      window.on("swipe", (_event, direction) => {
+        const history = window.webContents.navigationHistory;
+        if (direction === "left" && history.canGoBack()) history.goBack();
+        else if (direction === "right" && history.canGoForward()) history.goForward();
+      });
+      window.on("enter-full-screen", () => {
+        window.webContents.send(WINDOW_FULLSCREEN_STATE_CHANNEL, true);
+      });
+      window.on("leave-full-screen", () => {
+        syncMacosWindowButtons(window);
+        window.webContents.send(WINDOW_FULLSCREEN_STATE_CHANNEL, false);
+      });
+    }
+
+    let developmentLoadRetryIndex = 0;
+    let developmentLoadRetryFiber: Fiber.Fiber<void, never> | undefined;
+    let rendererRecoveryTimestamps: number[] = [];
+    const clearDevelopmentLoadRetry = () => {
+      if (developmentLoadRetryFiber === undefined) return;
+      const retryFiber = developmentLoadRetryFiber;
+      developmentLoadRetryFiber = undefined;
+      runFork(Fiber.interrupt(retryFiber));
+    };
+    const loadRoomsPage = () => {
+      if (window.isDestroyed()) return;
+      const roomsUrl = buildDesktopRoomsWindowUrl(applicationUrl, latestRoomsTargets.get(window));
+      void window.loadURL(roomsUrl).catch(() => undefined);
+    };
+    const scheduleDevelopmentLoadRetry = () => {
+      if (developmentLoadRetryFiber !== undefined || window.isDestroyed()) return undefined;
+      const retryIndex = Math.min(
+        developmentLoadRetryIndex,
+        DEVELOPMENT_LOAD_RETRY_DELAYS_MS.length - 1,
+      );
+      const retryInMs = DEVELOPMENT_LOAD_RETRY_DELAYS_MS[retryIndex] ?? 2_000;
+      developmentLoadRetryIndex += 1;
+      developmentLoadRetryFiber = runFork(
+        Effect.sleep(retryInMs).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              developmentLoadRetryFiber = undefined;
+              if (!window.isDestroyed()) loadRoomsPage();
+            }),
+          ),
+        ),
+      );
+      return retryInMs;
+    };
+
+    window.webContents.on("did-finish-load", () => {
+      if (
+        environment.isDevelopment &&
+        !isSameOriginRendererNavigation({
+          applicationUrl,
+          navigationUrl: window.webContents.getURL(),
+        })
+      ) {
+        return;
+      }
+      clearDevelopmentLoadRetry();
+      developmentLoadRetryIndex = 0;
+      if (environment.platform === "darwin") syncMacosWindowButtons(window);
+    });
+    window.webContents.on(
+      "did-fail-load",
+      (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+        if (!isMainFrame) return;
+        const retryInMs =
+          environment.isDevelopment &&
+          isRetryableDevelopmentRendererLoadFailure({
+            applicationUrl,
+            errorCode,
+            isMainFrame,
+            validatedUrl: validatedURL,
+          })
+            ? scheduleDevelopmentLoadRetry()
+            : undefined;
+        void runPromise(
+          logWindowWarning("rooms window failed to load", {
+            errorCode,
+            errorDescription,
+            url: validatedURL,
+            ...(retryInMs === undefined ? {} : { retryInMs }),
+          }),
+        );
+      },
+    );
+    window.webContents.on("render-process-gone", (_event, details) => {
+      const recoverable =
+        details.reason === "crashed" ||
+        details.reason === "oom" ||
+        details.reason === "killed" ||
+        details.reason === "abnormal-exit";
+
+      runFork(
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          rendererRecoveryTimestamps = rendererRecoveryTimestamps.filter(
+            (timestamp) => now - timestamp < RENDERER_RECOVERY_WINDOW_MS,
+          );
+          const shouldRecover = recoverable && !window.isDestroyed();
+          const oldestAttempt =
+            rendererRecoveryTimestamps.length >= RENDERER_RECOVERY_MAX_ATTEMPTS
+              ? rendererRecoveryTimestamps[
+                  rendererRecoveryTimestamps.length - RENDERER_RECOVERY_MAX_ATTEMPTS
+                ]
+              : undefined;
+          const reloadInMs =
+            oldestAttempt === undefined
+              ? RENDERER_RECOVERY_RELOAD_DELAY_MS
+              : Math.max(
+                  RENDERER_RECOVERY_RELOAD_DELAY_MS,
+                  oldestAttempt + RENDERER_RECOVERY_WINDOW_MS - now,
+                );
+          yield* logWindowWarning("rooms window render process gone", {
+            reason: details.reason,
+            exitCode: details.exitCode,
+            recovering: shouldRecover,
+            ...(shouldRecover ? { reloadInMs } : {}),
+          });
+          if (!shouldRecover) return;
+          rendererRecoveryTimestamps.push(now + reloadInMs);
+          yield* Effect.sleep(reloadInMs);
+          if (!window.isDestroyed()) loadRoomsPage();
+        }),
+      );
+    });
+
+    const revealSubscribers: RevealSubscription[] = [(fire) => window.once("ready-to-show", fire)];
+    if (environment.platform === "linux") {
+      revealSubscribers.push((fire) => window.webContents.once("did-finish-load", fire));
+    }
+    let rendererReady = false;
+    let firstRevealComplete = false;
+    const revealWhenReady = Effect.gen(function* () {
+      if (
+        !rendererReady ||
+        firstRevealComplete ||
+        !isRoomsWindowLive(window) ||
+        (yield* Ref.get(desktopState.quitting))
+      )
+        return;
+      firstRevealComplete = true;
+      pendingRoomsReveals.delete(window);
+      window.webContents.setBackgroundThrottling(true);
+      if (persistedSettings.roomsWindowMaximized) window.maximize();
+      yield* electronWindow.reveal(window);
+      const alwaysOnTop = yield* readCurrentRoomsAlwaysOnTop;
+      if (!isRoomsWindowLive(window)) return;
+      yield* broadcastRoomsWindowState({ open: true, alwaysOnTop });
+    });
+    pendingRoomsReveals.set(window, revealWhenReady);
+    bindFirstRevealTrigger(revealSubscribers, () => {
+      rendererReady = true;
+      void runPromise(revealWhenReady);
+    });
+
+    loadRoomsPage();
+    window.on("closed", () => {
+      clearDevelopmentLoadRetry();
+      clearBoundsPersist();
+      closingRoomsWindows.delete(window);
+      pendingRoomsReveals.delete(window);
+      latestRoomsTargets.delete(window);
+      detachRemoteRequestHeaders();
+      if (flushRoomsWindowBounds === flushBoundsPersist) {
+        flushRoomsWindowBounds = Effect.void;
+      }
+      void runPromise(
+        Effect.gen(function* () {
+          yield* Ref.update(roomsWindowRef, (current) =>
+            Option.isSome(current) && current.value === window ? Option.none() : current,
+          );
+          yield* electronWindow.clearTrustedAppWindow(window);
+          const stillOpen = Option.isSome(yield* getLiveRoomsWindow);
+          if (!stillOpen) {
+            const alwaysOnTop = yield* readCurrentRoomsAlwaysOnTop;
+            yield* broadcastRoomsWindowState({ open: false, alwaysOnTop });
+          }
+        }),
+      );
+    });
+
+    if (!isRoomsWindowLive(window)) {
+      return { open: false, alwaysOnTop: targetAlwaysOnTop };
+    }
+    const initialState: DesktopRoomsWindowState = { open: true, alwaysOnTop: targetAlwaysOnTop };
+    yield* broadcastRoomsWindowState(initialState);
+    yield* logWindowInfo("rooms window created", { alwaysOnTop: targetAlwaysOnTop });
+    return initialState;
+  });
+
+  const openRoomsWindowGuarded = (input?: DesktopRoomsWindowOpenInput) =>
+    openRoomsWindow(input).pipe(roomsWindowMutex.withPermits(1));
+
+  const closeRoomsWindowInternal = Effect.gen(function* () {
+    const existing = yield* getLiveRoomsWindow;
+    if (Option.isSome(existing)) {
+      const window = existing.value;
+      closingRoomsWindows.add(window);
+      pendingRoomsReveals.delete(window);
+      yield* Ref.update(roomsWindowRef, (current) =>
+        Option.isSome(current) && current.value === window ? Option.none() : current,
+      );
+      window.close();
+    }
+  });
+
+  const closeRoomsWindow = closeRoomsWindowInternal.pipe(
+    roomsWindowMutex.withPermits(1),
+    Effect.withSpan("desktop.window.closeRoomsWindow"),
+  );
+
+  const setRoomsWindowAlwaysOnTop = Effect.fn("desktop.window.setRoomsWindowAlwaysOnTop")(
+    function* (alwaysOnTop: boolean) {
+      yield* persistRoomsAlwaysOnTop(alwaysOnTop);
+      const existing = yield* getLiveRoomsWindow;
+      if (Option.isSome(existing) && isRoomsWindowLive(existing.value)) {
+        existing.value.setAlwaysOnTop(alwaysOnTop);
+        if (isRoomsWindowLive(existing.value)) {
+          const state: DesktopRoomsWindowState = { open: true, alwaysOnTop };
+          yield* broadcastRoomsWindowState(state);
+          return state;
+        }
+      }
+      const state: DesktopRoomsWindowState = { open: false, alwaysOnTop };
+      yield* broadcastRoomsWindowState(state);
+      return state;
+    },
+    roomsWindowMutex.withPermits(1),
+  );
+
+  const getRoomsWindowState = Effect.gen(function* () {
+    const existing = yield* getLiveRoomsWindow;
+    const alwaysOnTop = yield* readCurrentRoomsAlwaysOnTop;
+    return {
+      open: Option.isSome(existing),
+      alwaysOnTop,
+    } satisfies DesktopRoomsWindowState;
+  }).pipe(Effect.withSpan("desktop.window.getRoomsWindowState"));
+
+  const dockRoomsToMainWindow = Effect.fn("desktop.window.dockRoomsToMainWindow")(function* (
+    input?: DesktopRoomsWindowTarget,
+  ) {
+    if (yield* Ref.get(desktopState.quitting)) return;
+    const main = yield* revealOrCreateMain;
+    const target: DesktopRoomsWindowTarget = {
+      ...(input?.roomId !== undefined ? { roomId: input.roomId } : {}),
+      ...(input?.view !== undefined ? { view: input.view } : {}),
+    };
+    sendToWindowWhenReady(main, MAIN_WINDOW_NAVIGATE_ROOMS_CHANNEL, target);
+    yield* closeRoomsWindowInternal;
+  }, roomsWindowMutex.withPermits(1));
+
+  const openRouteInMainWindow = Effect.fn("desktop.window.openRouteInMainWindow")(function* (
+    target: DesktopMainWindowRouteTarget,
+  ) {
+    if (yield* Ref.get(desktopState.quitting)) return;
+    const main = yield* revealOrCreateMain;
+    sendToWindowWhenReady(main, MAIN_WINDOW_NAVIGATE_ROUTE_CHANNEL, target);
+  });
+
   return DesktopWindow.of({
     createMain: createMain.pipe(Effect.flatMap(requireWindow)),
     ensureMain: ensureMain.pipe(Effect.flatMap(requireWindow)),
@@ -1231,9 +2025,9 @@ export const make = Effect.gen(function* () {
     handleBackendNotReady: Ref.set(backendReadyRef, false).pipe(
       Effect.withSpan("desktop.window.handleBackendNotReady"),
     ),
-    flushMainWindowBounds: Effect.suspend(() => flushMainWindowBounds).pipe(
-      Effect.withSpan("desktop.window.flushMainWindowBounds"),
-    ),
+    flushMainWindowBounds: Effect.suspend(() =>
+      flushMainWindowBounds.pipe(Effect.andThen(Effect.suspend(() => flushRoomsWindowBounds))),
+    ).pipe(Effect.withSpan("desktop.window.flushMainWindowBounds")),
     dispatchMenuAction: Effect.fn("desktop.window.dispatchMenuAction")(function* (action, options) {
       yield* Effect.annotateCurrentSpan({ action });
       yield* dispatchRendererEvent(MENU_ACTION_CHANNEL, action, options);
@@ -1271,6 +2065,17 @@ export const make = Effect.gen(function* () {
         syncWindowAppearance(window, titleBarOverlay, shouldUseDarkColors, environment.platform),
       );
     }).pipe(Effect.withSpan("desktop.window.syncAppearance")),
+    setCloseToTray: Effect.fn("desktop.window.setCloseToTray")(function* (enabled: boolean) {
+      yield* Effect.sync(() => {
+        closeToTrayEnabled = environment.platform !== "darwin" && enabled;
+      });
+    }),
+    openRoomsWindow: openRoomsWindowGuarded,
+    closeRoomsWindow,
+    dockRoomsToMainWindow,
+    openRouteInMainWindow,
+    setRoomsWindowAlwaysOnTop,
+    getRoomsWindowState,
   });
 });
 

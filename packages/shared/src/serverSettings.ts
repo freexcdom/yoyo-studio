@@ -1,5 +1,6 @@
 import type { ModelPreferences } from "@t3tools/contracts/settings";
 import {
+  DEFAULT_CODEX_BOOST_TIER,
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_TEXT_GENERATION_MODEL,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
@@ -383,6 +384,32 @@ function patchedIdleCompaction(
   return globalIdleCompaction(current) === "off" ? "off" : "onReturn";
 }
 
+function normalizeCodexBoostModePatch(
+  current: ServerSettings["codexBoostMode"],
+  patch: NonNullable<ServerSettingsPatch["codexBoostMode"]>,
+): ServerSettings["codexBoostMode"] {
+  const tier = patch.tier ?? current.tier ?? DEFAULT_CODEX_BOOST_TIER;
+  const nextEnabled = patch.enabled ?? current.enabled;
+  if (!nextEnabled) {
+    return { enabled: false, tier, autoDisableAt: null };
+  }
+  const rawAutoDisableAt =
+    patch.autoDisableAt !== undefined
+      ? patch.autoDisableAt
+      : patch.enabled === undefined
+        ? current.autoDisableAt
+        : null;
+  if (rawAutoDisableAt === null) {
+    return { enabled: true, tier, autoDisableAt: null };
+  }
+  const trimmed = rawAutoDisableAt.trim();
+  if (trimmed.length === 0 || !Number.isFinite(Date.parse(trimmed))) {
+    // Explicit blank or unparseable deadlines fail closed rather than enabling boost indefinitely.
+    return { enabled: false, tier, autoDisableAt: null };
+  }
+  return { enabled: true, tier, autoDisableAt: trimmed };
+}
+
 export function applyServerSettingsPatch(
   current: ServerSettings,
   rawPatch: ServerSettingsPatch,
@@ -407,7 +434,9 @@ export function applyServerSettingsPatch(
     sourceControlHosts: sourceControlHostsPatch,
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
+    mcpServers: mcpServersPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
+    codexBoostMode: codexBoostModePatch,
     projectSettingsOverrides: projectSettingsOverridesPatch,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
     projectAutoPullOverrides: _legacyAutoPull,
@@ -544,6 +573,28 @@ export function applyServerSettingsPatch(
     ...(patch.providerInstances !== undefined
       ? { providerInstances: patch.providerInstances }
       : {}),
+    ...(patch.disabledGlobalSkillNames !== undefined
+      ? {
+          disabledGlobalSkillNames: [
+            ...new Set(patch.disabledGlobalSkillNames.map((name) => name.trim()).filter(Boolean)),
+          ],
+        }
+      : {}),
+    ...(patch.disabledSkillsByProject !== undefined
+      ? {
+          disabledSkillsByProject: Object.fromEntries(
+            Object.entries(patch.disabledSkillsByProject)
+              .map(
+                ([projectId, names]) =>
+                  [
+                    projectId,
+                    [...new Set(names.map((name) => name.trim()).filter(Boolean))],
+                  ] as const,
+              )
+              .filter(([, names]) => names.length > 0),
+          ),
+        }
+      : {}),
     ...(patch.worktreesDirectory !== undefined &&
     patch.worktreesDirectory !== current.worktreesDirectory
       ? {
@@ -642,11 +693,22 @@ export function applyServerSettingsPatch(
           ),
         }
       : {}),
+    // Each server is replaced whole: deepMerge would mix a stdio and an http
+    // transport, or keep a variable the client removed.
+    ...(mcpServersPatch !== undefined
+      ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
+      : {}),
+    ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined
       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }
       : {}),
     ...(patch.reviewGuideModelSelection !== undefined
       ? { reviewGuideModelSelection: patch.reviewGuideModelSelection }
+      : {}),
+    ...(codexBoostModePatch !== undefined
+      ? {
+          codexBoostMode: normalizeCodexBoostModePatch(current.codexBoostMode, codexBoostModePatch),
+        }
       : {}),
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
     ...(providerHealthRefreshInterval !== undefined ? { providerHealthRefreshInterval } : {}),

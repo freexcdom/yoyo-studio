@@ -7,23 +7,29 @@ import {
   withI18nMessage,
 } from "../errors/translatable.ts";
 import {
+  type AntigravityUsageStatus,
   type DesktopUpdateChannel,
   type EnvironmentId,
-  type ProviderInstanceId,
+  type OrchestrationV2ShellSnapshot,
+  ProviderInstanceId,
   type ServerConfig,
   type ServerConfigStreamEvent,
   type ServerFeatureFlags,
   type ServerLifecycleWelcomePayload,
   type ServerLifecycleStreamReadyEvent,
+  type ServerProvider,
   type ServerProviderWorkspaceSnapshot,
+  type ServerSettings,
   ServerSelfUpdateError,
   type ServerSelfUpdateProgressEvent,
   type ServerSelfUpdateResult,
+  resolveProviderInstanceEnabled,
   shouldRecommendDatabaseCompaction,
   type UsageSummary,
   WS_METHODS,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Deferred from "effect/Deferred";
@@ -68,6 +74,7 @@ import {
 } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
+import type { EnvironmentShellState } from "./shell.ts";
 import {
   applyServerConfigProjection,
   reuseUnchanged,
@@ -76,6 +83,7 @@ import {
 } from "./serverConfigProjection.ts";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
+import { bumpMcpGatewayRevision, mcpGatewayRevision } from "./mcpGatewayRevision.ts";
 
 export type { ServerConfigProjection } from "./serverConfigProjection.ts";
 
@@ -856,13 +864,46 @@ export function resolveServerConfigValue(
   return initialConfig ?? projection?.config ?? null;
 }
 
+type SkillDisablePolicySettings = Partial<
+  Pick<ServerSettings, "disabledGlobalSkillNames" | "disabledSkillsByProject">
+>;
+
+const skillDisablePolicyKey = (settings: SkillDisablePolicySettings | undefined): string => {
+  if (!settings) return "";
+  const globalKeys = (settings.disabledGlobalSkillNames ?? [])
+    .map((name) => name.trim().toLowerCase())
+    .filter((name) => name.length > 0)
+    .sort();
+  const projectEntries = Object.entries(settings.disabledSkillsByProject ?? {})
+    .map(
+      ([projectId, list]) =>
+        [
+          projectId,
+          list
+            .map((name) => name.trim().toLowerCase())
+            .filter((name) => name.length > 0)
+            .sort(),
+        ] as const,
+    )
+    .filter(([, list]) => list.length > 0)
+    .sort(([left], [right]) => left.localeCompare(right));
+  return globalKeys.length === 0 && projectEntries.length === 0
+    ? ""
+    : JSON.stringify([globalKeys, projectEntries]);
+};
+
 /**
  * The provider-wide fields a workspace snapshot builds on. A live session, a sign-out, a
- * /usage-limits change, or a server rescan that changed the skills shows up here, so a snapshot
- * fetched before it no longer applies.
+ * /usage-limits change, a skill disable policy change, or a server rescan that changed the skills
+ * shows up here, so a snapshot fetched before it no longer applies.
  */
-const snapshotBasis = (provider: ServerProviderEntry | undefined) =>
-  provider && {
+const snapshotBasis = (
+  provider: ServerProviderEntry | undefined,
+  settings?: SkillDisablePolicySettings,
+) => {
+  if (!provider) return undefined;
+  const policyKey = skillDisablePolicyKey(settings);
+  return {
     enabled: provider.enabled,
     models: provider.models,
     // The digest stands for the lists, which load with a snapshot and must not unseat it.
@@ -872,7 +913,9 @@ const snapshotBasis = (provider: ServerProviderEntry | undefined) =>
     ...(provider.workspaceRescannedAt === undefined
       ? {}
       : { workspaceRescannedAt: provider.workspaceRescannedAt }),
+    ...(policyKey.length > 0 ? { skillDisablePolicyKey: policyKey } : {}),
   };
+};
 
 interface FetchedWorkspaceSnapshot {
   readonly instanceId: ProviderInstanceId;
@@ -904,7 +947,7 @@ export function withFetchedWorkspaceSnapshots(
       const own = fetched.filter(
         (entry) =>
           entry.instanceId === provider.instanceId &&
-          Equal.equals(entry.basis, snapshotBasis(provider)),
+          Equal.equals(entry.basis, snapshotBasis(provider, config.settings)),
       );
       return own.length === 0
         ? provider
@@ -918,8 +961,9 @@ export function recordFetchedWorkspaceSnapshot(
   input: { readonly instanceId: ProviderInstanceId; readonly cwd: string; readonly fresh: boolean },
   providers: ServerConfig["providers"],
   configProvider: ServerProviderEntry | undefined,
+  configSettings?: SkillDisablePolicySettings,
 ): ReadonlyArray<FetchedWorkspaceSnapshot> {
-  const basis = snapshotBasis(configProvider);
+  const basis = snapshotBasis(configProvider, configSettings);
   const snapshot = providers
     .find((provider) => provider.instanceId === input.instanceId)
     ?.workspaceSnapshots?.find((candidate) => candidate.cwd === input.cwd);
@@ -947,6 +991,118 @@ export function recordFetchedWorkspaceSnapshot(
   );
 }
 
+const ACTIVE_SHELL_TURN_STATUSES = new Set([
+  "queued",
+  "preparing",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+export interface AntigravityUsageStatusWithAuthKey {
+  readonly authKey: string;
+  readonly status: AntigravityUsageStatus;
+}
+
+export function antigravityUsageAuthKey(
+  settings: ServerSettings | null,
+  instanceId?: ProviderInstanceId | null,
+  usageAccessRevocationGeneration: number | string = 0,
+): string {
+  if (settings === null) {
+    return JSON.stringify([instanceId ?? null, usageAccessRevocationGeneration, null]);
+  }
+  const configuredEntries = Object.entries(settings.providerInstances)
+    .filter(([, entry]) => entry.driver === "antigravity")
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([id, entry]) => [id, resolveProviderInstanceEnabled(entry), entry.usageAccess ?? null]);
+  return JSON.stringify([instanceId ?? null, usageAccessRevocationGeneration, configuredEntries]);
+}
+
+function antigravityUsageRefreshKey(input: {
+  readonly settings: ServerSettings | null;
+  readonly providers: ReadonlyArray<ServerProvider> | null;
+  readonly shellSnapshot: OrchestrationV2ShellSnapshot | undefined;
+  readonly instanceId: ProviderInstanceId | undefined;
+  readonly usageAccessRevocationGeneration?: number | string;
+}): string {
+  const {
+    settings,
+    providers,
+    shellSnapshot,
+    instanceId,
+    usageAccessRevocationGeneration = 0,
+  } = input;
+  const thresholds = settings?.antigravityLocalUsageThresholds ?? {};
+  const configuredEntries = Object.entries(settings?.providerInstances ?? {})
+    .filter(([, entry]) => entry.driver === "antigravity")
+    .sort(([left], [right]) => left.localeCompare(right));
+  const instanceSummary = configuredEntries.map(([id, entry]) => {
+    const config =
+      entry.config !== null && typeof entry.config === "object"
+        ? (entry.config as Record<string, unknown>)
+        : {};
+    const dataDirEntry = entry.environment?.find(
+      (variable) => variable.name === "ANTIGRAVITY_DATA_DIR" && !variable.sensitive,
+    );
+    const dataDir =
+      dataDirEntry !== undefined && typeof dataDirEntry.value === "string"
+        ? dataDirEntry.value.trim()
+        : "";
+    return [
+      id,
+      resolveProviderInstanceEnabled(entry),
+      entry.usageAccess ?? null,
+      typeof config.authMethod === "string" ? config.authMethod : "",
+      typeof config.binaryPath === "string" ? config.binaryPath : "",
+      dataDir,
+    ];
+  });
+
+  const matchingInstanceIds = new Set<string>();
+  if (instanceId !== undefined) {
+    matchingInstanceIds.add(instanceId);
+  } else {
+    const defaultEntry = settings?.providerInstances[ProviderInstanceId.make("antigravity")];
+    if (defaultEntry === undefined || defaultEntry.driver === "antigravity") {
+      matchingInstanceIds.add("antigravity");
+    }
+    for (const [id] of configuredEntries) {
+      matchingInstanceIds.add(id);
+    }
+    for (const provider of providers ?? []) {
+      if (provider.driver === "antigravity") {
+        matchingInstanceIds.add(provider.instanceId);
+      }
+    }
+  }
+
+  const threadSignals = (shellSnapshot?.threads ?? [])
+    .filter((thread) => matchingInstanceIds.has(thread.providerInstanceId))
+    .map((thread) => {
+      const isActive = ACTIVE_SHELL_TURN_STATUSES.has(thread.status);
+      const completedAt =
+        thread.latestRunCompletedAt != null ? DateTime.formatIso(thread.latestRunCompletedAt) : "";
+      return [
+        thread.id,
+        isActive ? "active" : `${thread.status}:${thread.latestRunId ?? ""}`,
+        completedAt,
+        thread.lastErrorClass ?? "",
+        thread.lastErrorCode ?? "",
+        thread.usageLimitResetAt ?? "",
+      ];
+    })
+    .sort((left, right) => left[0]!.localeCompare(right[0]!));
+
+  return JSON.stringify([
+    thresholds.rolling5hTokens ?? null,
+    thresholds.rolling7dTokens ?? null,
+    usageAccessRevocationGeneration,
+    instanceSummary,
+    threadSignals,
+  ]);
+}
+
 export function createServerEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<
     EnvironmentRegistry.EnvironmentRegistry | Persistence.EnvironmentCacheStore | R,
@@ -956,6 +1112,10 @@ export function createServerEnvironmentAtoms<R, E>(
     readonly initialConfigValueAtom: (
       environmentId: EnvironmentId,
     ) => Atom.Atom<ServerConfig | null>;
+    /** Re-reads pure-local Antigravity usage status when Antigravity turns complete or fail. */
+    readonly shellState?: (
+      environmentId: EnvironmentId,
+    ) => Atom.Atom<Pick<EnvironmentShellState, "snapshot">>;
     readonly environmentThemes?: boolean;
     readonly usageLimitSources?: boolean;
     readonly usageLimitsCommand?: boolean;
@@ -1397,11 +1557,20 @@ export function createServerEnvironmentAtoms<R, E>(
     Atom.make((get) => {
       const settings = get(settingsValueAtom(environmentId));
       const aliases = settings?.usageModelAliases ?? {};
+      const instances = settings?.providerInstances ?? {};
       return JSON.stringify([
         get(usagePricesAtom(environmentId)),
         Object.keys(aliases)
           .sort()
           .map((model) => [model, aliases[model]]),
+        // The server scans only enabled instances whose usage access is allowed.
+        Object.entries(instances)
+          .map(([id, instance]) => [
+            id,
+            resolveProviderInstanceEnabled(instance),
+            instance.usageAccess,
+          ])
+          .sort(([a], [b]) => String(a).localeCompare(String(b))),
       ]);
     }).pipe(Atom.withLabel(`environment-data:server:usage-scan-settings:${environmentId}`)),
   );
@@ -1417,6 +1586,122 @@ export function createServerEnvironmentAtoms<R, E>(
       Atom.withLabel(`environment-data:server:providers:${environmentId}`),
     ),
   );
+  // Combines the server's boot identity + monotonic revocation counter with client-observed
+  // transitions so `allowed -> denied -> allowed` never collides across restarts, disconnects,
+  // or older servers that omit `usageAccessRevocationBootId`/`usageAccessRevocationGeneration`.
+  const usageAccessRevocationTokenAtom = Atom.family((environmentId: EnvironmentId) => {
+    let currentBootId: string | undefined;
+    let maxServerGen = 0;
+    let clientTransitions = 0;
+    let previousAccessKey: string | undefined;
+    return Atom.make((get) => {
+      const config = get(configValueAtom(environmentId));
+      const serverBootId = config?.usageAccessRevocationBootId;
+      const serverGen = config?.usageAccessRevocationGeneration ?? 0;
+      if (serverBootId !== undefined && serverBootId !== currentBootId) {
+        currentBootId = serverBootId;
+        maxServerGen = serverGen;
+      } else if (serverGen > maxServerGen) {
+        maxServerGen = serverGen;
+      }
+      const settings = config?.settings ?? null;
+      const accessKey = antigravityUsageAuthKey(settings, null, 0);
+      if (previousAccessKey !== undefined && previousAccessKey !== accessKey) {
+        clientTransitions += 1;
+      }
+      previousAccessKey = accessKey;
+      return `${currentBootId ?? ""}:${maxServerGen}:${clientTransitions}`;
+    }).pipe(
+      Atom.setIdleTTL(5 * 60_000),
+      Atom.withLabel(`environment-data:server:usage-access-revocation-token:${environmentId}`),
+    );
+  });
+  const antigravityUsageAuthKeyAtomFamily = Atom.family((key: string) => {
+    const { environmentId, instanceId } = JSON.parse(key) as {
+      readonly environmentId: EnvironmentId;
+      readonly instanceId: ProviderInstanceId | null;
+    };
+    return Atom.make((get) =>
+      antigravityUsageAuthKey(
+        get(settingsValueAtom(environmentId)),
+        instanceId,
+        get(usageAccessRevocationTokenAtom(environmentId)),
+      ),
+    ).pipe(Atom.withLabel(`environment-data:server:antigravity-usage-auth-key:${key}`));
+  });
+  const antigravityUsageAuthKeyAtom = (target: {
+    readonly environmentId: EnvironmentId;
+    readonly instanceId?: ProviderInstanceId | null | undefined;
+  }) =>
+    antigravityUsageAuthKeyAtomFamily(
+      JSON.stringify({
+        environmentId: target.environmentId,
+        instanceId: target.instanceId ?? null,
+      }),
+    );
+  const executeAntigravityUsageStatusWithAuthKey = Effect.fn("antigravityUsageStatusWithAuthKey")(
+    function* (
+      input: EnvironmentRpcInput<typeof WS_METHODS.serverGetAntigravityUsageStatus>,
+      _emit: (value: AntigravityUsageStatusWithAuthKey) => Effect.Effect<void>,
+      _previous: Option.Option<AntigravityUsageStatusWithAuthKey>,
+      environmentId: EnvironmentId,
+    ) {
+      const atomRegistry = yield* AtomRegistry.AtomRegistry;
+      const authKeyAtStart = atomRegistry.get(
+        antigravityUsageAuthKeyAtom({ environmentId, instanceId: input.instanceId }),
+      );
+      const status = yield* request(WS_METHODS.serverGetAntigravityUsageStatus, input);
+      return { authKey: authKeyAtStart, status } satisfies AntigravityUsageStatusWithAuthKey;
+    },
+  );
+  const antigravityUsageRefreshAtom = Atom.family((key: string) => {
+    const { environmentId, instanceId } = JSON.parse(key) as {
+      readonly environmentId: EnvironmentId;
+      readonly instanceId: ProviderInstanceId | null;
+    };
+    const shellAtom = options.shellState?.(environmentId);
+    return Atom.make((get) => {
+      const settings = get(settingsValueAtom(environmentId));
+      const providers = get(providersValueAtom(environmentId));
+      const shell = shellAtom === undefined ? undefined : get(shellAtom);
+      const usageAccessRevocationGeneration = get(usageAccessRevocationTokenAtom(environmentId));
+      return antigravityUsageRefreshKey({
+        settings,
+        providers,
+        shellSnapshot: shell ? Option.getOrUndefined(shell.snapshot) : undefined,
+        instanceId: instanceId ?? undefined,
+        usageAccessRevocationGeneration,
+      });
+    }).pipe(Atom.withLabel(`environment-data:server:antigravity-usage-refresh:${key}`));
+  });
+  // Changes whenever what the tool list reads does: settings or the providers' skill scans.
+  const toolsListInputs = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => [
+      get(settingsValueAtom(environmentId)),
+      get(providersValueAtom(environmentId)),
+    ]),
+  );
+  const mcpGatewayInputs = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => [
+      get(settingsValueAtom(environmentId)),
+      get(mcpGatewayRevision(environmentId)),
+    ]),
+  );
+  // Only which servers sit at which addresses, and sign-ins, change an icon; other settings don't.
+  const mcpServerIconInputs = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const servers = get(settingsValueAtom(environmentId))?.mcpServers ?? {};
+      const addresses = Object.entries(servers)
+        .map(([name, config]) =>
+          config.transport.type === "http" ? `${name} ${config.transport.url}` : name,
+        )
+        .sort()
+        .join("\n");
+      return `${get(mcpGatewayRevision(environmentId))}\n${addresses}`;
+    }),
+  );
+  const bumpMcpGateway = (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) =>
+    Effect.sync(() => bumpMcpGatewayRevision(registry, environmentId));
   const welcomeStateFamily = Atom.family((environmentId: EnvironmentId) =>
     runtime
       .atom(serverWelcomeStateChanges(environmentId), { initialValue: null })
@@ -1532,6 +1817,46 @@ export function createServerEnvironmentAtoms<R, E>(
     hiddenThreadTagsAtom,
     usageModelFilterAtom,
     providersValueAtom,
+    /** A thread's MCP servers and skills; `enabled` reads its overrides as of the last fetch. */
+    toolsList: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:tools-list",
+      tag: WS_METHODS.toolsList,
+      refreshTrigger: ({ environmentId }) => toolsListInputs(environmentId),
+    }),
+    /** The environment's MCP servers as the Labs gateway sees them, sign-in state included. */
+    mcpGatewayServers: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:mcp-gateway-servers",
+      tag: WS_METHODS.mcpGatewayServers,
+      refreshTrigger: ({ environmentId }) => mcpGatewayInputs(environmentId),
+    }),
+    /**
+     * Each server's icon by name, fetched once per environment and shared by every transcript row
+     * that names the server, so no tool row carries one.
+     */
+    mcpServerIcons: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:mcp-server-icons",
+      tag: WS_METHODS.mcpServerIcons,
+      refreshTrigger: ({ environmentId }) => mcpServerIconInputs(environmentId),
+    }),
+    /** Servers the environment's agents load from their own configs. */
+    agentMcpServers: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:agent-mcp-servers",
+      tag: WS_METHODS.toolsAgentMcpServers,
+    }),
+    mcpGatewaySignInStart: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-gateway-sign-in-start",
+      tag: WS_METHODS.mcpGatewaySignInStart,
+    }),
+    mcpGatewaySignInComplete: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-gateway-sign-in-complete",
+      tag: WS_METHODS.mcpGatewaySignInComplete,
+      onSuccess: ({ environmentId }, registry) => bumpMcpGateway(registry, environmentId),
+    }),
+    mcpGatewaySignOut: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-gateway-sign-out",
+      tag: WS_METHODS.mcpGatewaySignOut,
+      onSuccess: ({ environmentId }, registry) => bumpMcpGateway(registry, environmentId),
+    }),
     providerAuthState: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:provider:auth-state",
       tag: WS_METHODS.providerAuthSubscribe,
@@ -1745,11 +2070,14 @@ export function createServerEnvironmentAtoms<R, E>(
     refreshProviders: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:refresh-providers",
       tag: WS_METHODS.serverRefreshProviders,
-      // A rescan during the request must leave the stored basis behind the new stamp.
-      onStart: ({ environmentId, input }, registry) =>
-        registry
-          .get(configValueAtom(environmentId))
-          ?.providers.find((provider) => provider.instanceId === input.instanceId),
+      // A rescan or skill disable policy change during the request must leave the stored basis behind.
+      onStart: ({ environmentId, input }, registry) => {
+        const config = registry.get(configValueAtom(environmentId));
+        return {
+          provider: config?.providers.find((provider) => provider.instanceId === input.instanceId),
+          settings: config?.settings,
+        };
+      },
       execute: (input, registry, environmentId) => {
         const { instanceId, cwd } = input;
         const provider =
@@ -1771,7 +2099,7 @@ export function createServerEnvironmentAtoms<R, E>(
             : {}),
         });
       },
-      onSuccess: ({ environmentId, input }, registry, result, startedProvider) =>
+      onSuccess: ({ environmentId, input }, registry, result, started) =>
         Effect.sync(() => {
           const { instanceId, cwd } = input;
           if (instanceId === undefined || cwd === undefined) return;
@@ -1793,7 +2121,8 @@ export function createServerEnvironmentAtoms<R, E>(
               current,
               { instanceId, cwd, fresh: input.fresh === true },
               result.providers,
-              startedProvider,
+              started?.provider,
+              started?.settings,
             ),
           );
         }),
@@ -1807,6 +2136,7 @@ export function createServerEnvironmentAtoms<R, E>(
             input.fresh ?? false,
             input.refreshModels ?? false,
             input.modelCatalogOnly ?? false,
+            input.limitsOnly ?? false,
           ]),
       },
     }),
@@ -2001,6 +2331,10 @@ export function createServerEnvironmentAtoms<R, E>(
           JSON.stringify([environmentId, input.threadId, input.turnItemId]),
       },
     }),
+    storePastedSecret: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:secrets:store-pasted",
+      tag: WS_METHODS.secretsStorePasted,
+    }),
     answerFeedbackRequest: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:agent-feedback:answer-request",
       tag: WS_METHODS.agentFeedbackAnswerRequest,
@@ -2018,9 +2352,131 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId }) => environmentId,
       },
     }),
+    // Refreshes pure local read-only status when Antigravity turns settle/fail or settings change;
+    // never invokes `checkAntigravityOfficialQuota`.
+    antigravityUsageAuthKeyAtom,
+    antigravityUsageStatus: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:antigravity-usage-status",
+      tag: WS_METHODS.serverGetAntigravityUsageStatus,
+      staleTimeMs: 30_000,
+      refreshTrigger: ({ environmentId, input }) =>
+        antigravityUsageRefreshAtom(
+          JSON.stringify({ environmentId, instanceId: input.instanceId ?? null }),
+        ),
+    }),
+    // Tags each fetched Antigravity usage status with the authorization key active when the
+    // query started, so remounted views can reject stale cached 5h/7d results while refetching.
+    antigravityUsageStatusWithAuthKey: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:antigravity-usage-status-with-auth-key",
+      staleTimeMs: 30_000,
+      execute: executeAntigravityUsageStatusWithAuthKey,
+      refreshTrigger: ({ environmentId, input }) =>
+        antigravityUsageRefreshAtom(
+          JSON.stringify({ environmentId, instanceId: input.instanceId ?? null }),
+        ),
+    }),
+    checkAntigravityOfficialQuota: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:check-antigravity-official-quota",
+      tag: WS_METHODS.serverCheckAntigravityOfficialQuota,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.instanceId ?? null]),
+      },
+    }),
+    listAgentRules: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:list-agent-rules",
+      tag: WS_METHODS.serverListAgentRules,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.includeArchived ?? false]),
+      },
+    }),
+    readAgentRule: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:read-agent-rule",
+      tag: WS_METHODS.serverReadAgentRule,
+    }),
+    writeAgentRule: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:write-agent-rule",
+      tag: WS_METHODS.serverWriteAgentRule,
+    }),
+    syncGlobalAgentRules: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:sync-global-agent-rules",
+      tag: WS_METHODS.serverSyncGlobalAgentRules,
+    }),
+    listAgentSkills: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:list-agent-skills",
+      tag: WS_METHODS.agentSkillsList,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.includeArchived ?? false]),
+      },
+    }),
+    readAgentSkill: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:read-agent-skill",
+      tag: WS_METHODS.agentSkillsRead,
+    }),
+    writeAgentSkill: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:write-agent-skill",
+      tag: WS_METHODS.agentSkillsWrite,
+    }),
+    deleteAgentSkill: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:delete-agent-skill",
+      tag: WS_METHODS.agentSkillsDelete,
+    }),
+    readRoleProfile: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:read-role-profile",
+      tag: WS_METHODS.roleProfileRead,
+    }),
+    writeRoleProfile: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:write-role-profile",
+      tag: WS_METHODS.roleProfileWrite,
+    }),
+    deleteRoleProfile: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:delete-role-profile",
+      tag: WS_METHODS.roleProfileDelete,
+    }),
+    distillRoleMemory: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:distill-role-memory",
+      tag: WS_METHODS.roleProfileDistill,
+    }),
+    autoDraftRoleSoul: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:auto-draft-role-soul",
+      tag: WS_METHODS.roleProfileAutoDraftSoul,
+    }),
+    getWorkflowGraph: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:get-workflow-graph",
+      tag: WS_METHODS.workflowGraphGet,
+    }),
+    listWorkflowGraphs: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:list-workflow-graphs",
+      tag: WS_METHODS.workflowGraphList,
+    }),
+    saveWorkflowGraph: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:save-workflow-graph",
+      tag: WS_METHODS.workflowGraphSave,
+    }),
+    rollbackWorkflowGraph: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:rollback-workflow-graph",
+      tag: WS_METHODS.workflowGraphRollback,
+    }),
+    lightenThreadNow: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:lighten-thread-now",
+      tag: WS_METHODS.threadLightenNow,
+    }),
     checkOtlpEndpoint: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:check-otlp-endpoint",
       tag: WS_METHODS.serverCheckOtlpEndpoint,
+    }),
+    translateThought: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:translate-thought",
+      tag: WS_METHODS.serverTranslateThought,
+    }),
+    testThoughtTranslation: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:test-thought-translation",
+      tag: WS_METHODS.serverTestThoughtTranslation,
     }),
     checkSecretSource: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:check-secret-source",

@@ -54,7 +54,11 @@ import { collectThreadFindRanges } from "./threadFindHighlights";
 import { toastManager } from "../ui/toast";
 import type { CitedHistory } from "./citationProcedure";
 import type { TimelineNavigation } from "./timelineViewport";
+import * as scrollAnchoring from "./timelineScrollAnchoring";
 import { rememberTimelinePosition } from "./timelineScrollAnchoring";
+import { ComposerSurface } from "./ComposerSurface";
+import { ComposerBanner } from "./ComposerBanner";
+import { ScrollToEndButton } from "./TimelineOverlays";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   decodeComposerContextFragment,
@@ -65,6 +69,7 @@ const environmentQuery = vi.hoisted(() => ({
   error: "Pull request not found" as string | null,
   data: null as unknown,
 }));
+vi.mock("./timelineScrollAnchoring", { spy: true });
 vi.mock(import("~/state/query"), async (original) => ({
   ...(await original()),
   useEnvironmentQuery: (() => ({
@@ -477,6 +482,41 @@ describe("MessagesTimeline work rows", () => {
     expect(output).toBeDefined();
     expect(output!.closest('[role="button"]')).toBeNull();
     expect(document.getElementById(toggle.getAttribute("aria-controls") ?? "")).toContain(output);
+  });
+
+  it("settles an expanded group whose scrollHeight rounds 1px above its clientHeight", async () => {
+    // Under fractional page zoom (e.g. 105%/125%/150%) rows' fractional heights can make
+    // Chromium report scrollHeight 1px above clientHeight. Pin that rounding here.
+    const scrollHeight = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight")!;
+    Object.defineProperty(Element.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: Element) {
+        const height = scrollHeight.get!.call(this) as number;
+        return this.hasAttribute("data-tool-group-scroll") ? height + 1 : height;
+      },
+    });
+    onTestFinished(() => {
+      Object.defineProperty(Element.prototype, "scrollHeight", scrollHeight);
+    });
+    await using screen = await renderTimeline(
+      Array.from({ length: 13 }, (_, index) =>
+        work(`tool-${index}`, {
+          tone: "tool",
+          itemType: "dynamic_tool",
+          label: `Tool ${index}`,
+          toolLifecycleStatus: "completed",
+        }),
+      ),
+    );
+    await click(
+      screen.container.querySelector<HTMLElement>('[data-timeline-row-kind="work-toggle"] button')!,
+    );
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector<HTMLElement>("[data-tool-group-scroll]")?.clientHeight,
+      ).toBeGreaterThan(0);
+    });
+    expect(screen.text()).not.toContain("Maximum update depth exceeded");
   });
 });
 
@@ -1298,6 +1338,80 @@ const CITATION_REQUEST = {
   },
 } satisfies NonNullable<TimelineProps["citationRequest"]>;
 
+it("paints a static top fade and coalesces scroll position writes, including a thread switch", async () => {
+  setup();
+  const props = baseProps();
+  const entries = Array.from({ length: 40 }, (_, i) =>
+    message(
+      `Turn ${i}\n\n${"body\n\n".repeat(5)}`,
+      { role: i % 2 ? "assistant" : "user" },
+      `scroll-${i}`,
+    ),
+  );
+  const timeline = (routeThreadKey: string) => (
+    <div style={{ height: 480, width: 720 }}>
+      <MessagesTimeline
+        {...props}
+        routeThreadKey={routeThreadKey}
+        timelineEntries={entries}
+        topFadeEnabled
+        liveFollowEnabled={false}
+      />
+    </div>
+  );
+  await using screen = await renderElement(timeline(props.routeThreadKey));
+  const viewport = await vi.waitFor(() => {
+    const element = props.listRef.current?.getScrollableNode();
+    expect(element?.scrollTop).toBeGreaterThan(1000);
+    expect(scrollAnchoring.readTimelinePosition(props.routeThreadKey)?.atEnd).toBe(true);
+    return element!;
+  });
+  expect(getComputedStyle(viewport).maskImage).toBe("none");
+  const fade = screen.container.querySelector<HTMLElement>("[data-timeline-top-fade]")!;
+  expect(getComputedStyle(fade).height).toBe("24px");
+  expect(getComputedStyle(fade).pointerEvents).toBe("none");
+
+  using save = vi.spyOn(scrollAnchoring, "rememberTimelinePosition").mockClear();
+  const burst = () => {
+    for (let event = 0; event < 8; event++) viewport.dispatchEvent(new Event("scroll"));
+  };
+  await act(() => {
+    burst();
+    expect(save).not.toHaveBeenCalled();
+  });
+  await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+  using _frames = fakeTimers();
+  await act(() => {
+    viewport.scrollTop = 780;
+    burst();
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+  await screen.rerender(timeline(`${props.routeThreadKey}-next`));
+  expect(scrollAnchoring.readTimelinePosition(props.routeThreadKey)?.scrollOffset).toBe(780);
+});
+
+it("keeps composer surfaces and the scroll-to-end button free of backdrop filters", async () => {
+  await using screen = await renderElement(
+    <ComposerSurface.Shell contextRow>
+      <ComposerBanner.Root>Needs attention</ComposerBanner.Root>
+      <ComposerSurface.Host>
+        <ComposerSurface.Main>Composer</ComposerSurface.Main>
+      </ComposerSurface.Host>
+      <ComposerSurface.ContextStrip>Context</ComposerSurface.ContextStrip>
+      <ScrollToEndButton bottom={0} summary={null} onScrollToEnd={() => {}} />
+    </ComposerSurface.Shell>,
+  );
+  const surfaces = screen.container.querySelectorAll(
+    '[data-slot="composer-shell"], [data-slot="composer-host"], [data-chat-composer-main-surface], [data-slot="composer-context-strip"], [data-composer-banner-surface], [data-scroll-to-end]',
+  );
+  expect(surfaces).toHaveLength(6);
+  for (const surface of surfaces) {
+    expect(getComputedStyle(surface).backdropFilter).toBe("none");
+    expect(getComputedStyle(surface, "::before").backdropFilter).toBe("none");
+  }
+});
+
 describe("MessagesTimeline citations", () => {
   it("offers Cite for text an agent sent with send_to_user", async () => {
     const text = "The draft the next question refers to";
@@ -2093,6 +2207,51 @@ describe("MessagesTimeline thread find", () => {
       expect(top).toBeGreaterThanOrEqual(bounds.top);
       expect(top).toBeLessThan(bounds.bottom);
     });
+  });
+  it("prefetches earlier turns when scrolling up toward the top without clicking Load earlier turns", async () => {
+    setup();
+    const replies = Array.from({ length: 16 }, (_, index) =>
+      message(
+        `Turn ${index + 1}\n\n${"body line\n\n".repeat(4)}`,
+        { role: index % 2 === 0 ? "user" : "assistant" },
+        `auto-top-${index}`,
+      ),
+    );
+    const onLoadEarlier = vi.fn();
+    await using screen = await renderElement(
+      <div style={{ height: 480, width: 720 }}>
+        <MessagesTimeline
+          {...baseProps()}
+          routeThreadKey="environment-local:thread-auto-top"
+          timelineEntries={replies}
+          historyControls={{
+            hasMoreHistory: true,
+            loading: false,
+            error: null,
+            onLoadEarlier,
+          }}
+        />
+      </div>,
+    );
+    const scroller = await vi.waitFor(() => {
+      const node = screen.container.querySelector<HTMLElement>(".messages-timeline-scroll");
+      expect(node).not.toBeNull();
+      expect(node!.scrollTop).toBeGreaterThan(200);
+      expect(screen.container.querySelector('[data-in-view="true"]')).not.toBeNull();
+      return node!;
+    });
+    expect(onLoadEarlier).not.toHaveBeenCalled();
+
+    // Scroll upward into the prefetch zone while staying well below the top wall.
+    const nextTop = Math.max(120, Math.min(scroller.scrollTop - 300, 500));
+    await act(() => {
+      scroller.scrollTop = nextTop;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await vi.waitFor(() => {
+      expect(onLoadEarlier).toHaveBeenCalledTimes(1);
+    });
+    expect(scroller.scrollTop).toBeGreaterThan(0);
   });
 });
 

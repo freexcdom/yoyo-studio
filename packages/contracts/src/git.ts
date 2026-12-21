@@ -112,10 +112,18 @@ export const VcsStatusInput = Schema.Struct({
 });
 export type VcsStatusInput = typeof VcsStatusInput.Type;
 
+export const VcsRefreshBranchInput = Schema.Struct({
+  ...VcsStatusInput.fields,
+  passive: Schema.optional(Schema.Boolean),
+});
+export type VcsRefreshBranchInput = typeof VcsRefreshBranchInput.Type;
+
 export const VcsBranchStatus = Schema.Struct({
   refName: Schema.NullOr(Schema.String),
   /** Absent from older servers, where a removed checkout looks like a detached HEAD. */
   isRepo: Schema.optional(Schema.Boolean),
+  /** Present when the server is currently watching this checkout's HEAD. */
+  headWatchActive: Schema.optional(Schema.Boolean),
 });
 export type VcsBranchStatus = typeof VcsBranchStatus.Type;
 

@@ -36,6 +36,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { collectUint8StreamText } from "./collectStreamText.ts";
+import { copySnapshotProvenance } from "./driver.ts";
 import * as ProviderLatestVersions from "./ProviderLatestVersions.ts";
 
 const LATEST_VERSION_TIMEOUT_MS = 4_000;
@@ -1424,7 +1425,7 @@ function deriveVersionAdvisory(input: {
     return {
       status: "behind_latest",
       message:
-        input.capabilities.update === null
+        input.capabilities.update === null && !input.capabilities.managedUpdate
           ? manualUpdateMessage(input.latestVersion, input.capabilities.installPath)
           : PROVIDER_UPDATE_ACTION_TOAST_MESSAGE,
     };
@@ -1456,7 +1457,7 @@ export function createProviderVersionAdvisory(input: {
       resolveLatestProviderUpdateAction(capabilities, latestVersion)?.command ??
       capabilities.manualCommand ??
       null,
-    canUpdate: capabilities.update !== null,
+    canUpdate: capabilities.update !== null || capabilities.managedUpdate !== undefined,
     canInstallVersion: makeTargetedProviderUpdateAction(capabilities, "0.0.0") !== null,
     checkedAt: input.checkedAt ?? null,
     message: advisory.message,
@@ -1553,7 +1554,7 @@ export const enrichProviderSnapshotWithVersionAdvisory = Effect.fn(
     snapshot.installed &&
     Boolean(currentVersion);
   if (!shouldResolveLatestVersion) {
-    return {
+    return copySnapshotProvenance(snapshot, {
       ...snapshot,
       versionAdvisory: createProviderVersionAdvisory({
         driver: snapshot.driver,
@@ -1561,11 +1562,11 @@ export const enrichProviderSnapshotWithVersionAdvisory = Effect.fn(
         checkedAt: snapshot.checkedAt,
         maintenanceCapabilities: capabilities,
       }),
-    };
+    });
   }
 
   const latestVersion = yield* resolveLatestProviderVersion(capabilities);
-  return {
+  return copySnapshotProvenance(snapshot, {
     ...snapshot,
     versionAdvisory: createProviderVersionAdvisory({
       driver: snapshot.driver,
@@ -1574,5 +1575,5 @@ export const enrichProviderSnapshotWithVersionAdvisory = Effect.fn(
       checkedAt: DateTime.formatIso(yield* DateTime.now),
       maintenanceCapabilities: capabilities,
     }),
-  };
+  });
 });

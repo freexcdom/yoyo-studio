@@ -8,12 +8,10 @@ import {
 import {
   appendTerminalOutput,
   EMPTY_TERMINAL_OUTPUT,
-  normalizeTerminalOutput,
   type TerminalOutputState,
-  TERMINAL_OUTPUT_TAIL_CHARS,
   terminalOutputResumeText,
 } from "@t3tools/shared/terminalOutput";
-import { commandItemOutput } from "@t3tools/shared/commandOutput";
+import { commandItemOutput, commandOutputTail } from "@t3tools/shared/commandOutput";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -38,7 +36,6 @@ const COMMAND_OUTPUT_MAX_APPEND_CHARS = 16 * 1024;
 const MAX_LIVE_COMMANDS = 64;
 /** Retain finished tails for settlements that omit output. */
 const MAX_FINISHED_COMMANDS = 16;
-const MAX_FINAL_SOURCE_CHARS = TERMINAL_OUTPUT_TAIL_CHARS * 4;
 
 interface Subscriber {
   pendingAppend: string;
@@ -67,25 +64,6 @@ const isCommandOutputError = Schema.is(OrchestrationV2CommandOutputError);
 
 function commandKey(target: CommandOutputTarget): string {
   return `${target.threadId}\u0000${target.itemId}`;
-}
-
-function persistedCommandOutput(output: string | undefined): {
-  readonly text: string;
-  readonly truncated: boolean;
-} {
-  if (output === undefined) return { text: "", truncated: false };
-  let source = output;
-  if (output.length > MAX_FINAL_SOURCE_CHARS) {
-    // Cut at a newline to avoid splitting escape sequences.
-    source = output.slice(output.length - MAX_FINAL_SOURCE_CHARS);
-    const newline = source.indexOf("\n");
-    if (newline !== -1 && newline + 1 < source.length) source = source.slice(newline + 1);
-  }
-  const normalized = normalizeTerminalOutput(source);
-  return {
-    text: normalized.text,
-    truncated: normalized.truncated || source.length !== output.length,
-  };
 }
 
 function setBounded<V>(
@@ -176,7 +154,9 @@ export const make = Effect.gen(function* () {
         );
 
         // Persisted items provide settlement and final output; snapshot-only providers (ACP, Pi) also stream here.
-        let snapshotOutput: string | undefined;
+        let snapshotItem:
+          | Extract<OrchestrationV2TurnItem, { type: "command_execution" }>
+          | undefined;
         let lost: Cause.Cause<unknown> | undefined;
         let settled: Extract<OrchestrationV2TurnItem, { type: "command_execution" }> | undefined;
         const observe = (item: OrchestrationV2TurnItem | undefined) =>
@@ -184,8 +164,13 @@ export const make = Effect.gen(function* () {
             if (item === undefined || item.type !== "command_execution") return Effect.void;
             if (!isOrchestrationV2WorkActive(item.status)) {
               settled = item;
-            } else if (item.output !== undefined && item.output !== snapshotOutput) {
-              snapshotOutput = item.output;
+            } else if (
+              item.output !== undefined &&
+              (item.output !== snapshotItem?.output ||
+                item.storedOutput?.tail?.text !== snapshotItem?.storedOutput?.tail?.text ||
+                item.storedOutput?.tail?.truncated !== snapshotItem?.storedOutput?.tail?.truncated)
+            ) {
+              snapshotItem = item;
             } else {
               return Effect.void;
             }
@@ -256,7 +241,7 @@ export const make = Effect.gen(function* () {
             }
             return {
               kind: "replace",
-              ...persistedCommandOutput(commandItemOutput(settled)),
+              ...(settled.storedOutput?.tail ?? commandOutputTail(commandItemOutput(settled))),
               running: false,
             };
           }
@@ -266,7 +251,11 @@ export const make = Effect.gen(function* () {
             subscriber.overflowed = false;
             subscriber.pendingAppend = "";
             if (tail === undefined) {
-              return { kind: "replace", ...persistedCommandOutput(snapshotOutput), running: true };
+              return {
+                kind: "replace",
+                ...(snapshotItem?.storedOutput?.tail ?? commandOutputTail(snapshotItem?.output)),
+                running: true,
+              };
             }
             // Include terminal state so clients interpret later appends identically.
             return {

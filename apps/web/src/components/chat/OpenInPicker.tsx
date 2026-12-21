@@ -63,7 +63,9 @@ import {
   RustRoverIcon,
   WebStormIcon,
 } from "../JetBrainsIcons";
+import { showDesktopFileManagerErrorToast } from "~/components/desktopFileManagerToast";
 import { announce } from "~/lib/announce";
+import { tryOpenInLocalDesktopFileManager } from "~/lib/desktopFileManager";
 import { cn, isMacPlatform, isWindowsPlatform } from "~/lib/utils";
 import { shellEnvironment } from "~/state/shell";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -276,6 +278,27 @@ export const OpenInPicker = memo(function OpenInPicker({
       return true;
     }
     if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return false;
+    if (editor === "file-manager") {
+      const nativeResult = await tryOpenInLocalDesktopFileManager({
+        environmentId,
+        path: openInCwd,
+        ...(revealFileManager ? { reveal: true } : {}),
+      });
+      if (nativeResult !== null) {
+        setPreferredEditor(editor);
+        if (!nativeResult.ok) {
+          showDesktopFileManagerErrorToast({
+            result: nativeResult,
+            targetPath: openInCwd,
+            ...(revealFileManager ? { reveal: true } : {}),
+            platform: navigator.platform,
+            resolve: messages,
+          });
+          return false;
+        }
+        return true;
+      }
+    }
     const result = openInEditorMutation({
       environmentId,
       input: {

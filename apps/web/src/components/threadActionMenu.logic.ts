@@ -21,9 +21,14 @@ export type ThreadActionMenuId =
   | `snooze:${string}`
   | "unsnooze"
   | "rename"
+  | "change-avatar"
+  | "move-to-department"
+  | `move-to-department:${string}`
   | "regenerate-title"
   | "mark-unread"
+  | "role-profile"
   | "share-guest"
+  | "move-workspace"
   | "copy"
   | "copy-path"
   | "copy-branch"
@@ -98,6 +103,14 @@ export interface ThreadActionMenuState {
   readonly canFind?: boolean;
   /** False where no inline title editor is rendered, such as sidebar search results. */
   readonly canRename?: boolean;
+  /** True where the caller hosts the thread avatar customization dialog. */
+  readonly canChangeAvatar?: boolean;
+  /** Project sub-departments available for grouping this thread locally. */
+  readonly departments?: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly assigned: boolean;
+  }>;
   readonly branch: string | null;
   readonly projectFilter: {
     readonly label: string;
@@ -119,20 +132,27 @@ export interface ThreadActionMenuState {
     readonly snooze: boolean;
     readonly pinning: boolean;
     readonly titleRegeneration: boolean;
+    readonly roleProfiles?: boolean;
   };
   readonly snoozePresets: ReadonlyArray<SnoozePreset>;
   /** Guest links need their own grant, so the caller checks it instead of `canOperate`. */
   readonly canShareWithGuest?: boolean;
+  readonly canMoveWorkspace?: boolean;
   /** A No project thread with its own folder, on a server that can promote it. */
   readonly canTurnIntoProject?: boolean;
 }
 
 /** Local navigation, read markers, and copying remain available to read-only clients. */
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
+  if (action === "move-to-department" || action.startsWith("move-to-department:")) {
+    return false;
+  }
   return ![
     "find",
     "new-thread-on-branch",
     "project-settings",
+    "change-avatar",
+    "role-profile",
     "mark-unread",
     "share-guest",
     "copy",
@@ -209,6 +229,37 @@ export function buildThreadActionMenuItems(
       disabled: state.canRename === false,
       separatorBefore: true,
     },
+    ...(state.canChangeAvatar
+      ? [
+          {
+            id: "change-avatar" as const,
+            label: resolve(msg("Change avatar…")),
+            icon: "image",
+          },
+        ]
+      : []),
+    ...(state.departments && state.departments.length > 0
+      ? [
+          {
+            id: "move-to-department" as const,
+            label: resolve(msg("Move to department")),
+            icon: "folder-tree",
+            children: [
+              ...state.departments.map((dept) => ({
+                id: `move-to-department:${dept.id}` as const,
+                label: dept.name,
+                checked: dept.assigned,
+              })),
+              {
+                id: "move-to-department:__none__" as const,
+                label: resolve(msg("Unassigned")),
+                checked: state.departments.every((dept) => !dept.assigned),
+                separatorBefore: true,
+              },
+            ],
+          },
+        ]
+      : []),
     ...(state.supports.titleRegeneration
       ? [
           {
@@ -224,8 +275,27 @@ export function buildThreadActionMenuItems(
     ...(state.hasCompletedRun && !state.isRunning
       ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")), icon: "mail-open" }]
       : []),
+    ...(state.supports.roleProfiles
+      ? [
+          {
+            id: "role-profile" as const,
+            label: resolve(msg("Role profile & memory (SOUL / MEMORY)")),
+            icon: "book-open",
+          },
+        ]
+      : []),
     ...(state.canShareWithGuest
       ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest")), icon: "user-plus" }]
+      : []),
+    ...(state.canMoveWorkspace
+      ? [
+          {
+            id: "move-workspace" as const,
+            label: resolve(msg("Move to project…")),
+            icon: "folder",
+            disabled: state.isRunning,
+          },
+        ]
       : []),
     ...(state.projectFilter
       ? [

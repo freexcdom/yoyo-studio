@@ -739,9 +739,9 @@ describe("threadHistoryPaging", () => {
     expect(historyBytes).toBeLessThanOrEqual(maxEncodedBytes);
     expect(historyPage.items.length).toBeGreaterThan(bounded.projection.visibleTurnItems.length);
 
-    const sample = rows[0]!;
-    expect(projectedRowBoundedSnapshotEncodedBytes(sample, THREAD)).toBeGreaterThan(
-      projectedRowEncodedBytes(sample),
+    const sample = { ...rows[0]!, item: { ...rows[0]!.item, title: '工具 "😀"' } };
+    expect(projectedRowBoundedSnapshotEncodedBytes(sample, THREAD)).toBe(
+      Buffer.byteLength(JSON.stringify(sample)) + Buffer.byteLength(JSON.stringify(sample.item)),
     );
   });
 

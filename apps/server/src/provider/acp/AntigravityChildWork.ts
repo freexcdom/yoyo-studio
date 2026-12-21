@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- node:sqlite reads the native session database read-only.
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
@@ -14,6 +15,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
+import { withAntigravitySqliteReadOnly } from "./AntigravitySqliteRead.ts";
 import { boundAntigravityToolText, isCutAntigravityToolText } from "./AntigravityProtocol.ts";
 
 // Field numbers from the runtime's trajectory protos (exa.cortex_pb).
@@ -132,6 +134,8 @@ interface InvokeRecord {
 }
 
 const NATIVE_ID = /^[A-Za-z0-9-]{1,64}$/;
+const NATIVE_UUID =
+  /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/i;
 
 /** Undefined for steps this reader cannot decode, so they never count as proof. */
 const safely =
@@ -160,6 +164,13 @@ const decodeInvokeRecord = safely((payload): InvokeRecord | undefined => {
     })),
     children,
   };
+});
+
+/** Whether a protobuf `PLANNER_RESPONSE` step payload contains tool calls; `undefined` if unreadable. */
+export const antigravityPlannerStepHasToolCalls = safely((payload): boolean | undefined => {
+  const planner = message(payload, STEP_PLANNER_RESPONSE);
+  if (planner === undefined) return undefined;
+  return messages(planner, PLANNER_TOOL_CALLS).length > 0;
 });
 
 const plannerInvokeCallIds = safely((payload): ReadonlyArray<string> => {
@@ -461,12 +472,9 @@ export const readAntigravityChildWork = Effect.fn("readAntigravityChildWork")(fu
           )
         )?.path;
         if (databasePath === undefined) return [];
-        const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-        try {
-          record = findInvokeRecord(database, input);
-        } finally {
-          database.close();
-        }
+        record = withAntigravitySqliteReadOnly(databasePath, (database) =>
+          findInvokeRecord(database, input),
+        );
       }
       if (record === undefined) return [];
       const { launches, children } = record;
@@ -673,37 +681,89 @@ async function hasUnreadWakingInboxMessage(
   sessionId: string,
 ): Promise<boolean> {
   const directory = ["antigravity-acp", "brain", sessionId, ".system_generated", "messages"];
-  const inbox = await antigravityManagedPath(profileRoot, directory, "directory");
-  if (inbox === undefined) return false;
-  const entries = await NodeFSP.readdir(inbox.path).catch(() => undefined);
-  if (entries === undefined) return false;
+  const inboxPath = await managedDirectoryOrAbsent(profileRoot, directory);
+  if (inboxPath === undefined) return false;
+  let entries: Array<string>;
+  try {
+    entries = await NodeFSP.readdir(inboxPath);
+  } catch (error) {
+    if (isEnoentError(error)) return false;
+    throw error;
+  }
   const messageNames = entries.filter((name) => name.endsWith(".json") && name !== "read.json");
-  if (messageNames.length === 0 || messageNames.length > MAX_MESSAGE_FILES) return false;
+  if (messageNames.length === 0) return false;
+  if (messageNames.length > MAX_MESSAGE_FILES) {
+    throw new Error(
+      `Inbox exceeds ${MAX_MESSAGE_FILES} message files (${messageNames.length}); cannot verify no unread high-priority wake.`,
+    );
+  }
   let readReceipts: Readonly<Record<string, boolean>> = {};
+  let receiptsCorrupt = false;
   if (entries.includes("read.json")) {
     const receiptFile = await antigravityManagedPath(
       profileRoot,
       [...directory, "read.json"],
       "file",
     );
-    if (receiptFile === undefined || receiptFile.info.size > MAX_STEP_BYTES) return false;
-    const rawReceipts = await NodeFSP.readFile(receiptFile.path, "utf8").catch(() => undefined);
-    if (rawReceipts === undefined) return false;
-    const decodedReceipts = decodeReadReceipts(rawReceipts);
-    if (Option.isNone(decodedReceipts)) return false;
-    readReceipts = decodedReceipts.value;
+    if (receiptFile === undefined || receiptFile.info.size > MAX_STEP_BYTES) {
+      receiptsCorrupt = true;
+    } else {
+      const rawReceipts = await NodeFSP.readFile(receiptFile.path, "utf8").catch(() => undefined);
+      const decodedReceipts =
+        rawReceipts === undefined ? Option.none() : decodeReadReceipts(rawReceipts);
+      if (Option.isNone(decodedReceipts)) {
+        receiptsCorrupt = true;
+      } else {
+        readReceipts = decodedReceipts.value;
+      }
+    }
   }
   for (const name of messageNames) {
     const fileId = name.slice(0, -5);
-    if (readReceipts[fileId] === true) continue;
-    const file = await antigravityManagedPath(profileRoot, [...directory, name], "file");
-    if (file === undefined || file.info.size > MAX_STEP_BYTES) continue;
-    const raw = await NodeFSP.readFile(file.path, "utf8").catch(() => undefined);
-    if (raw === undefined) continue;
+    if (!receiptsCorrupt && readReceipts[fileId] === true) continue;
+    const filePath = NodePath.join(inboxPath, name);
+    let info: NodeFS.Stats;
+    try {
+      info = await NodeFSP.lstat(filePath);
+    } catch (error) {
+      if (isEnoentError(error)) continue;
+      throw error;
+    }
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new Error(`Refusing non-regular or linked inbox message file: ${filePath}`);
+    }
+    if (info.size > MAX_STEP_BYTES) {
+      throw new Error(
+        `Inbox message ${name} exceeds ${MAX_STEP_BYTES} B cap (${info.size} B); cannot verify priority.`,
+      );
+    }
+    let raw: string;
+    try {
+      raw = await NodeFSP.readFile(filePath, "utf8");
+    } catch (error) {
+      if (isEnoentError(error)) continue;
+      throw error;
+    }
     const decoded = decodeInboxPriorityMessage(raw);
-    if (Option.isNone(decoded)) continue;
-    if (decoded.value.id !== undefined && readReceipts[decoded.value.id] === true) continue;
-    if (decoded.value.priority === HIGH_PRIORITY_MESSAGE) return true;
+    if (Option.isNone(decoded)) {
+      throw new Error(
+        `Inbox message ${name} is unreadable or malformed JSON; cannot verify priority.`,
+      );
+    }
+    if (
+      !receiptsCorrupt &&
+      decoded.value.id !== undefined &&
+      readReceipts[decoded.value.id] === true
+    )
+      continue;
+    if (decoded.value.priority === HIGH_PRIORITY_MESSAGE) {
+      if (receiptsCorrupt) {
+        throw new Error(
+          `Cannot confirm read receipt for high-priority wake ${name} while read.json is unreadable or corrupt.`,
+        );
+      }
+      return true;
+    }
   }
   return false;
 }
@@ -772,43 +832,186 @@ export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingRepl
     return yield* Effect.tryPromise({
       try: read,
       catch: (cause) => new AntigravityChildWorkReadError({ cause }),
-    }).pipe(Effect.orElseSucceed(() => false));
+    });
   },
 );
+
+function isEnoentError(error: unknown): boolean {
+  return error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
+}
+
+/**
+ * Resolves a managed directory strictly: returns `undefined` ONLY when a path component is genuinely
+ * missing (`ENOENT`), and throws on symlinks, non-directories, or unreadable filesystem state.
+ */
+async function managedDirectoryOrAbsent(
+  profileRoot: string,
+  segments: ReadonlyArray<string>,
+): Promise<string | undefined> {
+  let current = profileRoot;
+  for (const segment of segments) {
+    current = NodePath.join(current, segment);
+    let info: NodeFS.Stats;
+    try {
+      info = await NodeFSP.lstat(current);
+    } catch (error) {
+      if (isEnoentError(error)) return undefined;
+      throw error;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error(`Refusing non-directory or linked Antigravity path: ${current}`);
+    }
+  }
+  const real = await NodeFSP.realpath(current);
+  if (real !== current) {
+    throw new Error(`Antigravity managed path escaped profile root: ${current}`);
+  }
+  return current;
+}
+
+/** Strict inbox reader for fail-closed liveness checks: returns `[]` only if inbox is absent (`ENOENT`). */
+async function readInboxStrict(profileRoot: string, conversationId: string) {
+  const directory = ["antigravity-acp", "brain", conversationId, ".system_generated", "messages"];
+  const inboxPath = await managedDirectoryOrAbsent(profileRoot, directory);
+  if (inboxPath === undefined) return [];
+  let entries: Array<string>;
+  try {
+    entries = await NodeFSP.readdir(inboxPath);
+  } catch (error) {
+    if (isEnoentError(error)) return [];
+    throw error;
+  }
+  const names = entries.filter((name) => name.endsWith(".json") && name !== "read.json");
+  if (names.length > MAX_MESSAGE_FILES) throw new Error("Too many messages");
+  return Promise.all(
+    names.map(async (name) => {
+      const file = await antigravityManagedPath(profileRoot, [...directory, name], "file");
+      if (file === undefined || file.info.size > MAX_STEP_BYTES) throw new Error("Unreadable");
+      return Option.getOrThrow(decodeChildMessage(await NodeFSP.readFile(file.path, "utf8")));
+    }),
+  );
+}
+
+/** Strict detached-child listing: returns `[]` only if `subagents/` is absent (`ENOENT`). */
+async function listDetachedChildIdsStrict(
+  profileRoot: string,
+  rootSessionId: string,
+): Promise<ReadonlyArray<string>> {
+  const subagentsPath = await managedDirectoryOrAbsent(profileRoot, [
+    "antigravity-acp",
+    "brain",
+    rootSessionId,
+    ".system_generated",
+    "subagents",
+  ]);
+  if (subagentsPath === undefined) return [];
+  let entries: Array<string>;
+  try {
+    entries = await NodeFSP.readdir(subagentsPath);
+  } catch (error) {
+    if (isEnoentError(error)) return [];
+    throw error;
+  }
+  const jsonEntries = entries.filter((name) => name.endsWith(".json"));
+  if (jsonEntries.length > MAX_DETACHED_CHILDREN) {
+    throw new Error("Too many detached subagent records");
+  }
+  // Strict UUID child filename validation applies to real UUID root sessions; non-UUID roots keep fixture compatibility.
+  const requireUuidChildIds = NATIVE_UUID.test(rootSessionId);
+  const childIds: Array<string> = [];
+  for (const name of jsonEntries) {
+    const stem = name.slice(0, -5);
+    if (requireUuidChildIds ? !NATIVE_UUID.test(stem) : !NATIVE_ID.test(stem)) {
+      throw new Error(`Unexpected subagent record filename: ${name}`);
+    }
+    childIds.push(stem);
+  }
+  return childIds;
+}
+
+async function readDetachedSubagentStrict(
+  profileRoot: string,
+  rootSessionId: string,
+  childId: string,
+) {
+  const segments = [
+    "antigravity-acp",
+    "brain",
+    rootSessionId,
+    ".system_generated",
+    "subagents",
+    `${childId}.json`,
+  ];
+  const file = await antigravityManagedPath(profileRoot, segments, "file");
+  if (file === undefined || file.info.size > MAX_STEP_BYTES) {
+    throw new Error(`Unreadable detached subagent record for ${childId}`);
+  }
+  const contents = await NodeFSP.readFile(file.path, "utf8");
+  const record = Option.getOrUndefined(decodeDetachedSubagent(contents));
+  if (
+    record === undefined ||
+    (record.conversationId !== undefined && record.conversationId !== childId)
+  ) {
+    throw new Error(`Malformed detached subagent record for ${childId}`);
+  }
+  return record;
+}
 
 /**
  * agy 1.5 children outlive their `invoke_subagent` call and the agent reports no end for them:
  * a child is done, or waits for guidance, once its message is in the parent's inbox or its record
- * says it was killed. Returns the launching tool call ids of children with neither; none when the
- * records prove nothing.
+ * says it was killed. Returns the launching tool call ids of children with neither; fails with
+ * `AntigravityChildWorkReadError` when disk records are unreadable or malformed so callers fail closed.
  */
 export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenAtWork")(
   function* (input: {
     readonly profileDirectory: string;
     readonly rootSessionId: string;
-    readonly toolCallIds: ReadonlyArray<string>;
+    readonly toolCallIds?: ReadonlyArray<string>;
   }) {
     if (!NATIVE_ID.test(input.rootSessionId)) return [];
     const read = async (): Promise<ReadonlyArray<string>> => {
-      const profileRoot = await antigravityProfileRoot(input.profileDirectory);
-      const childIds =
-        profileRoot === undefined
-          ? undefined
-          : await listDetachedChildIds(profileRoot, input.rootSessionId);
-      if (profileRoot === undefined || childIds === undefined) return [];
+      let profileRoot: string;
+      try {
+        profileRoot = await NodeFSP.realpath(input.profileDirectory);
+      } catch (error) {
+        if (isEnoentError(error)) return [];
+        throw error;
+      }
+      const childIds = await listDetachedChildIdsStrict(profileRoot, input.rootSessionId);
+      if (childIds.length === 0) return [];
       const reported = new Set(
-        (await readInbox(profileRoot, input.rootSessionId)).map((message) => message.sender),
+        (await readInboxStrict(profileRoot, input.rootSessionId)).map((message) => message.sender),
       );
       const atWork: Array<string> = [];
       for (const childId of childIds) {
         if (reported.has(childId)) continue;
         // `manage_subagents` kill only marks the record; a killed child never reports.
-        const subagent = await readDetachedSubagent(profileRoot, input.rootSessionId, childId);
-        if (subagent?.state === "SUBAGENT_STATE_KILLED") continue;
-        for (const message of await readInbox(profileRoot, childId)) {
+        const subagent = await readDetachedSubagentStrict(
+          profileRoot,
+          input.rootSessionId,
+          childId,
+        );
+        if (subagent.state === "SUBAGENT_STATE_KILLED") continue;
+        let foundLaunch = false;
+        for (const message of await readInboxStrict(profileRoot, childId)) {
           const launch = detachedLaunchCall(message, input.rootSessionId);
-          if (launch !== undefined && input.toolCallIds.includes(launch.id)) {
-            atWork.push(launch.id);
+          if (launch !== undefined) {
+            foundLaunch = true;
+            if (input.toolCallIds === undefined || input.toolCallIds.includes(launch.id)) {
+              atWork.push(launch.id);
+            }
+          }
+        }
+        // An unreported ALIVE subagent whose inbox or launch message has not appeared yet is still
+        // alive on disk: never report [] (full-session) or silently exclude it (filtered).
+        if (!foundLaunch) {
+          if (input.toolCallIds === undefined) {
+            atWork.push(childId);
+          } else {
+            throw new Error(
+              `Active detached subagent ${childId} has no launch message yet; cannot exclude from filtered check.`,
+            );
           }
         }
       }
@@ -817,6 +1020,6 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
     return yield* Effect.tryPromise({
       try: read,
       catch: (cause) => new AntigravityChildWorkReadError({ cause }),
-    }).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+    });
   },
 );

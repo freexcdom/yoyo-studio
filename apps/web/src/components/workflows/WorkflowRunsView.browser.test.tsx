@@ -1,4 +1,5 @@
 import { Atom } from "effect/reactivity";
+import { secondTick } from "@t3tools/client-runtime/clock";
 import {
   EnvironmentId,
   type WorkflowQuestion,
@@ -11,8 +12,10 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page as browserPage, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
-import { render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
+import { AgentElapsed } from "../chat/AgentElapsed";
 import type { WorkflowPaneTab } from "./workflowPane.logic";
+import { WorkflowRunFeed } from "./WorkflowRunFeed";
 import { WorkflowRunsView } from "./WorkflowRunsView";
 
 const environmentId = EnvironmentId.make("laptop");
@@ -188,6 +191,70 @@ const page = (
 );
 
 describe("WorkflowRunsView", () => {
+  it.each(["workflow", "subagent"] as const)(
+    "releases the %s elapsed timer outside the scroll viewport",
+    async (kind) => {
+      const activeRun = run({ runId: "active", title: "Active run" });
+      setup({ runs: [activeRun], questions: [] });
+      using _timers = fakeTimers({ now: Date.parse(activeRun.startedAt) + 12_000 });
+      const subscribe = secondTick.subscribe;
+      const released = vi.fn();
+      using subscribed = vi.spyOn(secondTick, "subscribe").mockImplementation((listener) => {
+        const stop = subscribe(listener);
+        return () => {
+          stop();
+          released();
+        };
+      });
+      await using screen = await render(
+        <div className="h-64 overflow-auto" data-testid="elapsed-viewport">
+          <div data-testid="elapsed-content">
+            {kind === "workflow" ? (
+              <WorkflowRunFeed
+                environmentId={environmentId}
+                node={{ run: activeRun, children: [], questions: [] }}
+                parent={null}
+                shownTab={null}
+                onSelect={vi.fn()}
+                onOpenThread={vi.fn()}
+                onOpenReference={vi.fn()}
+              />
+            ) : (
+              <AgentElapsed
+                agent={{ status: "running", startedAt: activeRun.startedAt, completedAt: null }}
+              />
+            )}
+          </div>
+          <div className="h-[1000px]" />
+        </div>,
+      );
+      const suffix = kind === "workflow" ? " so far" : "";
+      const label = screen.getByText(`12s${suffix}`, { exact: true });
+      await expect.element(label).toBeVisible();
+      const duration = label.element();
+      await vi.waitFor(() => expect(subscribed).toHaveBeenCalledOnce());
+
+      const viewport = screen.getByTestId("elapsed-viewport").element();
+      let intersects: boolean | undefined;
+      const probe = new IntersectionObserver(([entry]) => {
+        intersects = entry?.isIntersecting;
+      });
+      using _probe = { [Symbol.dispose]: () => probe.disconnect() };
+      probe.observe(screen.getByTestId("elapsed-content").element());
+      await vi.waitFor(() => expect(intersects).toBe(true));
+
+      await act(() => viewport.scrollTo(0, 700));
+      await vi.waitFor(() => expect(intersects).toBe(false));
+      await act(() => vi.advanceTimersByTimeAsync(3_000));
+      expect(duration.textContent).toBe(`12s${suffix}`);
+      expect(released).toHaveBeenCalledOnce();
+
+      await act(() => viewport.scrollTo(0, 0));
+      await expect.element(screen.getByText(`15s${suffix}`, { exact: true })).toBeVisible();
+      expect(subscribed).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("opens on the question that waits, and answers it with the reason given", async () => {
     setup(
       {

@@ -16,6 +16,7 @@ import {
   type OrchestrationV2ProviderThread,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { buildComputeModeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
@@ -1050,4 +1051,82 @@ it.effect("repeated imports reach linked-worktree sessions behind the scan budge
     );
     expect(oldest.worktreePath).toBe(worktree);
   }).pipe(Effect.scoped, Effect.provide(Layer.merge(persistence, NodeServices.layer))),
+);
+
+it.effect(
+  "strips injected computeMode blocks from imported native history messages and user_message turn items",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* seedOwner(candidate(CODEX_MODEL_SELECTION, "compute-mode-strip"));
+      const injected = buildComputeModeInstructions("google_only");
+      const adapter = {
+        openSession: () =>
+          Effect.succeed({
+            readThreadSnapshot: ({ providerThread }) =>
+              Effect.succeed({
+                providerThread,
+                providerTurns: [],
+                runtimeRequests: [],
+                messages: [
+                  {
+                    createdBy: "user" as const,
+                    creationSource: "provider" as const,
+                    id: MessageId.make("replayed:cm-inline"),
+                    threadId,
+                    runId: null,
+                    nodeId: null,
+                    role: "user" as const,
+                    text: `请帮我检查按钮间距\n\n${injected}`,
+                    attachments: [],
+                    streaming: false,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                  {
+                    createdBy: "user" as const,
+                    creationSource: "provider" as const,
+                    id: MessageId.make("replayed:cm-only"),
+                    threadId,
+                    runId: null,
+                    nodeId: null,
+                    role: "user" as const,
+                    text: injected,
+                    attachments: [],
+                    streaming: false,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                  {
+                    createdBy: "agent" as const,
+                    creationSource: "provider" as const,
+                    id: MessageId.make("replayed:cm-reply"),
+                    threadId,
+                    runId: null,
+                    nodeId: null,
+                    role: "assistant" as const,
+                    text: "已经检查好了。",
+                    attachments: [],
+                    streaming: false,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                ],
+              }),
+          } as Pick<ProviderAdapter.ProviderAdapterV2SessionRuntime, "readThreadSnapshot">),
+      } as unknown as ProviderAdapter.ProviderAdapterV2["Service"];
+      const importer = yield* makeImporter([], Effect.void, () => Effect.succeed(adapter));
+
+      const importedCount = yield* importer.importNativeHistory({
+        threadId,
+        workspaceRoot: "/workspace/project",
+      });
+
+      expect(importedCount).toBe(2);
+      const records = yield* projections.getThreadRecords(threadId, ["messages", "turnItems"]);
+      const userMessages = records.messages.filter((message) => message.role === "user");
+      const userTurnItems = records.turnItems.filter((item) => item.type === "user_message");
+      expect(userMessages.map((message) => message.text)).toEqual(["请帮我检查按钮间距"]);
+      expect(userTurnItems.map((item) => item.text)).toEqual(["请帮我检查按钮间距"]);
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
 );

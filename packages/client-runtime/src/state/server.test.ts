@@ -1,5 +1,6 @@
 import {
   EnvironmentId,
+  ProjectId,
   ProviderDriverKind,
   ServerSelfUpdateError,
   ProviderInstanceId,
@@ -1351,6 +1352,62 @@ describe("server state projection", () => {
 
     // A fresh scan drops the cwd's other provider snapshots, as the server does.
     expect(record(fetched, claude, true, [])).toEqual([]);
+
+    // Skill disable policy changes retire cached workspace snapshots so disable & re-enable stay live.
+    const projId = ProjectId.make("proj-eng");
+    const disabledSettings = {
+      ...CONFIG.settings,
+      disabledGlobalSkillNames: [],
+      disabledSkillsByProject: { [projId]: ["human-writing"] },
+    };
+    const reEnabledSettings = {
+      ...CONFIG.settings,
+      disabledGlobalSkillNames: [],
+      disabledSkillsByProject: {},
+    };
+    const configWithPolicy = (
+      settings: typeof disabledSettings,
+      providers: ServerConfig["providers"],
+    ) =>
+      ({
+        ...configWith(true, providers),
+        settings,
+      }) as unknown as ServerConfig;
+
+    const fetchedBeforeDisable = recordFetchedWorkspaceSnapshot(
+      [],
+      { instanceId: claude, cwd: "/a", fresh: false },
+      [provider(claude, [claudeA])],
+      provider(claude),
+      reEnabledSettings,
+    );
+    expect(
+      withFetchedWorkspaceSnapshots(
+        configWithPolicy(disabledSettings, [provider(claude)]),
+        fetchedBeforeDisable,
+      ).providers[0]?.workspaceSnapshots,
+    ).toBeUndefined();
+
+    const claudeDisabled = snapshot("/a", "claude-disabled");
+    const fetchedWhileDisabled = recordFetchedWorkspaceSnapshot(
+      [],
+      { instanceId: claude, cwd: "/a", fresh: false },
+      [provider(claude, [claudeDisabled])],
+      provider(claude),
+      disabledSettings,
+    );
+    expect(
+      withFetchedWorkspaceSnapshots(
+        configWithPolicy(disabledSettings, [provider(claude)]),
+        fetchedWhileDisabled,
+      ).providers[0]?.workspaceSnapshots,
+    ).toEqual([claudeDisabled]);
+    expect(
+      withFetchedWorkspaceSnapshots(
+        configWithPolicy(reEnabledSettings, [provider(claude)]),
+        fetchedWhileDisabled,
+      ).providers[0]?.workspaceSnapshots,
+    ).toBeUndefined();
   });
 
   it.effect("starts from cached configuration and persists the live projection", () =>

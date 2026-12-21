@@ -1,6 +1,12 @@
 import { RegistryContext } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  type DesktopBridge,
+  type DesktopMainWindowRouteTarget,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
@@ -9,6 +15,7 @@ import { act, render } from "../../../test/render";
 import { isMacPlatform } from "../../lib/utils";
 import { linkedThreadSurface } from "../../linkedThreadSurface";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
+import { resetRoomsEntranceForTests } from "../rooms/roomsEntrance";
 import { MarkdownThreadLink } from "./MarkdownThreadLink";
 
 const HERE = scopeThreadRef(EnvironmentId.make("environment"), ThreadId.make("here"));
@@ -265,4 +272,64 @@ it("opens a linked machine's thread directly once this client is connected to it
   );
   await expect.element(screen.getByText("Fix the build")).toBeVisible();
   await expect.element(screen.getByRole("button")).not.toBeInTheDocument();
+});
+
+it("never escapes standalone /rooms?standalone=1 to /linked/... on linked-machine thread chips", async () => {
+  const { registry } = setup();
+  using stack = new DisposableStack();
+  stack.defer(() => registry.dispose());
+  resetRoomsEntranceForTests();
+  const prevBridge = window.desktopBridge;
+  const openRouteInMainWindow = vi.fn(
+    async (_target: DesktopMainWindowRouteTarget): Promise<void> => {},
+  );
+  window.desktopBridge = {
+    openRouteInMainWindow,
+  } as unknown as DesktopBridge;
+  stack.defer(() => {
+    resetRoomsEntranceForTests();
+    if (prevBridge === undefined) {
+      delete window.desktopBridge;
+    } else {
+      window.desktopBridge = prevBridge;
+    }
+  });
+
+  state.linked = new Map([
+    ["saved-vm", "fs-saved"],
+    ["linked-vm", "fs-peer"],
+  ]);
+  const environmentId = EnvironmentId.make("environment");
+  await using screen = await render(
+    <RegistryContext value={registry}>
+      <MarkdownThreadLink
+        environmentId={environmentId}
+        link={{ environmentId: EnvironmentId.make("saved-vm"), threadId: ThreadId.make("there") }}
+        label={null}
+      />
+      <MarkdownThreadLink
+        environmentId={environmentId}
+        link={{ environmentId: EnvironmentId.make("linked-vm"), threadId: ThreadId.make("peer") }}
+        label={null}
+      />
+    </RegistryContext>,
+    { router: "/rooms?standalone=1" },
+  );
+
+  // Saved disconnected environment hands off to mainWindow instead of navigating to /linked/...
+  const savedChip = screen.getByRole("button", { name: "Thread, Thread on fs-saved" });
+  await savedChip.click({ modifiers: [isMacPlatform(navigator.platform) ? "Meta" : "Control"] });
+  expect(openRouteInMainWindow).toHaveBeenCalledExactlyOnceWith({
+    kind: "thread",
+    environmentId: EnvironmentId.make("saved-vm"),
+    threadId: ThreadId.make("there"),
+  });
+  expect(screen.router?.state.location.pathname).toBe("/rooms");
+
+  // Unsaved peer environment stays cleanly non-navigating on /rooms?standalone=1.
+  openRouteInMainWindow.mockClear();
+  const peerChip = screen.getByRole("button", { name: "Thread, Thread on fs-peer" });
+  await peerChip.click();
+  expect(openRouteInMainWindow).not.toHaveBeenCalled();
+  expect(screen.router?.state.location.pathname).toBe("/rooms");
 });

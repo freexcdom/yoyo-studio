@@ -68,20 +68,11 @@ separate from product events. Depending on the client version, traces can includ
 timings, environment identifiers and the connected machine's name. Failed spans can include error
 messages and stack traces; error text can quote a value the app was handling.
 
-To disable product events and relay tracing from the server, set
-`T3CODE_TELEMETRY_ENABLED=false` in its environment before starting it. Relay tracing also stops
-when `T3CODE_OTEL_SDK_DISABLED` or `OTEL_SDK_DISABLED` turns OpenTelemetry export off.
+Product usage events and relay connection traces are **off by default** in this build. To opt in from the server or desktop app, set `T3CODE_TELEMETRY_ENABLED=true` before starting it (on macOS and Linux desktop apps, export it in your shell profile such as `~/.zshrc`; on Windows, set it as a user environment variable). Relay tracing also stays off when `T3CODE_OTEL_SDK_DISABLED` or `OTEL_SDK_DISABLED` turns OpenTelemetry export off.
 
-An administrator can turn product events and relay tracing off in the server and desktop app with
-a [managed policy](./managed-policy.md#other-capabilities). This does not control traces sent by
-separate browser or mobile clients.
+An administrator can force product events and relay tracing off in the server and desktop app with a [managed policy](./managed-policy.md#other-capabilities), overriding environment opt-in.
 
-The desktop app reads `T3CODE_TELEMETRY_ENABLED` from your shell profile (for example `~/.zshrc`) on macOS and
-Linux, so export it there and restart the app. On Windows, set it as a user environment variable.
-
-The web app in a browser, including one the `t3` CLI opens, does not read these environment
-variables. When its build has relay tracing configured, it sends its own connection traces even
-if the server has opted out. The browser app has no relay tracing toggle.
+The browser web app and mobile app also default relay tracing off unless explicitly opted in at build time (`VITE_T3CODE_TELEMETRY_ENABLED=true` for web, `EXPO_PUBLIC_T3CODE_TELEMETRY_ENABLED=true` for mobile).
 
 ## Mobile app diagnostics
 

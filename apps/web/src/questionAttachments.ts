@@ -14,6 +14,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { create } from "zustand";
+import { movePendingKeys, pendingKeyOwners } from "./components/chat/pendingKeys";
 import { DraftId, useComposerDraftStore } from "./composerDraftStore";
 import {
   cancelPreparingComposerImages,
@@ -128,19 +129,159 @@ export function clearQuestionAttachmentDraft(
   });
 }
 
+type ComposerDraftEntry = NonNullable<
+  ReturnType<ReturnType<typeof useComposerDraftStore.getState>["getComposerDraft"]>
+>;
+
+interface StashedQuestionRequestDraft {
+  readonly answers: Record<string, PendingUserInputDraftAnswer> | undefined;
+  readonly questionIndex: number | undefined;
+  readonly attachmentDrafts: ReadonlyArray<{
+    readonly draftId: DraftId;
+    readonly images: ComposerDraftEntry["images"];
+    readonly files: ComposerDraftEntry["files"];
+    readonly persistedAttachments: ComposerDraftEntry["persistedAttachments"];
+    readonly threadContexts: ComposerDraftEntry["threadContexts"];
+  }>;
+}
+
+const MAX_STASHED_RESOLVED_REQUEST_DRAFTS = 16;
+const resolvedRequestDraftStash = new Map<string, StashedQuestionRequestDraft>();
+
+function releaseStashedRequestDraft(stashed: StashedQuestionRequestDraft): void {
+  for (const draft of stashed.attachmentDrafts) {
+    releaseDraftAttachments([...draft.images, ...draft.files]);
+    for (const image of draft.images) {
+      if (image.previewUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(image.previewUrl);
+      }
+    }
+  }
+}
+
+function stashResolvedRequestDrafts(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  resolvedRequestIds: ReadonlyArray<RuntimeRequestId>,
+  unansweredRequestIds: ReadonlyArray<RuntimeRequestId>,
+): ReadonlySet<string> {
+  const stashedAttachmentIds = new Set<string>();
+  const unansweredSet = new Set<string>(unansweredRequestIds);
+  const store = useComposerDraftStore.getState();
+  const answersState = usePendingUserInputAnswers.getState();
+  const indexState = usePendingUserInputQuestionIndex.getState();
+  const threadPrefix = questionAttachmentDraftPrefix(environmentId, threadId);
+
+  for (const requestId of resolvedRequestIds) {
+    if (unansweredSet.has(requestId)) continue;
+    const draftKey = userInputDraftKey(environmentId, threadId, requestId);
+    const answers = answersState[draftKey];
+    const questionIndex = indexState[draftKey];
+    const requestPrefix = `${threadPrefix}${encodeURIComponent(JSON.stringify([requestId, ""]).slice(0, -3))}`;
+    const attachmentDrafts: Array<StashedQuestionRequestDraft["attachmentDrafts"][number]> = [];
+    for (const [key, draft] of Object.entries(store.draftsByThreadKey)) {
+      if (!key.startsWith(requestPrefix)) continue;
+      if (
+        draft.images.length === 0 &&
+        draft.files.length === 0 &&
+        draft.persistedAttachments.length === 0 &&
+        draft.threadContexts.length === 0
+      ) {
+        continue;
+      }
+      attachmentDrafts.push({
+        draftId: DraftId.make(key),
+        images: [...draft.images],
+        files: [...draft.files],
+        persistedAttachments: [...draft.persistedAttachments],
+        threadContexts: [...draft.threadContexts],
+      });
+      for (const attachment of [...draft.images, ...draft.files]) {
+        stashedAttachmentIds.add(attachment.id);
+      }
+    }
+    if (answers === undefined && questionIndex === undefined && attachmentDrafts.length === 0) {
+      continue;
+    }
+    const previous = resolvedRequestDraftStash.get(draftKey);
+    if (previous !== undefined) {
+      releaseStashedRequestDraft(previous);
+      resolvedRequestDraftStash.delete(draftKey);
+    }
+    resolvedRequestDraftStash.set(draftKey, {
+      answers,
+      questionIndex,
+      attachmentDrafts,
+    });
+    while (resolvedRequestDraftStash.size > MAX_STASHED_RESOLVED_REQUEST_DRAFTS) {
+      const oldestKey = resolvedRequestDraftStash.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = resolvedRequestDraftStash.get(oldestKey);
+      resolvedRequestDraftStash.delete(oldestKey);
+      if (oldest !== undefined) releaseStashedRequestDraft(oldest);
+    }
+  }
+  return stashedAttachmentIds;
+}
+
+function restoreReopenedRequestDrafts(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  reopenedRequestIds: ReadonlyArray<RuntimeRequestId>,
+): void {
+  if (reopenedRequestIds.length === 0) return;
+  const store = useComposerDraftStore.getState();
+  for (const requestId of reopenedRequestIds) {
+    const draftKey = userInputDraftKey(environmentId, threadId, requestId);
+    const stashed = resolvedRequestDraftStash.get(draftKey);
+    if (stashed === undefined) continue;
+    resolvedRequestDraftStash.delete(draftKey);
+    if (stashed.answers !== undefined) {
+      usePendingUserInputAnswers.setState((existing) =>
+        Object.hasOwn(existing, draftKey)
+          ? existing
+          : { ...existing, [draftKey]: stashed.answers! },
+      );
+    }
+    if (stashed.questionIndex !== undefined) {
+      usePendingUserInputQuestionIndex.setState((existing) =>
+        Object.hasOwn(existing, draftKey)
+          ? existing
+          : { ...existing, [draftKey]: stashed.questionIndex! },
+      );
+    }
+    for (const draft of stashed.attachmentDrafts) {
+      if (draft.images.length > 0) store.addImages(draft.draftId, draft.images);
+      if (draft.files.length > 0) store.addFiles(draft.draftId, draft.files);
+      if (draft.images.length > 0 || draft.persistedAttachments.length > 0) {
+        void store.appendPersistedAttachments(
+          draft.draftId,
+          draft.images,
+          draft.persistedAttachments,
+        );
+      }
+      if (draft.threadContexts.length > 0) {
+        store.addThreadContexts(draft.draftId, draft.threadContexts, { appendReference: false });
+      }
+    }
+  }
+}
+
 /** Clears the thread's question attachment drafts for every request outside `pendingRequestIds`. */
 function pruneResolvedQuestionAttachmentDrafts(
   environmentId: EnvironmentId,
   threadId: ThreadId,
   pendingRequestIds: ReadonlyArray<string>,
+  keepIds: ReadonlySet<string> = new Set(),
 ): void {
   const keys = new Set([
     ...Object.keys(useComposerDraftStore.getState().draftsByThreadKey),
     ...Object.keys(useQuestionAttachmentPreparation.getState().counts),
+    ...pendingKeyOwners(),
   ]);
   const prefix = questionAttachmentDraftPrefix(environmentId, threadId);
   for (const key of resolvedQuestionDraftKeys(keys, prefix, pendingRequestIds)) {
-    clearQuestionAttachmentDraft(DraftId.make(key));
+    clearQuestionAttachmentDraft(DraftId.make(key), keepIds);
   }
 }
 
@@ -185,14 +326,16 @@ function returnUnsentAnswersToThreadDraft(
 
   const threadPrefix = questionAttachmentDraftPrefix(environmentId, threadId);
   const preparingKeys = Object.keys(useQuestionAttachmentPreparation.getState().counts);
+  const keyOwners = [...pendingKeyOwners()];
   const otherRequestKeys = new Set(
     resolvedQuestionDraftKeys(
-      [...preparingKeys, ...Object.keys(store.draftsByThreadKey)],
+      [...preparingKeys, ...keyOwners, ...Object.keys(store.draftsByThreadKey)],
       threadPrefix,
       unansweredRequestIds,
     ),
   );
   const wasUnanswered = (key: string) => key.startsWith(threadPrefix) && !otherRequestKeys.has(key);
+  for (const key of keyOwners.filter(wasUnanswered)) movePendingKeys(key, scopedThreadKey(target));
   for (const key of preparingKeys.filter(wasUnanswered)) {
     movePreparingComposerImagesToThread(key, target);
   }
@@ -218,17 +361,50 @@ function returnUnsentAnswersToThreadDraft(
 // Resolution can come from anywhere: another device, an interrupt, the turn
 // ending, or a reload over drafts for requests resolved meanwhile. One listener,
 // so unsent answers and their chips are read before their drafts are pruned.
-onThreadRequestsResolved(({ environmentId, threadId, pendingRequestIds, unansweredRequestIds }) => {
-  returnUnsentAnswersToThreadDraft(environmentId, threadId, unansweredRequestIds);
-  usePendingUserInputAnswers.setState(
-    (existing) =>
-      pruneResolvedUserInputDrafts(existing, environmentId, threadId, pendingRequestIds),
-    true,
-  );
-  usePendingUserInputQuestionIndex.setState(
-    (existing) =>
-      pruneResolvedUserInputDrafts(existing, environmentId, threadId, pendingRequestIds),
-    true,
-  );
-  pruneResolvedQuestionAttachmentDrafts(environmentId, threadId, pendingRequestIds);
-});
+onThreadRequestsResolved(
+  ({
+    environmentId,
+    threadId,
+    pendingRequestIds,
+    unansweredRequestIds,
+    resolvedRequestIds = [],
+    reopenedRequestIds = [],
+  }) => {
+    restoreReopenedRequestDrafts(
+      environmentId,
+      threadId,
+      Array.from(new Set([...pendingRequestIds, ...reopenedRequestIds])),
+    );
+    for (const requestId of unansweredRequestIds) {
+      const draftKey = userInputDraftKey(environmentId, threadId, requestId);
+      const stashed = resolvedRequestDraftStash.get(draftKey);
+      if (stashed !== undefined) {
+        resolvedRequestDraftStash.delete(draftKey);
+        releaseStashedRequestDraft(stashed);
+      }
+    }
+    const stashedAttachmentIds = stashResolvedRequestDrafts(
+      environmentId,
+      threadId,
+      resolvedRequestIds,
+      unansweredRequestIds,
+    );
+    returnUnsentAnswersToThreadDraft(environmentId, threadId, unansweredRequestIds);
+    usePendingUserInputAnswers.setState(
+      (existing) =>
+        pruneResolvedUserInputDrafts(existing, environmentId, threadId, pendingRequestIds),
+      true,
+    );
+    usePendingUserInputQuestionIndex.setState(
+      (existing) =>
+        pruneResolvedUserInputDrafts(existing, environmentId, threadId, pendingRequestIds),
+      true,
+    );
+    pruneResolvedQuestionAttachmentDrafts(
+      environmentId,
+      threadId,
+      pendingRequestIds,
+      stashedAttachmentIds,
+    );
+  },
+);

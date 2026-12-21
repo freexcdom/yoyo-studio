@@ -4737,6 +4737,139 @@ describe("orchestration v2 provider switching", () => {
     }),
   );
 
+  it.live.each([false, true])(
+    "guards runtime-mode changes when a fixed-mode session would detach (retained session: %s)",
+    (retainedSession) =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("runtime-mode-session-detach");
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const backgroundWork = yield* Ref.make(retainedSession);
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const nextStarted = yield* Deferred.make<void>();
+        const releaseNext = yield* Deferred.make<void>();
+        const threadId = ThreadId.make("thread:runtime-mode-session-detach");
+        const registry = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: {
+              ...ClaudeProviderCapabilitiesV2,
+              sessions: {
+                ...ClaudeProviderCapabilitiesV2.sessions,
+                supportsRuntimeModeSwitchInSession: false,
+              },
+            },
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            responseByRunOrdinal: { 1: "Claude complete" },
+            capturedTurns,
+            pendingBackgroundWork: backgroundWork,
+            holdFirstTurn: started,
+            releaseFirstTurn: release,
+          }),
+          makeTestAdapter({
+            instanceId: CODEX_MODEL_SELECTION.instanceId,
+            driver: CODEX_DRIVER,
+            capabilities: CodexProviderCapabilitiesV2,
+            modelSelection: CODEX_MODEL_SELECTION,
+            responseByRunOrdinal: { 2: "Codex complete" },
+            capturedTurns,
+            holdRunOrdinal: 2,
+            holdFirstTurn: nextStarted,
+            releaseFirstTurn: releaseNext,
+          }),
+        ]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const send = (ordinal: number, modelSelection: ModelSelection) =>
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`command:runtime-mode-session-detach:${ordinal}`),
+              threadId,
+              messageId: MessageId.make(`message:runtime-mode-session-detach:${ordinal}`),
+              text: `Prompt ${ordinal}`,
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "queue_after_active" },
+            });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("command:runtime-mode-session-detach:create"),
+            threadId,
+            projectId,
+            title: "Runtime mode session detach",
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          yield* send(1, CLAUDE_MODEL_SELECTION);
+          yield* Deferred.await(started);
+          if (retainedSession) {
+            yield* send(2, CODEX_MODEL_SELECTION);
+            yield* Deferred.succeed(release, undefined);
+            yield* Deferred.await(nextStarted);
+            yield* Ref.set(backgroundWork, false);
+          }
+          yield* worker.drain();
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            before.runs.map((run) => run.status),
+            retainedSession ? ["completed", "running"] : ["running"],
+          );
+          assert.isTrue(
+            before.providerSessions.some(
+              (session) =>
+                session.providerInstanceId === CLAUDE_MODEL_SELECTION.instanceId &&
+                session.status === "ready",
+            ),
+          );
+          const changeMode = orchestrator.dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: CommandId.make("command:runtime-mode-session-detach:mode"),
+            threadId,
+            runtimeMode: "approval-required",
+          });
+          if (retainedSession) {
+            yield* changeMode;
+            const changed = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(changed.thread.runtimeMode, "approval-required");
+            assert.equal(changed.runs.at(-1)?.status, "running");
+            yield* Deferred.succeed(releaseNext, undefined);
+          } else {
+            const refused = yield* changeMode.pipe(Effect.flip);
+            assert.instanceOf(refused, Orchestrator.OrchestratorDispatchError);
+            assert.include(
+              String(refused.cause),
+              "Stop the current turn to change the runtime mode",
+            );
+            yield* Deferred.succeed(release, undefined);
+          }
+          const finished = yield* waitForIdle(threadId);
+          assert.deepEqual(
+            finished.runs.map((run) => run.status),
+            retainedSession ? ["completed", "completed"] : ["completed"],
+          );
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              {
+                name: "runtime-mode-session-detach",
+                runtimePolicyOverride: { cwd },
+              },
+              registry,
+            ),
+          ),
+        );
+      }),
+  );
+
   // regression: a session kept by a queued hand-off is probed when a later change detaches it
   it.live(
     "refuses a later instance change while a retained hand-off session runs background work",

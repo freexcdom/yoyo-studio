@@ -209,41 +209,45 @@ export function compactDynamicToolOutput(value: unknown): CompactToolOutput | un
 // OpenCode 2 Code Mode reports a script's nested T3 tool calls as one item with the script's result.
 const OPENCODE_CODE_MODE_TOOL_NAME = "execute";
 
-export function htmlRenderFromToolItem(item: {
+type ToolItemOutput = {
   readonly toolName: string | null | undefined;
   readonly output?: unknown;
-}): HtmlRenderReference | undefined {
+  readonly storedOutput?: unknown;
+};
+
+function compactToolItemOutput(item: ToolItemOutput) {
+  return compactDynamicToolOutput(
+    Predicate.isObject(item.storedOutput) ? item.storedOutput.summary : item.output,
+  );
+}
+
+export function htmlRenderFromToolItem(item: ToolItemOutput): HtmlRenderReference | undefined {
   if (
     item.toolName !== OPENCODE_CODE_MODE_TOOL_NAME &&
     resolveT3McpToolId(item.toolName) !== HTML_RENDER_TOOL_NAME
   ) {
     return undefined;
   }
-  const output = compactDynamicToolOutput(item.output);
+  const output = compactToolItemOutput(item);
   return output?.isError ? undefined : output?.htmlRender;
 }
 
 /** The text `send_to_user` showed the user, which clients render as the agent's own words. */
-export function sentMessageFromToolItem(item: {
-  readonly toolName: string | null | undefined;
-  readonly output?: unknown;
-}): string | undefined {
+export function sentMessageFromToolItem(item: ToolItemOutput): string | undefined {
   if (
     item.toolName !== OPENCODE_CODE_MODE_TOOL_NAME &&
     resolveT3McpToolId(item.toolName) !== SEND_TO_USER_TOOL_NAME
   ) {
     return undefined;
   }
-  const output = compactDynamicToolOutput(item.output);
+  const output = compactToolItemOutput(item);
   return output?.isError ? undefined : output?.sentMessage;
 }
 
 /** The thread-owned file `preview_recording_stop` stored for the agent. */
-export function previewRecordingIdFromToolItem(item: {
-  readonly toolName: string | null | undefined;
-  readonly output?: unknown;
-}): string | undefined {
+export function previewRecordingIdFromToolItem(item: ToolItemOutput): string | undefined {
   if (resolveT3McpToolId(item.toolName) !== "preview_recording_stop") return undefined;
+  if (Predicate.isObject(item.storedOutput)) return boundedId(item.storedOutput.previewRecordingId);
   const budget: ResultReadBudget = {
     remainingBytes: MAX_PARSED_BYTES,
     remainingNodes: MAX_ENVELOPE_NODES,
@@ -254,11 +258,8 @@ export function previewRecordingIdFromToolItem(item: {
 }
 
 /** Accept app references only when server and tool match the item, so tools cannot impersonate another app source. */
-export function mcpAppFromToolItem(item: {
-  readonly toolName: string | null | undefined;
-  readonly output?: unknown;
-}): McpAppReference | undefined {
-  const app = compactDynamicToolOutput(item.output)?.[MCP_APP_OUTPUT_KEY];
+export function mcpAppFromToolItem(item: ToolItemOutput): McpAppReference | undefined {
+  const app = compactToolItemOutput(item)?.[MCP_APP_OUTPUT_KEY];
   return app !== undefined &&
     (item.toolName === `${app.server}.${app.tool}` ||
       item.toolName === claudeMcpToolName(app.server, app.tool))
@@ -284,6 +285,8 @@ export function toolOutputIndicatesFailure(text: string): boolean {
   );
 }
 
+export const COMMAND_FAILURE_OUTPUT_PREFIX_LENGTH = 32_768;
+
 /** Whether a command failed. A reported exit code outranks text in its output. */
 export function commandIndicatesFailure(command: {
   readonly exitCode?: number | undefined;
@@ -293,7 +296,8 @@ export function commandIndicatesFailure(command: {
   if (command.exitCode !== undefined) return command.exitCode !== 0;
   return (
     command.outputIndicatesFailure === true ||
-    (command.output !== undefined && toolOutputIndicatesFailure(command.output.slice(0, 32_768)))
+    (command.output !== undefined &&
+      toolOutputIndicatesFailure(command.output.slice(0, COMMAND_FAILURE_OUTPUT_PREFIX_LENGTH)))
   );
 }
 

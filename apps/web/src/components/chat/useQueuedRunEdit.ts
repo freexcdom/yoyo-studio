@@ -29,6 +29,7 @@ import {
   restoreAttachmentOnlyBootstrapPrompt,
   stripAttachmentOnlyBootstrapPrompt,
 } from "@t3tools/shared/composerContextReferences";
+import { applyReplyStyleInstruction } from "@t3tools/shared/replyStyle";
 import { Atom } from "effect/reactivity";
 import type { RefObject } from "react";
 import { useAssetUrls } from "../../assets/assetUrls";
@@ -39,6 +40,7 @@ import {
   type ComposerImageAttachment,
   type ComposerThreadTarget,
 } from "../../composerDraftStore";
+import { getClientSettings } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   awaitAttachmentUploads,
@@ -176,7 +178,10 @@ async function submitQueuedRunEdit(input: {
       input: {
         threadId: editing.threadId,
         runId: editing.runId,
-        text: restoreAttachmentOnlyBootstrapPrompt(editText, uploads.length > 0),
+        text: applyReplyStyleInstruction(
+          restoreAttachmentOnlyBootstrapPrompt(editText, uploads.length > 0),
+          getClientSettings().replyStyleMode,
+        ),
         edit: {
           messageId: editing.messageId,
           attachments: uploads,

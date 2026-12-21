@@ -6,13 +6,20 @@ import { expect, it, vi } from "vite-plus/test";
 import { render } from "../../test/render";
 import { ProjectFavicon, type ProjectFaviconProject } from "./ProjectFavicon";
 
-const state = vi.hoisted(() => ({ favicon: undefined as Atom.Atom<string | null> | undefined }));
+const state = vi.hoisted(() => ({
+  favicon: undefined as Atom.Atom<string | null> | undefined,
+  catalogLoads: 0,
+}));
 vi.mock(import("../state/assets"), () => ({
   projectFaviconUrlAtom: () => {
     if (!state.favicon) throw new Error("Favicon resource not configured");
     return state.favicon;
   },
 }));
+vi.mock(import("../lib/lucideIconByName"), async (importOriginal) => {
+  state.catalogLoads++;
+  return importOriginal();
+});
 
 function setup() {
   const activeResources = new Set<string>();
@@ -44,7 +51,12 @@ it("only activates the favicon resource after removing a custom icon", async () 
     expect(activeResources.size).toBe(0);
     await screen.rerender(view({ kind: "emoji", emoji: "🌱" }));
     expect(activeResources.size).toBe(0);
+    await screen.rerender(view({ kind: "lucide", name: "message-square-dashed", color: "green" }));
+    expect(screen.container.querySelector("svg.lucide-message-square-dashed")).not.toBeNull();
+    expect(state.catalogLoads).toBe(0);
     await screen.rerender(view({ kind: "lucide", name: "leaf", color: "green" }));
+    await expect.poll(() => screen.container.querySelector("svg.lucide-leaf")).not.toBeNull();
+    expect(state.catalogLoads).toBe(1);
     expect(activeResources.size).toBe(0);
     await screen.rerender(view(null));
     expect(activeResources.size).toBe(1);

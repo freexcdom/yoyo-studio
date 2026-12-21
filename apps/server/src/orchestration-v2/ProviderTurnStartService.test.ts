@@ -20,6 +20,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSetupError,
+  RoleProfileError,
   RunAttemptId,
   RunId,
   ScheduledTaskId,
@@ -28,6 +29,8 @@ import {
   ProjectId,
   EnvironmentId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  WORKSPACE_MISSING_ERROR_CODE,
+  missingWorkspaceMessage,
   type OrchestrationV2ThreadProjection,
   OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
@@ -45,6 +48,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
@@ -79,7 +83,11 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as RoleProfileService from "../roles/RoleProfileService.ts";
+import * as WorkflowGraphService from "../workflows/WorkflowGraphService.ts";
+import { makeAutoLightenMessageId } from "./ThreadLighten.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
@@ -475,6 +483,7 @@ function makeLocalCommandHarness(input: {
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly logoutFailure?: string;
   readonly openFailure?: unknown;
+  readonly openWorkspaceMissing?: string;
   readonly ensureThreadFailure?: unknown;
   readonly historyReadFailureAfterFallback?: unknown;
   readonly resumeFailure?: ProviderAdapter.ProviderAdapterV2Error;
@@ -484,9 +493,17 @@ function makeLocalCommandHarness(input: {
   readonly failReadsAfterRunning?: boolean;
   readonly missingProviderSession?: boolean;
   readonly recoveryReadFailure?: string;
+  readonly roleProfileBlock?: string;
+  readonly roleProfileService?: RoleProfileService.RoleProfileService["Service"];
+  readonly workflowSummaryBlock?: string;
+  readonly autoLightenRun?: boolean;
+  readonly distillRoleMemory?: boolean;
+  readonly handlePromptCommand?: boolean;
   readonly previousTurn?: {
     readonly runStatus: "failed" | "completed" | "interrupted";
     readonly turnStatus: "running" | "completed" | "interrupted";
+    readonly userText?: string;
+    readonly nativeThreadId?: string;
     readonly differentThread?: boolean;
     readonly liveSession?: boolean;
     readonly interruptFailure?: boolean;
@@ -524,9 +541,13 @@ function makeLocalCommandHarness(input: {
   const oldInstanceId = ProviderInstanceId.make("antigravity-personal");
   const newInstanceId = ProviderInstanceId.make("codex-personal");
   const checkpointScopeId = CheckpointScopeId.make("scope-native-account-command");
-  const messageId = MessageId.make("message-native-account-command");
+  const messageId =
+    input.autoLightenRun === true
+      ? makeAutoLightenMessageId(threadId, RunId.make("prev-completed-run"))
+      : MessageId.make("message-native-account-command");
   const run: OrchestrationV2ThreadProjection["runs"][number] = {
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
+    ...(input.autoLightenRun === true ? { freshContext: true } : {}),
     id: runId,
     threadId,
     ordinal: 2,
@@ -960,6 +981,10 @@ function makeLocalCommandHarness(input: {
   const previousTurnId = ProviderTurnId.make("previous-provider-turn");
   if (input.previousTurn !== undefined) {
     const previousRunId = RunId.make("previous-failed-run");
+    const previousMessageId =
+      input.previousTurn.userText === undefined
+        ? messageId
+        : MessageId.make("previous-turn-user-message");
     const previousAttemptId = RunAttemptId.make("previous-failed-attempt");
     const steeredAttemptId = RunAttemptId.make("previous-steered-attempt");
     const previousProviderThreadId = input.previousTurn.differentThread
@@ -967,6 +992,19 @@ function makeLocalCommandHarness(input: {
       : providerThreadId;
     projection = {
       ...projection,
+      messages: [
+        ...(input.previousTurn.userText === undefined
+          ? []
+          : [
+              {
+                ...message,
+                id: previousMessageId,
+                runId: previousRunId,
+                text: input.previousTurn.userText,
+              },
+            ]),
+        ...projection.messages,
+      ],
       attempts: [
         {
           id: previousAttemptId,
@@ -975,6 +1013,9 @@ function makeLocalCommandHarness(input: {
           rootNodeId: NodeId.make("previous-root"),
           providerInstanceId: newInstanceId,
           providerThreadId: previousProviderThreadId,
+          ...(input.previousTurn.nativeThreadId === undefined
+            ? {}
+            : { nativeThreadId: input.previousTurn.nativeThreadId }),
           providerTurnId: null,
           reason: "initial",
           status: input.previousTurn.supersededTurn === true ? "superseded" : "interrupted",
@@ -1005,6 +1046,7 @@ function makeLocalCommandHarness(input: {
           ...run,
           id: previousRunId,
           ordinal: 1,
+          userMessageId: previousMessageId,
           status: input.previousTurn.runStatus,
           rootNodeId:
             input.previousTurn.supersededTurn === true
@@ -1172,44 +1214,71 @@ function makeLocalCommandHarness(input: {
       : (input: ProviderAdapter.ProviderAdapterV2ResumeTurnInput) =>
           startTurn(ProviderAdapter.resumeTurnInput(input)),
   };
-  const open = vi.fn(() =>
-    input.sideChat !== undefined
-      ? Effect.succeed(sideChatSession as never)
-      : input.interruptOpen === true
-        ? Effect.interrupt
-        : "historyReadFailureAfterFallback" in input || "resumeFailure" in input
-          ? Effect.succeed(resumeFallbackSession as never)
-          : "ensureThreadFailure" in input
-            ? Effect.succeed({ driver: providerThread.driver, ensureThread } as never)
-            : "openFailure" in input
-              ? Effect.sync(() => {
-                  if (input.interruptRunBeforeOpenFailure === true) interruptRun();
-                }).pipe(
-                  Effect.andThen(
-                    Effect.fail(
-                      new ProviderSessionManager.ProviderSessionOpenError({
-                        instanceId: newInstanceId,
-                        providerSessionId,
-                        cause: input.openFailure,
-                      }),
-                    ),
-                  ),
-                )
-              : input.failReadsAfterRunning === true || input.previousTurn !== undefined
-                ? Effect.succeed({
-                    driver: providerThread.driver,
-                    providerSession,
-                    ensureThread: () => Effect.succeed(providerThread),
-                    resumeThread: () => Effect.succeed(projection.providerThreads[0]),
-                  } as never)
-                : Effect.die("A local command must not open a native session."),
+  const open = vi.fn(
+    (): Effect.Effect<
+      never,
+      ProviderSessionManager.ProviderSessionOpenError | ProviderWorkspaceMissingError
+    > =>
+      input.sideChat !== undefined
+        ? Effect.succeed(sideChatSession as never)
+        : input.interruptOpen === true
+          ? Effect.interrupt
+          : "historyReadFailureAfterFallback" in input || "resumeFailure" in input
+            ? Effect.succeed(resumeFallbackSession as never)
+            : "ensureThreadFailure" in input
+              ? Effect.succeed({ driver: providerThread.driver, ensureThread } as never)
+              : input.openWorkspaceMissing !== undefined
+                ? Effect.fail(
+                    new ProviderWorkspaceMissingError({
+                      threadId,
+                      cwd: input.openWorkspaceMissing,
+                    }),
+                  )
+                : "openFailure" in input
+                  ? Effect.sync(() => {
+                      if (input.interruptRunBeforeOpenFailure === true) interruptRun();
+                    }).pipe(
+                      Effect.andThen(
+                        Effect.fail(
+                          new ProviderSessionManager.ProviderSessionOpenError({
+                            instanceId: newInstanceId,
+                            providerSessionId,
+                            cause: input.openFailure,
+                          }),
+                        ),
+                      ),
+                    )
+                  : input.failReadsAfterRunning === true ||
+                      input.previousTurn !== undefined ||
+                      input.roleProfileBlock !== undefined ||
+                      input.roleProfileService !== undefined ||
+                      input.workflowSummaryBlock !== undefined
+                    ? Effect.succeed({
+                        driver: providerThread.driver,
+                        providerSession,
+                        ensureThread: () =>
+                          Effect.succeed({
+                            ...providerThread,
+                            nativeThreadRef: {
+                              driver: providerThread.driver,
+                              nativeId: "fresh-native-conversation",
+                              strength: "strong",
+                            },
+                          }),
+                        resumeThread: () => Effect.succeed(projection.providerThreads[0]),
+                        startTurn,
+                      } as never)
+                    : Effect.die("A local command must not open a native session."),
   );
   const startRootRun = vi.fn<
     (
       input: RunExecutionService.RunExecutionServiceV2StartRootRunInput,
     ) => Effect.Effect<void, RunExecutionService.RunExecutionServiceV2Error>
   >((runInput) =>
-    input.sideChat !== undefined
+    input.sideChat !== undefined ||
+    input.roleProfileBlock !== undefined ||
+    input.roleProfileService !== undefined ||
+    input.workflowSummaryBlock !== undefined
       ? (runInput.resume
           ? runInput.session.resumeTurn!({
               ...runInput,
@@ -1233,7 +1302,7 @@ function makeLocalCommandHarness(input: {
   );
   const tryHandlePromptCommand = vi.fn(() =>
     input.logoutFailure === undefined
-      ? Effect.succeed(true)
+      ? Effect.succeed(input.handlePromptCommand ?? true)
       : Effect.fail(
           new ProviderSetupError({
             instanceId: oldInstanceId,
@@ -1408,6 +1477,22 @@ function makeLocalCommandHarness(input: {
         Layer.mock(RuntimePolicy.RuntimePolicyV2)({
           resolve: resolveRuntimePolicy,
         }),
+        ...(input.roleProfileService !== undefined
+          ? [Layer.succeed(RoleProfileService.RoleProfileService, input.roleProfileService)]
+          : input.roleProfileBlock === undefined
+            ? []
+            : [
+                Layer.mock(RoleProfileService.RoleProfileService)({
+                  buildFreshSessionContextBlock: () => Effect.succeed(input.roleProfileBlock!),
+                }),
+              ]),
+        ...(input.workflowSummaryBlock === undefined
+          ? []
+          : [
+              Layer.mock(WorkflowGraphService.WorkflowGraphService)({
+                buildFreshSessionWorkflowSummary: () => Effect.succeed(input.workflowSummaryBlock!),
+              }),
+            ]),
       ),
     ),
   );
@@ -1439,7 +1524,11 @@ function makeLocalCommandHarness(input: {
     attemptId,
     projection: () => projection,
     start: Effect.gen(function* () {
-      yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({ threadId, runId });
+      yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({
+        threadId,
+        runId,
+        ...(input.distillRoleMemory === true ? { distillRoleMemory: true } : {}),
+      });
     }).pipe(Effect.provide(layer)),
     startWithRetry: Effect.gen(function* () {
       yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({
@@ -3461,4 +3550,370 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
     ]);
     expect(harness.projection().messages[0]?.text).toBe(text);
   }),
+);
+
+effectIt.effect(
+  "settles a missing workspace immediately without retrying and tags the error code",
+  () =>
+    Effect.gen(function* () {
+      const missingCwd = "/tmp/missing-workspace-folder";
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        openWorkspaceMissing: missingCwd,
+      });
+
+      yield* harness.startWithRetry;
+
+      expect(harness.open).toHaveBeenCalledOnce();
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          failure: {
+            class: "provider_error",
+            code: WORKSPACE_MISSING_ERROR_CODE,
+            message: missingWorkspaceMessage(missingCwd),
+          },
+        },
+      ]);
+    }),
+);
+
+effectIt.effect(
+  "injects bounded role profile context only on fresh native sessions and omits it on warm follow-up turns",
+  () =>
+    Effect.gen(function* () {
+      const roleBlock =
+        "[Role Profile Context]\n\n<SOUL.md>\nYou are the release captain.\n</SOUL.md>";
+
+      // 1. Fresh session (no prior accepted native turns) receives role profile inline with inlineContextLength.
+      const freshHarness = makeLocalCommandHarness({
+        text: "Prepare release checklist",
+        roleProfileBlock: roleBlock,
+      });
+      yield* freshHarness.start;
+      expect(freshHarness.startTurn).toHaveBeenCalledOnce();
+      const freshCall = freshHarness.startTurn.mock.calls[0]?.[0];
+      expect(freshCall?.message.text).toBe(
+        withInlineContext(roleBlock, "Prepare release checklist"),
+      );
+      expect(freshCall?.inlineContextLength).toBe(
+        withInlineContext(roleBlock, "Prepare release checklist").length -
+          "Prepare release checklist".length,
+      );
+
+      // 2. Warm session (completed prior turn on same native thread) does not re-inject role profile.
+      const warmHarness = makeLocalCommandHarness({
+        text: "Follow-up turn",
+        roleProfileBlock: roleBlock,
+        previousTurn: {
+          runStatus: "completed",
+          turnStatus: "completed",
+          userText: "Prepare release checklist",
+          nativeThreadId: "existing-native-conversation",
+        },
+      });
+      yield* warmHarness.start;
+      expect(warmHarness.startTurn).toHaveBeenCalledOnce();
+      const warmCall = warmHarness.startTurn.mock.calls[0]?.[0];
+      expect(warmCall?.message.text).toBe("Follow-up turn");
+      expect(warmCall?.inlineContextLength).toBeUndefined();
+    }),
+);
+
+effectIt.effect(
+  "defers role profile injection past an initial native slash command like /status until the first prompted turn",
+  () =>
+    Effect.gen(function* () {
+      const roleBlock =
+        "[Role Profile Context]\n\n<SOUL.md>\nYou are the release captain.\n</SOUL.md>\n\n<MEMORY.md>\nAlways verify gates.\n</MEMORY.md>";
+
+      // 1. First turn is `/status` on a fresh session: slash command is sent verbatim with no role injection.
+      const statusHarness = makeLocalCommandHarness({
+        text: "/status",
+        roleProfileBlock: roleBlock,
+        handlePromptCommand: false,
+      });
+      yield* statusHarness.start;
+      expect(statusHarness.startTurn).toHaveBeenCalledOnce();
+      const statusCall = statusHarness.startTurn.mock.calls[0]?.[0];
+      expect(statusCall?.message.text).toBe("/status");
+      expect(statusCall?.inlineContextLength).toBeUndefined();
+
+      // 2. Second turn is a normal prompt after `/status` completed on the same native thread:
+      //    receives `<SOUL.md>`/`<MEMORY.md>` once with exact `inlineContextLength`.
+      const afterStatusHarness = makeLocalCommandHarness({
+        text: "Now audit the diff",
+        roleProfileBlock: roleBlock,
+        previousTurn: {
+          runStatus: "completed",
+          turnStatus: "completed",
+          userText: "/status",
+          nativeThreadId: "existing-native-conversation",
+        },
+      });
+      yield* afterStatusHarness.start;
+      expect(afterStatusHarness.startTurn).toHaveBeenCalledOnce();
+      const afterStatusCall = afterStatusHarness.startTurn.mock.calls[0]?.[0];
+      expect(afterStatusCall?.message.text).toBe(
+        withInlineContext(roleBlock, "Now audit the diff"),
+      );
+      expect(afterStatusCall?.inlineContextLength).toBe(
+        withInlineContext(roleBlock, "Now audit the diff").length - "Now audit the diff".length,
+      );
+
+      // 3. Third turn after the prompted turn completed does not re-inject role profile context.
+      const followUpHarness = makeLocalCommandHarness({
+        text: "Next question",
+        roleProfileBlock: roleBlock,
+        previousTurn: {
+          runStatus: "completed",
+          turnStatus: "completed",
+          userText: "Now audit the diff",
+          nativeThreadId: "existing-native-conversation",
+        },
+      });
+      yield* followUpHarness.start;
+      expect(followUpHarness.startTurn).toHaveBeenCalledOnce();
+      const followUpCall = followUpHarness.startTurn.mock.calls[0]?.[0];
+      expect(followUpCall?.message.text).toBe("Next question");
+      expect(followUpCall?.inlineContextLength).toBeUndefined();
+    }),
+);
+
+effectIt.effect(
+  "distills MEMORY.md inside auto-lighten provider-turn.start when distillRoleMemory=true, injects the freshly distilled memory, skips when flag is false or sole SOUL.md was deleted, and never blocks on distill errors",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const now = DateTime.makeUnsafe("2026-12-15T06:00:00.000Z");
+      const threadId = ThreadId.make("thread-native-account-command");
+      const priorRunId = RunId.make("prior-completed-run");
+      const priorUserMsgId = MessageId.make("prior-user-msg");
+      const priorAssistantMsgId = MessageId.make("prior-assistant-msg");
+
+      const makeRealRoleProfileService = (stateDir: string) =>
+        Effect.gen(function* () {
+          const mockProjectionLayer = Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThreadShell: () =>
+              Effect.succeed({
+                id: threadId,
+                projectId: ProjectId.make("proj-auto-distill"),
+                title: "Auto-Lighten Role Thread",
+                archivedAt: null,
+                deletedAt: null,
+              } as never),
+            getThreadRecords: ((_tid: ThreadId, _tables: ReadonlyArray<string>) =>
+              Effect.succeed({
+                runs: [
+                  {
+                    id: priorRunId,
+                    threadId,
+                    ordinal: 1,
+                    providerInstanceId: ProviderInstanceId.make("codex-personal"),
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("codex-personal"),
+                      model: "gpt-5.4",
+                    },
+                    providerThreadId: ProviderThreadId.make("old-pt"),
+                    userMessageId: priorUserMsgId,
+                    rootNodeId: NodeId.make("prior-root"),
+                    activeAttemptId: RunAttemptId.make("prior-attempt"),
+                    status: "completed",
+                    requestedAt: now,
+                    startedAt: now,
+                    completedAt: now,
+                    checkpointId: null,
+                    contextHandoffId: null,
+                  },
+                ],
+                messages: [
+                  {
+                    id: priorUserMsgId,
+                    threadId,
+                    runId: priorRunId,
+                    role: "user",
+                    text: "Audit the outbox commit path",
+                    attachments: [],
+                    streaming: false,
+                    createdBy: "user",
+                    creationSource: "client",
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                  {
+                    id: priorAssistantMsgId,
+                    threadId,
+                    runId: priorRunId,
+                    role: "assistant",
+                    text: "Moved auto-distillation into committed provider-turn.start effect.",
+                    attachments: [],
+                    streaming: false,
+                    createdBy: "agent",
+                    creationSource: "server",
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                ],
+              } as never)) as ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"],
+          });
+
+          const mockProjectStoreLayer = Layer.succeed(ProjectStore.ProjectStoreV2, {
+            get: (projectId: ProjectId) =>
+              Effect.succeedSome({
+                projectId,
+                archivedAt: null,
+                deletedAt: null,
+              } as never),
+          } as unknown as ProjectStore.ProjectStoreV2["Service"]);
+
+          const deps = Layer.mergeAll(
+            NodeServices.layer,
+            Layer.succeed(ServerConfig.ServerConfig, {
+              stateDir,
+            } as ServerConfig.ServerConfig["Service"]),
+            ServerSettings.layerTest({ roleMemoryAutoDistill: true }).pipe(Layer.orDie),
+            mockProjectionLayer,
+            mockProjectStoreLayer,
+          );
+          return yield* RoleProfileService.RoleProfileService.pipe(
+            Effect.provide(RoleProfileService.layer.pipe(Layer.provide(deps))),
+          );
+        });
+
+      // 1. Auto-lighten run with distillRoleMemory=true distills MEMORY.md first,
+      //    then injects the freshly distilled MEMORY.md into the same turn.
+      const dirEnabled = yield* fs.makeTempDirectoryScoped({ prefix: "t3-turnstart-distill-on-" });
+      const roleSvcEnabled = yield* makeRealRoleProfileService(dirEnabled);
+      yield* roleSvcEnabled.writeDocument({
+        threadId,
+        kind: "soul",
+        content: "# Release Architect\nGuard every commit.\n",
+        expectedHash: null,
+      });
+      expect((yield* roleSvcEnabled.readProfile({ threadId })).memory.exists).toBe(false);
+
+      const enabledHarness = makeLocalCommandHarness({
+        text: "# Thread Auto-Lighten Handoff\nResume cleanly.",
+        autoLightenRun: true,
+        distillRoleMemory: true,
+        roleProfileService: roleSvcEnabled,
+      });
+      yield* enabledHarness.start;
+      expect(enabledHarness.startTurn).toHaveBeenCalledOnce();
+      const enabledPrompt = enabledHarness.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+      expect(enabledPrompt).toContain("<SOUL.md>");
+      expect(enabledPrompt).toContain("<MEMORY.md>");
+      expect(enabledPrompt).toContain(
+        "Moved auto-distillation into committed provider-turn.start effect.",
+      );
+      const afterEnabled = yield* roleSvcEnabled.readProfile({ threadId });
+      expect(afterEnabled.memory.exists).toBe(true);
+      expect(afterEnabled.memory.content).toContain(
+        "Moved auto-distillation into committed provider-turn.start effect.",
+      );
+
+      // 2. Auto-lighten run with distillRoleMemory omitted/false never writes MEMORY.md.
+      const dirDisabled = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-turnstart-distill-off-",
+      });
+      const roleSvcDisabled = yield* makeRealRoleProfileService(dirDisabled);
+      yield* roleSvcDisabled.writeDocument({
+        threadId,
+        kind: "soul",
+        content: "# Release Architect\nGuard every commit.\n",
+        expectedHash: null,
+      });
+      const disabledHarness = makeLocalCommandHarness({
+        text: "# Thread Auto-Lighten Handoff\nResume cleanly.",
+        autoLightenRun: true,
+        distillRoleMemory: false,
+        roleProfileService: roleSvcDisabled,
+      });
+      yield* disabledHarness.start;
+      expect(disabledHarness.startTurn).toHaveBeenCalledOnce();
+      const disabledPrompt = disabledHarness.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+      expect(disabledPrompt).toContain("<SOUL.md>");
+      expect(disabledPrompt).not.toContain("<MEMORY.md>");
+      expect((yield* roleSvcDisabled.readProfile({ threadId })).memory.exists).toBe(false);
+
+      // 3. Auto-lighten run with distillRoleMemory=true when sole SOUL.md was deleted never recreates MEMORY.md.
+      const dirDeleted = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-turnstart-distill-del-",
+      });
+      const roleSvcDeleted = yield* makeRealRoleProfileService(dirDeleted);
+      const deletedHarness = makeLocalCommandHarness({
+        text: "# Thread Auto-Lighten Handoff\nResume cleanly.",
+        autoLightenRun: true,
+        distillRoleMemory: true,
+        roleProfileService: roleSvcDeleted,
+      });
+      yield* deletedHarness.start;
+      expect(deletedHarness.startTurn).toHaveBeenCalledOnce();
+      expect((yield* roleSvcDeleted.readProfile({ threadId })).memory.exists).toBe(false);
+
+      // 4. Distill conflict/failure logs warning and never blocks the committed auto-lighten turn.
+      const failingDistillCalls = vi.fn(() =>
+        Effect.fail(new RoleProfileError({ code: "conflict", kind: "memory", threadId })),
+      );
+      const failingRoleSvc: RoleProfileService.RoleProfileService["Service"] = {
+        ...roleSvcDisabled,
+        distillMemory: failingDistillCalls,
+      };
+      const failingHarness = makeLocalCommandHarness({
+        text: "# Thread Auto-Lighten Handoff\nResume cleanly.",
+        autoLightenRun: true,
+        distillRoleMemory: true,
+        roleProfileService: failingRoleSvc,
+      });
+      yield* failingHarness.start;
+      expect(failingDistillCalls).toHaveBeenCalledOnce();
+      expect(failingHarness.startTurn).toHaveBeenCalledOnce();
+      const failingPrompt = failingHarness.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+      expect(failingPrompt).toContain("<SOUL.md>");
+      expect((yield* roleSvcDisabled.readProfile({ threadId })).memory.exists).toBe(false);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "injects project workflow summary right after SOUL.md on fresh sessions and omits it on warm turns or when unconfigured",
+  () =>
+    Effect.gen(function* () {
+      const roleBlock = "[Role Profile Context]\n\n<SOUL.md>\nYou are PM.\n</SOUL.md>";
+      const workflowBlock = "[Active Project Workflow Graphs]\n## Project workflow v1";
+
+      const freshWithBoth = makeLocalCommandHarness({
+        text: "Start Wave 46A",
+        roleProfileBlock: roleBlock,
+        workflowSummaryBlock: workflowBlock,
+      });
+      yield* freshWithBoth.start;
+      expect(freshWithBoth.startTurn).toHaveBeenCalledOnce();
+      expect(freshWithBoth.startTurn.mock.calls[0]?.[0]?.message.text).toBe(
+        withInlineContext(`${roleBlock}\n\n${workflowBlock}`, "Start Wave 46A"),
+      );
+
+      const warmWithWorkflow = makeLocalCommandHarness({
+        text: "Next message",
+        workflowSummaryBlock: workflowBlock,
+        previousTurn: {
+          runStatus: "completed",
+          turnStatus: "completed",
+          userText: "Start Wave 46A",
+          nativeThreadId: "existing-native-conversation",
+        },
+      });
+      yield* warmWithWorkflow.start;
+      expect(warmWithWorkflow.startTurn).toHaveBeenCalledOnce();
+      expect(warmWithWorkflow.startTurn.mock.calls[0]?.[0]?.message.text).toBe("Next message");
+
+      const freshUnconfigured = makeLocalCommandHarness({
+        text: "Plain request",
+        workflowSummaryBlock: "",
+      });
+      yield* freshUnconfigured.start;
+      expect(freshUnconfigured.startTurn).toHaveBeenCalledOnce();
+      expect(freshUnconfigured.startTurn.mock.calls[0]?.[0]?.message.text).toBe("Plain request");
+    }),
 );

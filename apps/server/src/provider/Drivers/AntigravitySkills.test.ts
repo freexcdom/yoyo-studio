@@ -106,6 +106,10 @@ it.layer(NodeServices.layer)("discoverAntigravitySkills", (it) => {
           path.join(plugins, plugin, "skills", `${plugin}-skill`),
           `---\nname: ${plugin}-skill\ndescription: From ${plugin}.\n---\n`,
         );
+        yield* fileSystem.writeFileString(
+          path.join(plugins, plugin, "plugin.json"),
+          JSON.stringify({ name: plugin }),
+        );
       }
       yield* fileSystem.writeFileString(
         path.join(profileDirectory, "config", "config.json"),
@@ -119,6 +123,83 @@ it.layer(NodeServices.layer)("discoverAntigravitySkills", (it) => {
         ["demo-skill"],
       );
     }),
+  );
+
+  it.effect(
+    "skips plugins without a manifest, with manifest disabled:true unless enabled, or with a corrupt higher-priority manifest",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* makeWorkspace();
+        const profileDirectory = path.join(
+          workspace.userHome,
+          "t3",
+          "providers",
+          "antigravity",
+          "p2",
+        );
+        const plugins = path.join(profileDirectory, "config", "plugins");
+        const addPluginSkill = Effect.fn("addPluginSkill")(function* (plugin: string) {
+          yield* writeSkill(
+            path.join(plugins, plugin, "skills", `${plugin}-skill`),
+            `---\nname: ${plugin}-skill\ndescription: From ${plugin}.\n---\n`,
+          );
+        });
+
+        // Valid plugin
+        yield* addPluginSkill("valid");
+        yield* fileSystem.writeFileString(
+          path.join(plugins, "valid", "plugin.json"),
+          JSON.stringify({ name: "valid" }),
+        );
+
+        // Missing manifest -> skipped
+        yield* addPluginSkill("nomanifest");
+
+        // Manifest disabled: true without config override -> skipped
+        yield* addPluginSkill("shipoff");
+        yield* fileSystem.writeFileString(
+          path.join(plugins, "shipoff", "plugin.json"),
+          JSON.stringify({ name: "shipoff", disabled: true }),
+        );
+
+        // Manifest disabled: true WITH config.json enabled: true -> loaded
+        yield* addPluginSkill("forcedon");
+        yield* fileSystem.makeDirectory(path.join(plugins, "forcedon", ".antigravity-plugin"), {
+          recursive: true,
+        });
+        yield* fileSystem.writeFileString(
+          path.join(plugins, "forcedon", ".antigravity-plugin", "plugin.json"),
+          JSON.stringify({ name: "forcedon", disabled: true }),
+        );
+
+        // Higher-priority .antigravity-plugin/plugin.json is corrupt, lower-priority plugin.json is valid -> skipped
+        yield* addPluginSkill("shadowedbad");
+        yield* fileSystem.makeDirectory(path.join(plugins, "shadowedbad", ".antigravity-plugin"), {
+          recursive: true,
+        });
+        yield* fileSystem.writeFileString(
+          path.join(plugins, "shadowedbad", ".antigravity-plugin", "plugin.json"),
+          "{not-valid-json",
+        );
+        yield* fileSystem.writeFileString(
+          path.join(plugins, "shadowedbad", "plugin.json"),
+          JSON.stringify({ name: "shadowedbad" }),
+        );
+
+        yield* fileSystem.writeFileString(
+          path.join(profileDirectory, "config", "config.json"),
+          JSON.stringify({ plugins: { forcedon: { enabled: true } } }),
+        );
+
+        assert.deepEqual(
+          (yield* discoverAntigravitySkills({ ...workspace, profileDirectory })).map(
+            (skill) => skill.name,
+          ),
+          ["forcedon-skill", "valid-skill"],
+        );
+      }),
   );
 
   it.effect("uses native root order for duplicate names", () =>

@@ -6,6 +6,7 @@ import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import * as Predicate from "effect/Predicate";
 import {
+  isNotedUserInputAnswer,
   ProviderDriverKind,
   type ChatAttachment,
   type ModelSelection,
@@ -418,6 +419,7 @@ interface PendingPiPrompt {
   readonly node: OrchestrationV2ExecutionNode;
   readonly turnItem: OrchestrationV2TurnItem;
   readonly customAnswerRoute: PiCustomAnswerRoute | undefined;
+  attachmentSteerAmbiguous?: boolean;
 }
 
 /**
@@ -3745,9 +3747,58 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 `Pi extension request ${requestInput.requestId} has expired`,
               );
             }
+            const rawAnswer =
+              requestInput.answers !== undefined &&
+              Object.hasOwn(requestInput.answers, pending.questionId)
+                ? requestInput.answers[pending.questionId]
+                : undefined;
+            if (
+              pending.customAnswerRoute !== undefined &&
+              isNotedUserInputAnswer(rawAnswer) &&
+              rawAnswer.optionNote.trim().length > 0
+            ) {
+              return yield* protocolError(
+                "Pi ask_user_question does not support adding a note to a selected option.",
+              );
+            }
             let response = piUiResponse(pending, requestInput.decision, requestInput.answers);
             const route = pending.customAnswerRoute;
-            if (
+            const attachedPreset =
+              route !== undefined && typeof response["value"] === "string"
+                ? splitPiAttachedPreset(response["value"], route)
+                : undefined;
+            if (attachedPreset !== undefined) {
+              if (pending.attachmentSteerAmbiguous === true) {
+                return yield* protocolError(
+                  "Previous Pi attachment steer delivery was not confirmed; refusing duplicate steer.",
+                );
+              }
+              const activeTurn = threadState?.activeTurn ?? null;
+              if (activeTurn === null) {
+                return yield* protocolError(
+                  "Cannot deliver question attachments to Pi without an active turn.",
+                );
+              }
+              // Confirm attachment steer delivery before resolving the select dialog so an explicit
+              // Pi rejection leaves the request pending, while timeouts/transport drops stay ambiguous.
+              yield* request({
+                type: "prompt",
+                message: attachedPreset.attachmentText,
+                streamingBehavior: "steer",
+              }).pipe(
+                Effect.tapError((error) =>
+                  Effect.sync(() => {
+                    const explicitRejection =
+                      error._tag === "PiRpcError" && error.operation === "prompt";
+                    if (!explicitRejection) {
+                      pending.attachmentSteerAmbiguous = true;
+                    }
+                  }),
+                ),
+              );
+              activeTurn.settleProbeGeneration += 1;
+              response = { value: attachedPreset.selected };
+            } else if (
               route !== undefined &&
               typeof response["value"] === "string" &&
               response["value"].trim().length > 0 &&
@@ -3800,14 +3851,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           (effect, requestInput) =>
             effect.pipe(
               sessionEventPermit.withPermits(1),
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
-                    driver: PI_PROVIDER,
-                    requestId: requestInput.requestId,
-                    cause,
-                  }),
-              ),
+              Effect.mapError((cause) => {
+                const stillPending = pendingPrompts.get(String(requestInput.requestId));
+                return new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+                  driver: PI_PROVIDER,
+                  requestId: requestInput.requestId,
+                  ...(stillPending !== undefined && stillPending.attachmentSteerAmbiguous !== true
+                    ? { requestStillPending: true }
+                    : {}),
+                  cause,
+                });
+              }),
             ),
         ),
         readThreadSnapshot: Effect.fn("PiAdapter.readThreadSnapshot")(
@@ -4407,6 +4461,7 @@ function piQuestion(
     header: detail === undefined ? "Question" : questionTitle,
     question: detail ?? questionTitle,
     ...(method === "editor" ? { initialAnswer: recordString(event, "prefill") ?? "" } : {}),
+    ...(method === "select" ? { allowOptionNote: false } : {}),
     options,
   };
 }
@@ -4482,6 +4537,7 @@ function piAskUserSingleSelectQuestion(
           id: questionId,
           header: header?.trim() || "Question",
           question: body.trim(),
+          allowOptionNote: false,
           options: options.map((option, index) => {
             const label = rpivField(option, "label")?.trim() || `Option ${index + 1}`;
             return {
@@ -4503,6 +4559,25 @@ function piAskUserSingleSelectQuestion(
   return undefined;
 }
 
+function splitPiAttachedPreset(
+  value: string,
+  route: PiCustomAnswerRoute,
+): { readonly selected: string; readonly attachmentText: string } | undefined {
+  let matched: { readonly selected: string; readonly attachmentText: string } | undefined;
+  for (const line of route.lines) {
+    if (typeof line !== "string" || line === route.sentinel) continue;
+    if (!value.startsWith(`${line}\n\nAttached `)) continue;
+    const attachmentText = value.slice(line.length + 2).trim();
+    if (
+      attachmentText.length > 0 &&
+      (matched === undefined || line.length > matched.selected.length)
+    ) {
+      matched = { selected: line, attachmentText };
+    }
+  }
+  return matched;
+}
+
 function piUiResponse(
   pending: PendingPiPrompt,
   decision: ProviderApprovalDecision | undefined,
@@ -4515,6 +4590,19 @@ function piUiResponse(
   }
   const answer = answers?.[pending.questionId];
   // RPC distinguishes empty dialog values from cancellation (undefined).
+  if (isNotedUserInputAnswer(answer)) {
+    const selected = answer.selectedOptionValues.join(", ");
+    if (
+      pending.customAnswerRoute !== undefined &&
+      answer.selectedOptionValues.length === 1 &&
+      pending.customAnswerRoute.lines.includes(selected) &&
+      selected !== pending.customAnswerRoute.sentinel
+    ) {
+      return { value: selected };
+    }
+    const note = answer.optionNote.trim();
+    return { value: note.length > 0 ? `${selected}\n\n${note}` : selected };
+  }
   if (typeof answer === "string") return { value: answer };
   return { cancelled: true };
 }

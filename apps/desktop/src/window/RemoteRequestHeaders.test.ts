@@ -183,4 +183,68 @@ describe("RemoteRequestHeaders", () => {
       }),
     );
   });
+
+  it("also strips headers for additional trusted app windows such as standalone rooms", () => {
+    const policyWithRooms: MainWindowRequestHeaderPolicy = {
+      ...packagedPolicy,
+      additionalWebContentsIds: () => new Set([77]),
+    };
+
+    const headers = stripDesktopOriginHeaders(policyWithRooms, {
+      url: "https://remote.example.com/api/rooms",
+      webContentsId: 77,
+      frame: { parent: null },
+      requestHeaders: {
+        Origin: "t3code://app",
+        "Sec-Fetch-Site": "cross-site",
+        Authorization: "Bearer token",
+      },
+    });
+    assert.deepEqual(headers, { Authorization: "Bearer token" });
+
+    assert.isUndefined(
+      stripDesktopOriginHeaders(policyWithRooms, {
+        url: "https://remote.example.com/api/rooms",
+        webContentsId: 88,
+        frame: { parent: null },
+        requestHeaders: {
+          Origin: "t3code://app",
+          "Sec-Fetch-Site": "cross-site",
+        },
+      }),
+    );
+
+    // When mainWindow has closed (mainWebContentsId omitted), roomsWindow still strips headers
+    // while requests with undefined webContentsId are never matched.
+    const roomsOnlyPolicy: MainWindowRequestHeaderPolicy = {
+      desktopOrigin: "t3code://app",
+      additionalWebContentsIds: () => new Set([77]),
+      clerkFrontendApiHostname: "clerk.t3.codes",
+      isDevelopment: false,
+    };
+    assert.deepEqual(
+      stripDesktopOriginHeaders(roomsOnlyPolicy, {
+        url: "https://remote.example.com/api/rooms",
+        webContentsId: 77,
+        frame: { parent: null },
+        requestHeaders: {
+          Origin: "t3code://app",
+          "Sec-Fetch-Site": "cross-site",
+          Authorization: "Bearer token",
+        },
+      }),
+      { Authorization: "Bearer token" },
+    );
+    assert.isUndefined(
+      stripDesktopOriginHeaders(roomsOnlyPolicy, {
+        url: "https://remote.example.com/api/rooms",
+        webContentsId: undefined,
+        frame: { parent: null },
+        requestHeaders: {
+          Origin: "t3code://app",
+          "Sec-Fetch-Site": "cross-site",
+        },
+      }),
+    );
+  });
 });

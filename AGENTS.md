@@ -155,3 +155,35 @@ Read the matching doc before changing code in that area; code review enforces th
 - No continuously repainting animations; they peg the GPU on high-refresh displays.
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
 - If a rule here fights the task in front of you, say so loudly and get a human sign-off before breaking it.
+
+<!-- YOYO_MODEL_ROUTING_BEGIN -->
+
+## Multi-Model Routing & Delivery Policy (Yoyo Studio)
+
+- **Engineering heavy lifting → Codex**: Prefer **Codex `gpt-6.2-sol`** (**minimum `reasoningEffort: "high"`** for routine & engineering tasks; `"xhigh"`/`"max"` for complex logic, strict reviews, or hard blockers; `gpt-6.2-astra` / `gpt-6.3-astra` for parallel engineering or review). **Default to `serviceTier: "default"`** for all new threads, background delegations, workflows, automated tests, and review loops unless the user explicitly switches tiers.
+- **UI / Visual Inspection / Daily Orchestration → Gemini 4 Neon**: Use **Gemini 4 Neon** for frontend UI iteration, visual verification, long-context orchestration, and routine tasks.
+- **Scarce Tier — Claude Opus 5.5 (high-leverage short context only)**: Reserve **Opus 5.5** strictly for pre-implementation architecture/UX decisions, a single final high-level review of concise diffs, or rescuing bugs stuck > 2 rounds. Never delegate wide codebase exploration or multi-round re-check loops to Opus 5.5; fix small review findings directly.
+- **Non-intrusive UI Verification**: Routine UI verification and QA sign-off MUST use headless Chromium (`vp test run <*.browser.test.tsx>`) or unit/typecheck verification by default. Do not launch or hijack the user's desktop browser window unless explicitly requested.
+- **Long-Thread Auto-Lighten Convention (超长线程收口轻装)**: When a standing thread accumulates `>= 3,000` items (or ~80–100 turns) AND is cleanly **idle / settled** (never mid-task), distill active status, decisions, and next steps into a 1-page local `PROJECT_STATUS.md` summary (gitignored) and restart in place with `freshContext: true`.
+- **Release Packaging Guardrail**: Desktop installer builds (e.g., Windows x64 NSIS) MUST NEVER be started automatically after QA approval — always wait for the user's explicit packaging command.
+
+<!-- YOYO_MODEL_ROUTING_END -->
+
+<!-- YOYO_THREE_LANE_START -->
+
+## 快慢三车道、单兵直出与全局算力切换（防磨蹭・防翻车・透明可控）
+
+- **单主控 + 禁止同模型瞎转包**：凡同一模型、单线推进可完成的开发活（无论 3 个还是 10 个文件），**由主控线程自己直接做完**，严禁开同模型子代理当外包传话筒。仅在 **独立对抗审查 / 跨模型特长 / 真多路并行 / 海量日志调研防爆记忆** 时，才按需开一次性临时子代理。
+- **全局算力总开关（一键切换，不再死卡异厂商）**：开工或拉起对抗审查前，优先听从 Yoyo Studio 界面静默注入的当前 `computeMode` 全局算力档位：
+  - 🟢 **混搭模式（默认）**：异厂商交叉（如 Gemini 4 Neon 开发 ↔ Codex `gpt-6.2-sol` 独立审查）；
+  - 🔵 **纯谷歌模式（省 Codex / Codex 无额度）**：Neon 全栈开发 + **全新独立上下文 `Gemini Helium`（重活可用 `Opus 5.5`）对抗审查**，不等待 Codex；
+  - 🟠 **纯 Codex 模式（省谷歌 / Antigravity 无额度）**：`gpt-6.2-sol`（`default`）开发 + **全新独立上下文 `gpt-6.3-astra`（或新会话 `sol`）对抗审查**，不等待谷歌。
+- **三车道分流 + 3 道防翻车保险丝**：
+  - 🟢 **快车道（Fast Lane，≤3 文件）**：改文案/样式/小按钮/单页微调，且不碰数据库/权限/账单/核心运行时/发版 → 定向测试 + 类型检查/视觉核验后直接交付，免重型复检。
+  - 🟡 **中车道（Standard Lane，4–10 文件）**：常规新功能或跨前后端改动，不触碰高危红线 → 跑相关测试套件 + **1 轮全新独立上下文对抗审查**，小问题直接修完交付。
+  - 🔴 **重车道（Strict Review Lane，高危红线宁慢勿翻车）**：涉及数据库迁移/持久化、鉴权与安全凭据、账单/导出、核心编排/Provider 适配器/ACP/VCS 或正式发版 → 必须过全新独立上下文严审直至 **Approved**。
+  - **3 道保险丝**：(1) 每条车道交付前 typecheck + `fmt`/`lint` + 定向测试必绿；(2) 重复出现第 2 次的 Bug 必补回归测试锁死；(3) 里程碑节点跑完整回归校验。
+- **开工 3 行路线卡**：接到中/重活或需审查任务时，开工首条回复顶部先输出简洁 3 行路线卡（车道与算力模式 / 执行与审查模型 / 转包说明），让协作者一眼看清流程。
+- **自动记忆沉淀与归档**：阶段性大功能完工、关键规则拍板或环境踩坑后，将简明状态写入本地 `PROJECT_STATUS.md`（已加入 `.gitignore`，不提交进公开仓库）或项目文档。
+
+<!-- YOYO_THREE_LANE_END -->

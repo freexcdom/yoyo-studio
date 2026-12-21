@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
-import { render } from "../../test/render";
+import { act, render } from "../../test/render";
 import { useCommitOnBlur } from "../hooks/useCommitOnBlur";
 import { AppRouteModal } from "./AppRouteModal";
 
@@ -12,6 +12,30 @@ function CommitOnBlurField({ onCommit }: { onCommit: (next: string) => void }) {
 }
 
 describe("AppRouteModal", () => {
+  it("keeps Settings open while Escape cancels IME composition", async () => {
+    await using screen = await render(
+      <AppRouteModal label="Settings">
+        <CommitOnBlurField onCommit={() => undefined} />
+      </AppRouteModal>,
+      { router: "/settings/general" },
+    );
+    const dialog = page.getByRole("dialog", { name: "Settings" });
+    const field = screen.getByRole("textbox", { name: "Instructions" });
+    await page.getByRole("textbox", { name: "Instructions" }).fill("拼音");
+    await act(() => {
+      for (const composition of [{ isComposing: true }, { keyCode: 229 }]) {
+        field
+          .element()
+          .dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Escape", bubbles: true, ...composition }),
+          );
+      }
+    });
+    await expect.element(dialog).toHaveAttribute("data-open");
+    await userEvent.keyboard("{Escape}");
+    await expect.element(dialog).not.toBeInTheDocument();
+  });
+
   it("commits a focused field when Esc closes it", async () => {
     const onCommit = vi.fn();
     await using _screen = await render(

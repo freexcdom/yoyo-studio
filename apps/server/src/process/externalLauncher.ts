@@ -593,14 +593,15 @@ const resolveEditorLaunch = Effect.fn("resolveEditorLaunch")(function* (
     return yield* new ExternalLauncherUnsupportedEditorError({ editor: input.editor });
   }
 
+  // Fail fast on missing targets (e.g. deleted worktrees) before spawning Explorer or PowerShell.
+  const exists = yield* (yield* FileSystem.FileSystem)
+    .exists(target)
+    .pipe(Effect.orElseSucceed(() => true));
+  if (!exists) {
+    return yield* new ExternalLauncherRevealTargetMissingError({ editor: editorDef.id, target });
+  }
+
   if (input.reveal === true) {
-    // Explorer answers /select of a missing path by opening its default folder, not the parent.
-    const exists = yield* (yield* FileSystem.FileSystem)
-      .exists(target)
-      .pipe(Effect.orElseSucceed(() => true));
-    if (!exists) {
-      return yield* new ExternalLauncherRevealTargetMissingError({ editor: editorDef.id, target });
-    }
     return yield* resolveFileManagerRevealLaunch(target, platform, env, command);
   }
 
@@ -770,6 +771,124 @@ const tryRevealLinuxItem = Effect.fn("externalLauncher.tryRevealLinuxItem")(
   }),
 );
 
+const STOCK_EXPLORER_DELEGATE_EXECUTE = "{11dbb47c-a525-400b-9e80-a54615a090c0}";
+
+function isStockWindowsShellDefaultValue(stdout: string): boolean {
+  const match = /^\s*\([^)]+\)\s+REG_SZ(?:\s+(.*))?$/im.exec(stdout);
+  if (!match) return false;
+  const value = (match[1] ?? "").trim();
+  // Stock Windows sets Directory/Drive to "none" and leaves Folder unset (e.g. "(value not set)").
+  return value.length === 0 || value.toLowerCase() === "none" || /^\([^)]+\)$/u.test(value);
+}
+
+function extractCommandExecutableToken(commandLine: string): string | null {
+  const trimmed = commandLine.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.startsWith('"')) {
+    const closingQuote = trimmed.indexOf('"', 1);
+    if (closingQuote === -1) return null;
+    const token = trimmed.slice(1, closingQuote).trim();
+    return token.length > 0 ? token : null;
+  }
+  const whitespace = /\s/u.exec(trimmed);
+  const token = whitespace ? trimmed.slice(0, whitespace.index) : trimmed;
+  return token.length > 0 ? token : null;
+}
+
+function isStockExplorerCommandOutput(
+  stdout: string,
+  windowsRoot: string,
+  win32Path: Path.Path,
+): boolean {
+  const delegateMatch = /^\s*DelegateExecute\s+REG_(?:EXPAND_)?SZ\s+(.+)$/im.exec(stdout);
+  if (delegateMatch?.[1]) {
+    const delegate = delegateMatch[1].trim();
+    if (delegate.length > 0) {
+      return delegate.toLowerCase() === STOCK_EXPLORER_DELEGATE_EXECUTE;
+    }
+  }
+  const defaultMatch = /^\s*\([^)]+\)\s+REG_(?:EXPAND_)?SZ\s+(.+)$/im.exec(stdout);
+  if (!defaultMatch?.[1]) return false;
+  const executable = extractCommandExecutableToken(defaultMatch[1]);
+  if (executable === null) return false;
+  const normalizedExe = win32Path.normalize(executable.replaceAll("/", "\\")).toLowerCase();
+  const normalizedRoot = win32Path
+    .normalize(windowsRoot.replaceAll("/", "\\"))
+    .replace(/\\+$/u, "")
+    .toLowerCase();
+  return (
+    normalizedExe === "%systemroot%\\explorer.exe" ||
+    normalizedExe === "%windir%\\explorer.exe" ||
+    normalizedExe === `${normalizedRoot}\\explorer.exe`
+  );
+}
+
+const queryWindowsRegistry = Effect.fn("externalLauncher.queryWindowsRegistry")(
+  function* (args: ReadonlyArray<string>) {
+    const env = yield* readBrowserLaunchEnv;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const handle = yield* spawner.spawn(
+      ChildProcess.make(`${resolveWindowsRoot(env)}\\System32\\reg.exe`, args, {
+        stdin: "ignore",
+        stderr: "ignore",
+      }),
+    );
+    const [stdout, exitCode] = yield* Effect.all(
+      [handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode],
+      { concurrency: "unbounded" },
+    );
+    return exitCode === 0 ? ({ ok: true, stdout } as const) : ({ ok: false } as const);
+  },
+  Effect.scoped,
+  Effect.timeout("2 seconds"),
+  Effect.orElseSucceed(() => ({ ok: false }) as const),
+);
+
+const hasStockWindowsShellClass = Effect.fn("externalLauncher.hasStockWindowsShellClass")(
+  function* (shellClass: "Directory" | "Folder" | "Drive") {
+    const result = yield* queryWindowsRegistry(["query", `HKCR\\${shellClass}\\shell`, "/ve"]);
+    return result.ok && isStockWindowsShellDefaultValue(result.stdout);
+  },
+);
+
+const hasStockWindowsOpenCommand = Effect.fn("externalLauncher.hasStockWindowsOpenCommand")(
+  function* (shellClass: "Directory" | "Folder" | "Drive") {
+    const result = yield* queryWindowsRegistry([
+      "query",
+      `HKCR\\${shellClass}\\shell\\open\\command`,
+    ]);
+    if (!result.ok) {
+      return false;
+    }
+    const env = yield* readBrowserLaunchEnv;
+    const win32Path = yield* Path.Path.pipe(Effect.provide(NodePath.layerWin32));
+    return isStockExplorerCommandOutput(result.stdout, resolveWindowsRoot(env), win32Path);
+  },
+);
+
+// List subkeys of HKCR\<class>\shell so "open" absence is positively proven (exitCode 0) rather
+// than inferred from a failed/timed-out query on HKCR\<class>\shell\open\command.
+const checkPrimaryOpenSubkey = Effect.fn("externalLauncher.checkPrimaryOpenSubkey")(function* (
+  primaryClass: "Directory" | "Drive",
+) {
+  const result = yield* queryWindowsRegistry(["query", `HKCR\\${primaryClass}\\shell`]);
+  if (!result.ok) {
+    return "unknown" as const;
+  }
+  const keyPrefix = `HKEY_CLASSES_ROOT\\${primaryClass}\\shell`;
+  const lines = result.stdout.split(/\r?\n/u).map((line) => line.trim());
+  const recognizedOutput = lines.some((line) =>
+    line.toLowerCase().startsWith(keyPrefix.toLowerCase()),
+  );
+  if (!recognizedOutput) {
+    return "unknown" as const;
+  }
+  const openKey = `${keyPrefix}\\open`.toLowerCase();
+  return lines.some((line) => line.toLowerCase() === openKey)
+    ? ("present" as const)
+    : ("absent" as const);
+});
+
 // Stock Windows answers "none"; any other verb may be a replacement file manager, which only
 // the PowerShell reveal honors. Reading stdout is about 600 ms faster than spawner.string here.
 const hasStockWindowsFolderVerb = Effect.fn("externalLauncher.hasStockWindowsFolderVerb")(
@@ -794,6 +913,27 @@ const hasStockWindowsFolderVerb = Effect.fn("externalLauncher.hasStockWindowsFol
   Effect.orElseSucceed(() => false),
 );
 
+// ShellExecute falls back to the "open" verb when no default verb is set on Directory/Drive/Folder;
+// verify default verbs, primary open subkey status, and effective Explorer command before skipping PowerShell.
+const hasStockWindowsOpenHandler = Effect.fn("externalLauncher.hasStockWindowsOpenHandler")(
+  function* (primaryClass: "Directory" | "Drive") {
+    if (!(yield* hasStockWindowsShellClass(primaryClass))) {
+      return false;
+    }
+    if (!(yield* hasStockWindowsShellClass("Folder"))) {
+      return false;
+    }
+    const primaryOpenStatus = yield* checkPrimaryOpenSubkey(primaryClass);
+    if (primaryOpenStatus === "unknown") {
+      return false;
+    }
+    if (primaryOpenStatus === "present" && !(yield* hasStockWindowsOpenCommand(primaryClass))) {
+      return false;
+    }
+    return yield* hasStockWindowsOpenCommand("Folder");
+  },
+);
+
 // Explorer parses /select itself, so it needs the argument verbatim rather than Node's quoting.
 const revealWindowsItem = Effect.fn("externalLauncher.revealWindowsItem")(function* (
   target: string,
@@ -814,9 +954,41 @@ const revealWindowsItem = Effect.fn("externalLauncher.revealWindowsItem")(functi
   );
 });
 
+// Direct Explorer launch skips PowerShell cold start when stock Windows handles folders.
+const openWindowsDirectory = Effect.fn("externalLauncher.openWindowsDirectory")(function* (
+  target: string,
+) {
+  const command = `${resolveWindowsRoot(yield* readBrowserLaunchEnv)}\\explorer.exe`;
+  const args = [normalizeWindowsFileManagerPath(target)];
+  yield* launchProcess(
+    {
+      command,
+      args,
+      options: {
+        ...DETACHED_IGNORE_STDIO_OPTIONS,
+        shell: false,
+      },
+    },
+    (cause) =>
+      new ExternalLauncherEditorSpawnError({
+        editor: "file-manager",
+        target,
+        command,
+        args,
+        cause,
+      }),
+  );
+});
+
+interface WindowsStockVerbChecks {
+  readonly revealDirectory: Effect.Effect<boolean>;
+  readonly openDirectory: Effect.Effect<boolean>;
+  readonly openDrive: Effect.Effect<boolean>;
+}
+
 const launchEditor = Effect.fn("externalLauncher.launchEditor")(function* (
   input: LaunchEditorInput,
-  hasStockFolderVerb: Effect.Effect<boolean>,
+  stockWindowsVerbs: WindowsStockVerbChecks,
 ) {
   // Clients send `~/` host paths as written, and launches run without a shell to expand them.
   const home = yield* HostProcess.HomeDirectory;
@@ -824,17 +996,37 @@ const launchEditor = Effect.fn("externalLauncher.launchEditor")(function* (
   const projectRoot =
     input.projectRoot === undefined ? undefined : expandHomePath(input.projectRoot, home);
   const launch = yield* resolveEditorLaunch({ ...input, cwd, projectRoot });
-  if (input.editor === "file-manager" && input.reveal === true) {
+  if (input.editor === "file-manager") {
     const platform = yield* HostProcess.Platform;
-    if (
-      platform === "linux" &&
-      launch.command === "xdg-open" &&
-      (yield* tryRevealLinuxItem(launch.target))
-    ) {
-      return;
-    }
-    if (platform === "win32" && (yield* hasStockFolderVerb)) {
-      return yield* revealWindowsItem(launch.target);
+    if (input.reveal === true) {
+      if (
+        platform === "linux" &&
+        launch.command === "xdg-open" &&
+        (yield* tryRevealLinuxItem(launch.target))
+      ) {
+        return;
+      }
+      if (platform === "win32" && (yield* stockWindowsVerbs.revealDirectory)) {
+        return yield* revealWindowsItem(launch.target);
+      }
+    } else if (platform === "win32") {
+      const isDirectory = yield* (yield* FileSystem.FileSystem).stat(launch.target).pipe(
+        Effect.map((info) => info.type === "Directory"),
+        Effect.orElseSucceed(() => false),
+      );
+      if (isDirectory) {
+        const win32Path = yield* Path.Path.pipe(Effect.provide(NodePath.layerWin32));
+        const normalizedTarget = win32Path.normalize(
+          normalizeWindowsFileManagerPath(launch.target),
+        );
+        const isDriveRoot = /^[a-z]:\\$/i.test(normalizedTarget);
+        const hasStockOpenVerb = isDriveRoot
+          ? stockWindowsVerbs.openDrive
+          : stockWindowsVerbs.openDirectory;
+        if (yield* hasStockOpenVerb) {
+          return yield* openWindowsDirectory(normalizedTarget);
+        }
+      }
     }
   }
   yield* launchEditorProcess(launch);
@@ -1011,6 +1203,18 @@ export const make = Effect.gen(function* () {
     ),
     EDITOR_DISCOVERY_CACHE_TTL,
   );
+  const cachedStockWindowsDirectoryOpenVerb = yield* makeStaleWhileRevalidate(
+    hasStockWindowsOpenHandler("Directory").pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    ),
+    EDITOR_DISCOVERY_CACHE_TTL,
+  );
+  const cachedStockWindowsDriveOpenVerb = yield* makeStaleWhileRevalidate(
+    hasStockWindowsOpenHandler("Drive").pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    ),
+    EDITOR_DISCOVERY_CACHE_TTL,
+  );
 
   // Forwarders retain the underlying launcher and discovery spans.
   return ExternalLauncher.of({
@@ -1029,7 +1233,11 @@ export const make = Effect.gen(function* () {
     launchEditor: Effect.fnUntraced(
       function* (input) {
         return yield* provideCommandResolutionServices(
-          launchEditor(input, cachedStockWindowsFolderVerb),
+          launchEditor(input, {
+            revealDirectory: cachedStockWindowsFolderVerb,
+            openDirectory: cachedStockWindowsDirectoryOpenVerb,
+            openDrive: cachedStockWindowsDriveOpenVerb,
+          }),
         );
       },
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

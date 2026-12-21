@@ -81,7 +81,7 @@ describe("searchSettings", () => {
       hasThreadAutoSettlement: false,
     };
     for (const enabled of [false, true]) {
-      const navPaths = settingsNavGroups(enabled).flatMap((group) => group.paths);
+      const navPaths = settingsNavGroups(enabled, false).flatMap((group) => group.paths);
       const searchPaths = searchSettings(
         "1password",
         filterAvailableSettingsSearchItems({
@@ -94,10 +94,44 @@ describe("searchSettings", () => {
     }
   });
 
+  it("shows the Tools page in nav and search only when an environment has the Labs MCP gateway on", () => {
+    for (const enabled of [false, true]) {
+      const navPaths = settingsNavGroups(false, enabled).flatMap((group) => group.paths);
+      const searchPaths = searchSettings(
+        "mcp",
+        filterAvailableSettingsSearchItems({
+          hasCloudPublicConfig: false,
+          hasEnvironment: true,
+          hasProviderSettingsEnvironment: true,
+          canManageLocalBackend: false,
+          isWslSettingsRowVisible: false,
+          hasThreadAutoSettlement: false,
+          hasMcpGatewayEnvironment: enabled,
+        }),
+      ).map((item) => item.to);
+      expect(navPaths.includes("/settings/tools")).toBe(enabled);
+      expect(searchPaths.includes("/settings/tools")).toBe(enabled);
+    }
+  });
+
   it("finds where subagents and side chats open by any of its names", () => {
     for (const query of ["side panel", "subagent", "side chat", "linked thread", "middle click"]) {
       expect(searchSettings(query).map((item) => item.id)).toContain("side-thread-open-target");
     }
+  });
+
+  it("finds auto-lighten long threads and its threshold under /settings/threads", () => {
+    expect(searchSettings("auto-lighten")[0]).toMatchObject({
+      id: "auto-lighten-long-threads",
+      to: "/settings/threads",
+      scope: "environment-defaults",
+    });
+    expect(searchSettings("fresh context handoff").map((item) => item.id)).toContain(
+      "auto-lighten-long-threads",
+    );
+    expect(searchSettings("auto-lighten threshold").map((item) => item.id)).toContain(
+      "auto-lighten-item-threshold",
+    );
   });
 
   it("finds the Scheduled tasks page", () => {
@@ -105,6 +139,17 @@ describe("searchSettings", () => {
       id: "scheduled-tasks",
       to: "/settings/scheduled-tasks",
     });
+  });
+
+  it("includes /settings/skills next to /settings/rules in nav and search", () => {
+    const navPaths = settingsNavGroups(false, false).flatMap((group) => group.paths);
+    const rulesIdx = navPaths.indexOf("/settings/rules");
+    expect(rulesIdx).toBeGreaterThanOrEqual(0);
+    expect(navPaths[rulesIdx + 1]).toBe("/settings/skills");
+
+    for (const query of ["skills library", "技能", "token"]) {
+      expect(searchSettings(query).map((item) => item.id)).toContain("agent-skills-library");
+    }
   });
 
   it("matches normalized title substrings", () => {
@@ -385,6 +430,40 @@ describe("source control host search items", () => {
     expect(searchSettings("codeberg").map((item) => item.id)).toContain("source-control");
     expect(searchSettings("ghes").map((item) => item.id)).toContain(
       sourceControlHostSettingsSearchId("github"),
+    );
+  });
+
+  it("finds relay-force-http2 under Access settings whenever cloud is configured even before a managed tunnel connects", () => {
+    const available = filterAvailableSettingsSearchItems({
+      hasCloudPublicConfig: true,
+      managedTunnelActive: false,
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+    });
+    for (const query of ["http2", "http/2", "quic", "cloudflared", "relay stable"]) {
+      expect(searchSettings(query, available)).toContainEqual(
+        expect.objectContaining({
+          id: "relay-force-http2",
+          to: "/settings/access",
+          targetId: "connections-environment",
+        }),
+      );
+    }
+
+    const withoutCloud = filterAvailableSettingsSearchItems({
+      hasCloudPublicConfig: false,
+      managedTunnelActive: false,
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+    });
+    expect(searchSettings("http2", withoutCloud).map((item) => item.id)).not.toContain(
+      "relay-force-http2",
     );
   });
 });

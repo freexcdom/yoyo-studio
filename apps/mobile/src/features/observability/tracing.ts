@@ -22,7 +22,20 @@ const RELEASE_CHANNEL_BY_VARIANT: Readonly<Record<string, ReleaseChannel | undef
   production: "stable",
 };
 
+function isMobileRelayTelemetryOptedIn(): boolean {
+  const extra = Constants.expoConfig?.extra as
+    | { readonly observability?: { readonly telemetryEnabled?: unknown } }
+    | undefined;
+  return (
+    process.env.EXPO_PUBLIC_T3CODE_TELEMETRY_ENABLED === "true" ||
+    extra?.observability?.telemetryEnabled === true
+  );
+}
+
 export function resolveTracingConfig(): TracingConfig | null {
+  if (!isMobileRelayTelemetryOptedIn()) {
+    return null;
+  }
   const config = resolveCloudPublicConfig();
   if (!hasTracingPublicConfig(config)) {
     return null;

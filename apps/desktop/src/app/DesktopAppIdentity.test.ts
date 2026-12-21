@@ -33,6 +33,7 @@ type TestEnvironmentInput = Partial<DesktopEnvironment.MakeDesktopEnvironmentInp
 
 interface ElectronAppCalls {
   readonly setAboutPanelOptions: Array<Electron.AboutPanelOptionsOptions>;
+  readonly setAppUserModelId: string[];
   readonly setDockIcon: string[];
   readonly setName: string[];
 }
@@ -57,7 +58,10 @@ const layerElectronApp = (calls: ElectronAppCalls) =>
       Effect.sync(() => {
         calls.setAboutPanelOptions.push(options);
       }),
-    setAppUserModelId: () => Effect.void,
+    setAppUserModelId: (appUserModelId) =>
+      Effect.sync(() => {
+        calls.setAppUserModelId.push(appUserModelId);
+      }),
     getAppMetrics: Effect.succeed([]),
     setAsDefaultProtocolClient: () => Effect.succeed(true),
     setDesktopName: () => Effect.void,
@@ -119,6 +123,7 @@ const withIdentity = <A, E, R>(
 ) => {
   const calls: ElectronAppCalls = input.calls ?? {
     setAboutPanelOptions: [],
+    setAppUserModelId: [],
     setDockIcon: [],
     setName: [],
   };
@@ -177,34 +182,64 @@ describe("DesktopAppIdentity", () => {
   );
 
   it.effect.each([
-    { stage: "Beta", environment: {} },
+    {
+      stage: "Beta",
+      expectedRuntimeName: "Yoyo Studio",
+      expectedDisplayName: "Yoyo Studio",
+      environment: {},
+    },
     {
       stage: "Nightly",
+      expectedRuntimeName: "Yoyo Studio Nightly",
+      expectedDisplayName: "Yoyo Studio (Nightly)",
       environment: { appVersion: "0.0.43-nightly.20260929.2428" },
     },
     {
       stage: "Dev",
+      expectedRuntimeName: "Yoyo Studio Dev",
+      expectedDisplayName: "Yoyo Studio (Dev)",
       environment: { env: { VITE_DEV_SERVER_URL: "http://localhost:5173" } },
     },
-  ])("uses a valid native User-Agent product name for $stage", ({ stage, environment }) => {
+  ])(
+    "uses a valid native User-Agent product name for $stage",
+    ({ expectedRuntimeName, expectedDisplayName, environment }) => {
+      const calls: ElectronAppCalls = {
+        setAboutPanelOptions: [],
+        setAppUserModelId: [],
+        setDockIcon: [],
+        setName: [],
+      };
+
+      return withIdentity(
+        Effect.gen(function* () {
+          const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+          yield* identity.configure;
+
+          const runtimeName = calls.setName[0];
+          assert.isDefined(runtimeName);
+          assert.equal(runtimeName, expectedRuntimeName);
+          assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
+          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, expectedDisplayName);
+        }),
+        { calls, environment },
+      );
+    },
+  );
+
+  it.effect("sets an independent Windows AppUserModelId for Yoyo Studio", () => {
     const calls: ElectronAppCalls = {
       setAboutPanelOptions: [],
+      setAppUserModelId: [],
       setDockIcon: [],
       setName: [],
     };
-
     return withIdentity(
       Effect.gen(function* () {
         const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
         yield* identity.configure;
-
-        const runtimeName = calls.setName[0];
-        assert.isDefined(runtimeName);
-        assert.equal(runtimeName, `T3 Code ${stage}`);
-        assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
-        assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `T3 Code (${stage})`);
+        assert.deepStrictEqual(calls.setAppUserModelId, ["com.yoyostudio.desktop"]);
       }),
-      { calls, environment },
+      { calls, environment: { platform: "win32" } },
     );
   });
 });

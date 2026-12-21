@@ -12,6 +12,7 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ExecutionNode,
+  OrchestrationV2GetTurnItemResult,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
@@ -40,14 +41,19 @@ import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
+import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
+import * as Predicate from "effect/Predicate";
+import { makeMcpAppHost } from "../../../../packages/client-runtime/src/mcpApps/host.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
+import { projectTurnItemForDetail, projectTurnItemForWire } from "./WireProjection.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -89,6 +95,7 @@ const makeLayerTest = <E>(
     layerTestDatabase,
     layerTestStores,
     layerTestEventSink,
+    CommandOutputHub.layer.pipe(Layer.provide(Layer.merge(layerTestEventSink, layerTestStores))),
     IdAllocator.layer,
     ThreadCommandExecutor.layer,
     layerGit,
@@ -265,7 +272,7 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
         generateTranscriptionPostProcessing: () => Effect.die("unused"),
       },
       snapshot: {
-        refreshUsage: Deferred.succeed(refreshed, undefined).pipe(Effect.asVoid),
+        refreshUsage: () => Deferred.succeed(refreshed, undefined).pipe(Effect.asVoid),
         getSnapshot: Effect.succeed({
           auth: { status: "authenticated", endpoint: "http://hub.test:8317" },
         } as ServerProvider),
@@ -1651,94 +1658,415 @@ layer("ProviderEventIngestorV2", (it) => {
     }),
   );
 
-  it.effect("stores tool image bytes only where a tool-output-image asset serves them", () =>
-    Effect.gen(function* () {
-      const now = yield* DateTime.now;
-      const eventSink = yield* EventSink.EventSinkV2;
-      const eventStore = yield* EventStore.EventStoreV2;
-      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
-      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
-      const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const threadEvent = yield* threadCreatedEvent(now);
-      const providerSessionId = yield* idAllocator.allocate.providerSession({
-        providerInstanceId: modelSelection.instanceId,
-        threadId: threadEvent.threadId,
-      });
-      const readBase64 = Buffer.alloc(30_000, 7).toString("base64");
-      const screenshotBase64 = Buffer.alloc(20_000, 9).toString("base64");
-      const toolItem = (
-        id: string,
-        ordinal: number,
-        toolName: string,
-        output: unknown,
-      ): OrchestrationV2TurnItem => ({
-        id: TurnItemId.make(id),
-        threadId: threadEvent.threadId,
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal,
-        status: "completed",
-        title: toolName,
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-        type: "dynamic_tool",
-        toolName,
-        input: {},
-        output,
-      });
-      const read = toolItem("turn-item:read-image", 1, "Read", {
-        type: "image",
-        file: { base64: readBase64, type: "image/png", originalSize: 30_000 },
-      });
-      const screenshot = toolItem("turn-item:screenshot", 2, "mcp__t3-code__device_screenshot", {
-        content: [
-          {
-            type: "image",
-            source: { type: "base64", media_type: "image/png", data: screenshotBase64 },
-          },
-        ],
-      });
-
-      yield* eventSink.write({ events: [threadEvent] });
-      for (const turnItem of [read, screenshot]) {
-        yield* ingestor.ingestNormalized({
-          providerSessionId,
+  it.effect(
+    "bounds stored tool bodies while retaining detail, failure evidence and image assets",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const now = yield* DateTime.now;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const eventStore = yield* EventStore.EventStoreV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadEvent = yield* threadCreatedEvent(now);
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
           providerInstanceId: modelSelection.instanceId,
           threadId: threadEvent.threadId,
-          event: { type: "turn_item.updated", driver: CODEX_DRIVER, turnItem },
         });
-      }
+        const readBase64 = Buffer.alloc(30_000, 7).toString("base64");
+        const screenshotBase64 = Buffer.alloc(20_000, 9).toString("base64");
+        const toolItem = (
+          id: string,
+          ordinal: number,
+          toolName: string,
+          output: unknown,
+        ): Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }> => ({
+          id: TurnItemId.make(id),
+          threadId: threadEvent.threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal,
+          status: "completed",
+          title: toolName,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "dynamic_tool",
+          toolName,
+          input: {},
+          output,
+        });
+        const read = toolItem("turn-item:read-image", 1, "Read", {
+          type: "image",
+          file: { base64: readBase64, type: "image/png", originalSize: 30_000 },
+        });
+        const screenshot = toolItem("turn-item:screenshot", 2, "mcp__t3-code__device_screenshot", {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: screenshotBase64 },
+            },
+          ],
+        });
+        const largeText = "output line\n".repeat(150_000);
+        const largeTool = toolItem("turn-item:large-tool", 3, "mcp__output", {
+          isError: true,
+          content: [
+            { type: "text", text: "\0".repeat(300_000) },
+            { type: "image", mimeType: "image/png", data: screenshotBase64 },
+          ],
+        });
+        const { toolName: _toolName, ...commandFields } = screenshot;
+        const command = {
+          ...commandFields,
+          id: TurnItemId.make("turn-item:large-command"),
+          ordinal: 4,
+          type: "command_execution" as const,
+          input: "cat missing",
+          output: `ENOENT\n${"\0".repeat(300_000)}${largeText}`,
+        };
 
-      const storedEvents = yield* eventStore
-        .read({ threadId: threadEvent.threadId, eventType: "turn-item.updated" })
-        .pipe(Stream.runCollect);
-      const storedJson = JSON.stringify(Array.from(storedEvents, (stored) => stored.event));
-      const projectedRead = yield* projectionStore.getTurnItem({
-        threadId: threadEvent.threadId,
-        itemId: read.id,
-      });
-      const projectedScreenshot = yield* projectionStore.getTurnItem({
-        threadId: threadEvent.threadId,
-        itemId: screenshot.id,
-      });
+        yield* eventSink.write({ events: [threadEvent] });
+        for (const turnItem of [read, screenshot, largeTool, command]) {
+          yield* ingestor.ingestNormalized({
+            providerSessionId,
+            providerInstanceId: modelSelection.instanceId,
+            threadId: threadEvent.threadId,
+            event: { type: "turn_item.updated", driver: CODEX_DRIVER, turnItem },
+          });
+        }
+        const storedSizes = yield* sql<{ readonly bytes: number }>`
+          SELECT length(CAST(payload_json -> '$.output' AS BLOB)) AS bytes
+          FROM orchestration_v2_projection_turn_items
+          WHERE turn_item_id IN (${largeTool.id}, ${command.id})`;
+        assert.lengthOf(storedSizes, 2);
+        for (const { bytes } of storedSizes) assert.isAtMost(bytes, 256 * 1024);
 
-      assert.equal(storedJson.includes(readBase64), false);
-      assert.equal(storedJson.includes(screenshotBase64), true);
-      assert.deepEqual(projectedRead?.type === "dynamic_tool" ? projectedRead.output : null, {
-        type: "image",
-        file: { type: "image/png", originalSize: 30_000, sizeBytes: 30_000 },
-      });
-      assert.deepEqual(
-        toolOutputImages(
-          projectedScreenshot?.type === "dynamic_tool" ? projectedScreenshot.output : null,
+        const storedEvents = yield* eventStore
+          .read({ threadId: threadEvent.threadId, eventType: "turn-item.updated" })
+          .pipe(Stream.runCollect);
+        const storedJson = JSON.stringify(Array.from(storedEvents, (stored) => stored.event));
+        const projectedRead = yield* projectionStore.getTurnItem({
+          threadId: threadEvent.threadId,
+          itemId: read.id,
+        });
+        const projectedScreenshot = yield* projectionStore.getTurnItem({
+          threadId: threadEvent.threadId,
+          itemId: screenshot.id,
+        });
+
+        assert.equal(storedJson.includes(readBase64), false);
+        assert.equal(storedJson.includes(screenshotBase64), true);
+        assert.equal(
+          storedJson.includes(largeText.slice(0, 300_000).replaceAll("\n", "\\n")),
+          false,
+        );
+        assert.deepEqual(projectedRead?.type === "dynamic_tool" ? projectedRead.output : null, {
+          type: "image",
+          file: { type: "image/png", originalSize: 30_000, sizeBytes: 30_000 },
+        });
+        assert.deepEqual(
+          toolOutputImages(
+            projectedScreenshot?.type === "dynamic_tool" ? projectedScreenshot.output : null,
+          ),
+          [{ mimeType: "image/png", data: screenshotBase64 }],
+        );
+        const projectedTool = yield* projectionStore.getTurnItem({
+          threadId: threadEvent.threadId,
+          itemId: largeTool.id,
+        });
+        assert.isTrue(projectedTool?.type === "dynamic_tool");
+        if (projectedTool?.type !== "dynamic_tool") return;
+        assert.deepEqual(
+          projectTurnItemForDetail(projectedTool),
+          projectTurnItemForDetail(largeTool),
+        );
+        assert.deepEqual(projectTurnItemForWire(projectedTool), projectTurnItemForWire(largeTool));
+        assert.deepEqual(projectedTool.storedOutput?.images, [
+          { mimeType: "image/png", data: screenshotBase64 },
+        ]);
+        const projectedCommand = yield* projectionStore.getTurnItem({
+          threadId: threadEvent.threadId,
+          itemId: command.id,
+        });
+        assert.isTrue(projectedCommand?.type === "command_execution");
+        if (projectedCommand?.type !== "command_execution") return;
+        assert.isAtMost(Buffer.byteLength(projectedCommand.output ?? ""), 256 * 1024);
+        assert.isTrue(projectedCommand.outputIndicatesFailure);
+        assert.deepEqual(projectTurnItemForWire(projectedCommand), projectTurnItemForWire(command));
+      }),
+  );
+
+  const highEntropyText = (length: number, alphabet: string) => {
+    let state = 0x12345678;
+    return Array.from({ length }, () => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return alphabet.charAt((state >>> 0) % alphabet.length);
+    }).join("");
+  };
+  const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+  const detailResponseJson = Schema.fromJsonString(
+    Schema.toCodecJson(OrchestrationV2GetTurnItemResult),
+  );
+  const encodeDetailResponse = Schema.encodeSync(detailResponseJson);
+  const decodeDetailResponse = Schema.decodeUnknownSync(detailResponseJson);
+  const printableAscii = Array.from({ length: 94 }, (_, index) =>
+    String.fromCharCode(index + 33),
+  ).join("");
+  const detailLimit = 256 * 1024;
+  const detailApp = {
+    attachmentId: "chart",
+    server: "repro",
+    tool: "chart",
+    resourceUri: "ui://repro/chart",
+  };
+  const detailResult = {
+    content: [{ type: "text", text: "Chart" }],
+    structuredContent: { data: "" },
+  };
+  const nearLimitAppOutput = () => {
+    const result = {
+      ...detailResult,
+      structuredContent: {
+        data: highEntropyText(
+          262_076 - jsonBytes(detailResult),
+          printableAscii.replaceAll('"', "").replaceAll("\\", ""),
         ),
-        [{ mimeType: "image/png", data: screenshotBase64 }],
+      },
+    };
+    const envelope = { [MCP_APP_OUTPUT_KEY]: detailApp, result };
+    const app = {
+      ...detailApp,
+      attachmentId: detailApp.attachmentId + "x".repeat(262_319 - jsonBytes(envelope)),
+    };
+    return { [MCP_APP_OUTPUT_KEY]: app, result };
+  };
+
+  const readStoredOutput = Effect.fn("test.readStoredOutput")(function* (
+    fields:
+      | Pick<
+          Extract<OrchestrationV2TurnItem, { type: "command_execution" }>,
+          "type" | "input" | "output" | "exitCode"
+        >
+      | Pick<
+          Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }>,
+          "type" | "toolName" | "input" | "output"
+        >,
+  ) {
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const threadEvent = yield* threadCreatedEvent(now);
+    const providerSessionId = yield* idAllocator.allocate.providerSession({
+      providerInstanceId: modelSelection.instanceId,
+      threadId: threadEvent.threadId,
+    });
+    const item = {
+      id: TurnItemId.make(`turn-item:${threadEvent.threadId}:high-entropy`),
+      threadId: threadEvent.threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      ...fields,
+    } satisfies OrchestrationV2TurnItem;
+    yield* eventSink.write({ events: [threadEvent] });
+    yield* ingestor.ingestNormalized({
+      providerSessionId,
+      providerInstanceId: modelSelection.instanceId,
+      threadId: threadEvent.threadId,
+      event: { type: "turn_item.updated", driver: CODEX_DRIVER, turnItem: item },
+    });
+    const [storage] = yield* sql<{ readonly outputBytes: number; readonly rowBytes: number }>`
+      SELECT length(CAST(payload_json -> '$.output' AS BLOB)) AS outputBytes,
+             length(CAST(payload_json AS BLOB)) AS rowBytes
+      FROM orchestration_v2_projection_turn_items
+      WHERE turn_item_id = ${item.id}`;
+    assert.isAtMost(storage!.outputBytes, detailLimit);
+    const partSizes = yield* sql<{ readonly bytes: number }>`
+      SELECT length(CAST(json_quote(parts.value) AS BLOB)) AS bytes
+      FROM orchestration_v2_projection_turn_items AS item,
+        json_each(item.payload_json, '$.storedOutput.detailBody.parts') AS parts
+      WHERE item.turn_item_id = ${item.id}`;
+    assert.isAtMost(partSizes.length, 3);
+    for (const { bytes } of partSizes) assert.isAtMost(bytes, detailLimit);
+    const [event] = yield* sql<{ readonly bytes: number }>`
+      SELECT length(CAST(payload_json AS BLOB)) AS bytes
+      FROM orchestration_events
+      WHERE stream_id = ${item.threadId} AND event_type = 'turn-item.updated'`;
+
+    const stored = yield* projectionStore.getTurnItem({ threadId: item.threadId, itemId: item.id });
+    assert.isNotNull(stored);
+    const { item: actual } = decodeDetailResponse(
+      encodeDetailResponse({ item: projectTurnItemForDetail(stored!) }),
+    );
+    const expected = projectTurnItemForDetail(item);
+    assert.deepEqual(projectTurnItemForWire(stored!), projectTurnItemForWire(item));
+    return {
+      item,
+      actual,
+      expected,
+      partSizes,
+      rowBytes: storage!.rowBytes,
+      eventBytes: event!.bytes,
+    };
+  });
+
+  const readStoredTool = Effect.fn("test.readStoredTool")(function* (output: unknown) {
+    const { actual, expected, rowBytes, eventBytes } = yield* readStoredOutput({
+      type: "dynamic_tool",
+      toolName: "mcp__repro__chart",
+      input: {},
+      output,
+    });
+    assert.isAtMost(rowBytes, 768 * 1024);
+    assert.isAtMost(eventBytes, 768 * 1024);
+    if (actual?.type !== "dynamic_tool" || expected.type !== "dynamic_tool") {
+      return assert.fail("Expected dynamic tool details");
+    }
+    return { actual, expected };
+  });
+
+  it.effect("retains a near-limit command detail when its compressed remainder does not fit", () =>
+    Effect.gen(function* () {
+      const nulCount = 44_000;
+      const ending = "actual command output end\n";
+      const output =
+        "\0".repeat(nulCount) +
+        highEntropyText(detailLimit - nulCount - ending.length, printableAscii) +
+        ending;
+      assert.equal(Buffer.byteLength(output), detailLimit);
+      const { item, actual, expected, partSizes, rowBytes, eventBytes } = yield* readStoredOutput({
+        type: "command_execution",
+        input: "fixture command",
+        output,
+        exitCode: 0,
+      });
+      assert.isAtMost(rowBytes, 1024 * 1024);
+      assert.isAtMost(eventBytes, 1024 * 1024);
+
+      const hub = yield* CommandOutputHub.CommandOutputHub;
+      const frames = yield* Stream.runCollect(
+        hub.subscribe({ threadId: item.threadId, itemId: item.id }),
       );
+      assert.lengthOf(frames, 1);
+      assert.deepInclude(frames[0], { kind: "replace", running: false, truncated: true });
+      assert.include(frames[0]!.text, ending.trim());
+
+      assert.isTrue(
+        actual?.type === "command_execution" && actual.output === output,
+        "Stored command output lost detail within the budget",
+      );
+      assert.deepEqual(actual, expected);
+      assert.isAtLeast(partSizes.length, 2);
+
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const snapshot = yield* store.getThreadSnapshotWindow(item.threadId, {
+        rowLimit: 10,
+        projectForWire: true,
+      });
+      const wireItem = snapshot.projection.turnItems.find(({ id }) => id === item.id);
+      if (wireItem?.type !== "command_execution") return assert.fail("Expected a wire command");
+      assert.isUndefined(wireItem.output);
+      assert.isUndefined(wireItem.storedOutput?.detailBody);
+      assert.deepEqual(projectTurnItemForWire(wireItem), projectTurnItemForWire(item));
+    }),
+  );
+
+  it.effect("round-trips every UTF-16 unit of high-entropy tool text in the detail budget", () =>
+    Effect.gen(function* () {
+      const output = highEntropyText(detailLimit - 7, printableAscii) + "\ud800😀";
+      const { actual, expected } = yield* readStoredTool(output);
+      assert.equal(Buffer.byteLength(output), detailLimit);
+      assert.isTrue(expected.output === output);
+      assert.isTrue(actual.output === expected.output, "Stored text lost detail within the budget");
+      assert.deepEqual(actual, expected);
+    }),
+  );
+
+  it.effect("replays a complete high-entropy stored MCP App result to the host", () =>
+    Effect.gen(function* () {
+      const output = nearLimitAppOutput();
+      assert.equal(jsonBytes(output.result), 262_076);
+      assert.equal(jsonBytes(output), 262_319);
+      const { actual, expected } = yield* readStoredTool(output);
+      const result = Predicate.isObject(actual.output) ? actual.output.result : undefined;
+      const notifications: unknown[] = [];
+      const host = makeMcpAppHost({
+        app: output[MCP_APP_OUTPUT_KEY],
+        hostVersion: "test",
+        post: (message) => notifications.push(message),
+        hostContext: () => ({
+          theme: "light",
+          styles: { variables: {} },
+          displayMode: "inline",
+          availableDisplayModes: ["inline"],
+          containerDimensions: { width: 600, height: 400 },
+          platform: "web",
+        }),
+        callTool: async () => ({ content: [] }),
+        readResource: async () => ({ contents: [] }),
+        openLink: async () => undefined,
+        sendMessage: async () => undefined,
+        updateModelContext: async () => undefined,
+        requestDisplayMode: async (mode) => mode,
+        downloadFile: async () => undefined,
+        onRequestTeardown: () => undefined,
+        onSizeChanged: () => undefined,
+      });
+      host.setToolCall({
+        arguments: actual.input,
+        result: result as typeof output.result | undefined,
+      });
+      host.receive({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: {} });
+      host.receive({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+      const notification = notifications.find(
+        (message) =>
+          Predicate.isObject(message) && message.method === "ui/notifications/tool-result",
+      );
+      assert.isTrue(Predicate.isObject(result), "Stored MCP App result lost its object shape");
+      assert.deepEqual(actual, expected);
+      assert.deepEqual(notification, {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: output.result,
+      });
+    }),
+  );
+
+  it.effect("keeps image slots alongside split high-entropy tool text", () =>
+    Effect.gen(function* () {
+      const output = {
+        content: [
+          { type: "text", text: highEntropyText(2 * detailLimit, printableAscii) },
+          { type: "image", mimeType: "image/png", data: "aGVsbG8=" },
+          { type: "image", mimeType: "image/jpeg", data: "aGVsbG8=" },
+        ],
+      };
+      const { actual, expected } = yield* readStoredTool(output);
+      assert.deepEqual(actual, expected);
+      assert.deepEqual(toolOutputImages(actual.output), [
+        { mimeType: "image/png" },
+        { mimeType: "image/jpeg" },
+      ]);
     }),
   );
 

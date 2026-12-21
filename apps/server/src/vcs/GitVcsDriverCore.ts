@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect FileSystem does not expose ctime.
+import * as NodeFSP from "node:fs/promises";
+
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -39,7 +42,9 @@ import {
 } from "@t3tools/contracts";
 import { dedupeRemoteBranchesWithLocalMatches } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
+import { isNetworkPath } from "@t3tools/shared/path";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
@@ -50,7 +55,7 @@ import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEm
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import { gitConfigEnv, serverGitConfigEnv, unsetInheritedRepositoryEnv } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
-import { removeLinkedWorktree } from "./worktreeRemoval.ts";
+import { removeLinkedWorktree, removeWorktreeTrashDirectory } from "./worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import {
   parseRemoteNames,
@@ -127,6 +132,7 @@ const STATUS_UPSTREAM_REFRESH_FAILURE_BASE_COOLDOWN = Duration.seconds(30);
 const STATUS_UPSTREAM_REFRESH_FAILURE_MAX_COOLDOWN = Duration.minutes(15);
 const STATUS_UPSTREAM_REFRESH_CACHE_CAPACITY = 2_048;
 const REPOSITORY_PATHS_CACHE_CAPACITY = 2_048;
+const STATUS_CONFIG_CACHE_CAPACITY = 256;
 const REPOSITORY_PATHS_CACHE_TTL = Duration.minutes(10);
 const REPOSITORY_PATHS_REFRESH_COALESCE_TTL = Duration.seconds(5);
 const NON_REPOSITORY_PATHS_CACHE_TTL = Duration.seconds(1);
@@ -1039,7 +1045,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const { worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
+  const { stateDir, worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const digest = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
@@ -1121,23 +1127,36 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),
           );
 
+        // A reader that stops early leaves Git blocked on a full pipe, and an uninterruptible
+        // caller cannot interrupt the exit wait. Forked so the reader's own error is reported.
+        const endGitOnError = <A>(effect: Effect.Effect<A, GitCommandError>) =>
+          effect.pipe(
+            Effect.onError(() =>
+              Effect.forkScoped(Effect.ignore(child.kill({ forceKillAfter: "1 second" }))),
+            ),
+          );
+
         const [stdout, stderr, exitCode] = yield* Effect.all(
           [
-            collectOutput(
-              commandInput,
-              child.stdout,
-              maxOutputBytes,
-              appendTruncationMarker,
-              input.progress?.onStdoutLine,
-              input.keepLineCallbacksAfterTruncation,
+            endGitOnError(
+              collectOutput(
+                commandInput,
+                child.stdout,
+                maxOutputBytes,
+                appendTruncationMarker,
+                input.progress?.onStdoutLine,
+                input.keepLineCallbacksAfterTruncation,
+              ),
             ),
-            collectOutput(
-              commandInput,
-              child.stderr,
-              maxOutputBytes,
-              appendTruncationMarker,
-              input.progress?.onStderrLine,
-              input.keepLineCallbacksAfterTruncation,
+            endGitOnError(
+              collectOutput(
+                commandInput,
+                child.stderr,
+                maxOutputBytes,
+                appendTruncationMarker,
+                input.progress?.onStderrLine,
+                input.keepLineCallbacksAfterTruncation,
+              ),
             ),
             child.exitCode.pipe(
               Effect.mapError(
@@ -1151,14 +1170,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ),
             input.stdin === undefined
               ? Effect.void
-              : Stream.run(Stream.encodeText(Stream.make(input.stdin)), child.stdin).pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new GitCommandError({
-                        ...gitCommandContext(commandInput),
-                        detail: "Failed to write Git process input.",
-                        cause,
-                      }),
+              : endGitOnError(
+                  Stream.run(Stream.encodeText(Stream.make(input.stdin)), child.stdin).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new GitCommandError({
+                          ...gitCommandContext(commandInput),
+                          detail: "Failed to write Git process input.",
+                          cause,
+                        }),
+                    ),
                   ),
                 ),
           ],
@@ -2747,20 +2768,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     options?: GitVcsDriver.GitLocalStatusOptions,
   ) {
     const includeDivergence = options?.includeDivergence !== false;
-    // Hidden untracked files could not be committed; `all` stays as configured.
-    const untrackedFilesHidden = untrackedFilesHiddenByConfig(
-      yield* readConfigValue(cwd, "status.showUntrackedFiles").pipe(
-        Effect.orElseSucceed(() => null),
-      ),
-    );
-    const statusArgs = [
-      "status",
-      "--porcelain=2",
-      "--branch",
-      "-z",
-      ...(untrackedFilesHidden ? ["--untracked-files=normal"] : []),
-      ...(includeDivergence ? [] : ["--no-ahead-behind"]),
-    ];
     const readPaths = (...args: string[]) =>
       executeGitWithStableDiagnostics(
         "GitVcsDriver.statusDetails.indexPath",
@@ -2827,6 +2834,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             Effect.catchTags({ GitCommandError: () => Effect.succeed(null) }),
           );
     const statusCacheKey = repositoryPaths?.gitCommonDir;
+    // Hidden untracked files could not be committed; `all` stays as configured.
+    const untrackedFilesHidden = yield* readStatusUntrackedConfig(
+      cwd,
+      statusCacheKey,
+      indexPath,
+      repositoryPaths?.worktreeRoot ?? undefined,
+    );
+    const statusArgs = [
+      "status",
+      "--porcelain=2",
+      "--branch",
+      "-z",
+      ...(untrackedFilesHidden ? ["--untracked-files=normal"] : []),
+      ...(includeDivergence ? [] : ["--no-ahead-behind"]),
+    ];
     const refsGeneration =
       statusCacheKey === undefined ? undefined : currentListRefsGeneration(statusCacheKey);
     const readStatus = executeGitWithStableDiagnostics(
@@ -5240,6 +5262,237 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.map((trimmed) => (trimmed.length > 0 ? trimmed : null)),
     );
 
+  const statusConfigLocks = yield* KeyedLock.make<string>();
+  type ConfigFileStamps = ReadonlyMap<string, string | null>;
+  const statusConfigCache = new Map<
+    string,
+    {
+      readonly configInputs: string;
+      readonly files: ReadonlyArray<string>;
+      readonly snapshot?: { readonly stamps: ConfigFileStamps; readonly hidden: boolean };
+    }
+  >();
+  let statusConfigGeneration = 0;
+  const readConfigFileStamps = (files: ReadonlyArray<string>) =>
+    Effect.forEach(
+      files,
+      (file) =>
+        Effect.promise(() =>
+          NodeFSP.stat(file, { bigint: true }).then(
+            (info) =>
+              info.isFile()
+                ? `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`
+                : null,
+            (error: unknown) =>
+              error instanceof Error && "code" in error && error.code === "ENOENT" ? "-" : null,
+          ),
+        ).pipe(Effect.map((stamp) => [file, stamp] as const)),
+      { concurrency: 8 },
+    ).pipe(Effect.map((entries) => new Map(entries)));
+  const configStampsMatch = (before: ConfigFileStamps, after: ConfigFileStamps) => {
+    for (const [file, stamp] of after) {
+      if (stamp === null || before.get(file) !== stamp) return false;
+    }
+    return true;
+  };
+  const gitForWindowsPrefix = (executable: string) => {
+    const bin = path.dirname(executable);
+    const prefix = path.dirname(bin);
+    return path.isAbsolute(executable) &&
+      !isNetworkPath(executable) &&
+      path.basename(executable).toLowerCase() === "git.exe" &&
+      path.basename(bin).toLowerCase() === "bin" &&
+      /^(ucrt64|clangarm64|mingw64|mingw32)$/i.test(path.basename(prefix))
+      ? prefix
+      : null;
+  };
+  const windowsSystemConfigFiles = Effect.fnUntraced(function* (
+    env: NodeJS.ProcessEnv,
+    programData: string | undefined,
+  ) {
+    if (!programData || !path.isAbsolute(programData) || isNetworkPath(programData)) return null;
+    const { command, shell } = yield* resolveSpawnCommand("git", [], { env });
+    const prefix = shell ? null : gitForWindowsPrefix(command);
+    if (prefix === null) return null;
+    const realExecutable = yield* fileSystem
+      .realPath(command)
+      .pipe(Effect.orElseSucceed(() => null));
+    const realPrefix = realExecutable === null ? null : gitForWindowsPrefix(realExecutable);
+    if (realPrefix === null) return null;
+    return [
+      command,
+      path.join(programData, "Git", "config"),
+      ...[...new Set([prefix, realPrefix])].flatMap((candidate) => [
+        path.join(path.dirname(candidate), "etc", "gitconfig"),
+        path.join(candidate, "etc", "gitconfig"),
+      ]),
+    ];
+  });
+
+  const readStatusUntrackedConfig = Effect.fn("GitVcsDriverCore.readStatusUntrackedConfig")(
+    function* (
+      cwd: string,
+      commonDir: string | undefined,
+      indexPath: string | undefined,
+      worktreeRoot: string | undefined,
+    ) {
+      const key = "status.showUntrackedFiles";
+      const uncached = readConfigValue(cwd, key).pipe(
+        Effect.map(untrackedFilesHiddenByConfig),
+        Effect.orElseSucceed(() => false),
+      );
+      if (commonDir === undefined || indexPath === undefined || worktreeRoot === undefined)
+        return yield* uncached;
+      const gitDir = path.dirname(path.resolve(cwd, indexPath));
+      const env = yield* HostProcess.Environment;
+      const readEnv = (name: string) =>
+        env[name] ??
+        (hostPlatform === "win32"
+          ? Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1]
+          : undefined);
+      const environmentCount = Number(readEnv("GIT_CONFIG_COUNT") || "0");
+      if (
+        readEnv("GIT_CONFIG") ||
+        readEnv("GIT_CONFIG_PARAMETERS") ||
+        !Number.isInteger(environmentCount) ||
+        environmentCount < 0 ||
+        environmentCount > 128
+      ) {
+        return yield* uncached;
+      }
+      const home = readEnv("HOME") || (yield* HostProcess.HomeDirectory);
+      const global = readEnv("GIT_CONFIG_GLOBAL");
+      const noSystem = readEnv("GIT_CONFIG_NOSYSTEM") ?? "";
+      const skipSystem = /^(?:1|true|yes|on)$/i.test(noSystem);
+      if (!skipSystem && !/^(?:0|false|no|off)?$/i.test(noSystem)) return yield* uncached;
+      const systemOverride = readEnv("GIT_CONFIG_SYSTEM");
+      let systemFiles: ReadonlyArray<string> = [];
+      if (!skipSystem) {
+        if (systemOverride !== undefined) systemFiles = [systemOverride];
+        else if (hostPlatform !== "win32") systemFiles = ["/etc/gitconfig"];
+        else {
+          const candidates = yield* windowsSystemConfigFiles(env, readEnv("PROGRAMDATA"));
+          if (candidates === null) return yield* uncached;
+          systemFiles = candidates;
+        }
+      }
+      const files = [
+        path.join(commonDir, "config"),
+        path.join(gitDir, "config.worktree"),
+        ...(global === undefined
+          ? [
+              path.join(home, ".gitconfig"),
+              path.join(readEnv("XDG_CONFIG_HOME") || path.join(home, ".config"), "git", "config"),
+            ]
+          : [global]),
+        ...systemFiles,
+      ].map((file) => path.resolve(worktreeRoot, file));
+      if (files.some(isNetworkPath)) return yield* uncached;
+      const environmentEntries = Array.from({ length: environmentCount }, (_, index) =>
+        [readEnv(`GIT_CONFIG_KEY_${index}`), readEnv(`GIT_CONFIG_VALUE_${index}`)].join("\0"),
+      );
+      const environmentStamp =
+        environmentCount === 0
+          ? ""
+          : Hex.encode(
+              yield* digest.digest(
+                Digest.sha256,
+                new TextEncoder().encode(environmentEntries.join("\0")),
+              ),
+            );
+      const configInputs = [...files, home, noSystem, readEnv("PATH"), environmentStamp].join("\0");
+      const cacheKey = `${commonDir}\0${gitDir}`;
+
+      return yield* statusConfigLocks.withLock(
+        cacheKey,
+        Effect.gen(function* () {
+          const generation = statusConfigGeneration;
+          const cached = statusConfigCache.get(cacheKey);
+          const prior = cached?.configInputs === configInputs ? cached : undefined;
+          const before = yield* readConfigFileStamps(prior?.files ?? files);
+          if (
+            prior?.snapshot !== undefined &&
+            configStampsMatch(prior.snapshot.stamps, before) &&
+            generation === statusConfigGeneration
+          ) {
+            statusConfigCache.delete(cacheKey);
+            statusConfigCache.set(cacheKey, prior);
+            return prior.snapshot.hidden;
+          }
+          const result = yield* executeGit(
+            "GitVcsDriver.readStatusUntrackedConfig",
+            cwd,
+            ["config", "--null", "--show-origin", "--list"],
+            { allowNonZeroExit: true },
+          ).pipe(Effect.orElseSucceed(() => null));
+          if (result?.exitCode !== 0 || result.stdoutTruncated) return yield* uncached;
+          const fields = result.stdout.split("\0");
+          const sources = new Set(files);
+          const origins = new Set<string>();
+          let canCache = true;
+          let hidden = false;
+          for (let position = 0; position + 1 < fields.length; position += 2) {
+            const origin = fields[position]!;
+            const entry = fields[position + 1]!;
+            const newline = entry.indexOf("\n");
+            const name = newline === -1 ? entry : entry.slice(0, newline);
+            const value = newline === -1 ? "" : entry.slice(newline + 1);
+            if (name === key.toLowerCase())
+              hidden = untrackedFilesHiddenByConfig(trimAsciiWhitespace(value) || null);
+            const isFileOrigin = origin.startsWith("file:");
+            const originFile =
+              isFileOrigin && origin.length > 5
+                ? path.resolve(worktreeRoot, origin.slice(5))
+                : null;
+            if (originFile !== null) {
+              sources.add(originFile);
+              origins.add(originFile);
+            } else if (isFileOrigin) canCache = false;
+            // Conditional includes can depend on HEAD or remote URL state outside this checkout.
+            if (name.startsWith("includeif.") && name.endsWith(".path")) canCache = false;
+            if (name === "include.path") {
+              if (
+                originFile === null ||
+                value === "" ||
+                value.startsWith("%(") ||
+                /^~[^/\\]/.test(value)
+              ) {
+                canCache = false;
+              } else {
+                const included = value.startsWith("~/")
+                  ? path.resolve(home, value.slice(2))
+                  : path.resolve(path.dirname(originFile), value);
+                sources.add(included);
+              }
+            }
+          }
+          statusConfigCache.delete(cacheKey);
+          const sourceFiles = [...sources];
+          if (!canCache || sourceFiles.length > 32 || sourceFiles.some(isNetworkPath)) {
+            return hidden;
+          }
+          const after = yield* readConfigFileStamps(sourceFiles);
+          if (
+            generation !== statusConfigGeneration ||
+            [...after.values()].some((stamp) => stamp === null) ||
+            [...origins].some((file) => after.get(file) === "-")
+          )
+            return hidden;
+          statusConfigCache.set(cacheKey, {
+            configInputs,
+            files: sourceFiles,
+            ...(configStampsMatch(before, after) ? { snapshot: { stamps: after, hidden } } : {}),
+          });
+          if (statusConfigCache.size > STATUS_CONFIG_CACHE_CAPACITY) {
+            const oldest = statusConfigCache.keys().next();
+            if (!oldest.done) statusConfigCache.delete(oldest.value);
+          }
+          return hidden;
+        }),
+      );
+    },
+  );
+
   // Git never waits for .git/config.lock, and git run outside T3, such as an agent's, can hold it.
   // Only writes that are safe to repeat retry.
   const retryWhileConfigLocked = <A>(effect: Effect.Effect<A, GitCommandError>) =>
@@ -5259,7 +5512,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       input.cwd,
       ["config", input.key, input.value],
       { writesSharedConfig: true },
-    ).pipe(retryWhileConfigLocked);
+    ).pipe(
+      retryWhileConfigLocked,
+      Effect.ensuring(
+        Effect.sync(() => {
+          statusConfigGeneration++;
+          statusConfigCache.clear();
+        }),
+      ),
+    );
   });
 
   // `git branch` writes a remote start point's upstream itself and fails outright if the
@@ -6638,14 +6899,34 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       worktreePath: target,
       force: input.force === true,
       execute,
-      run: (args) =>
-        executeGitWithStableDiagnostics("GitVcsDriver.removeWorktree", input.cwd, args, {
+      run: (args, runCwd) =>
+        executeGitWithStableDiagnostics("GitVcsDriver.removeWorktree", runCwd ?? input.cwd, args, {
           timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
           allowNonZeroExit: true,
         }).pipe(Effect.map((result) => ({ ...result, args }))),
+      asyncRemoval: {
+        stateDir,
+        resultOnSuccess: {
+          exitCode: ChildProcessSpawner.ExitCode(0),
+          stdout: "",
+          stderr: "",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          args: ["worktree", "remove", ...(input.force === true ? ["--force"] : []), "--", target],
+        },
+        scheduleBackgroundDelete: (trashPath) =>
+          removeWorktreeTrashDirectory(trashPath, { stateDir }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.ignoreCause({ log: true }),
+            Effect.forkIn(serviceScope, { startImmediately: false }),
+            Effect.asVoid,
+          ),
+      },
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, commandSpawner),
     );
     if (result.exitCode === 0) {
       // Git for Windows reports success without removing NTFS junctions or their parent directories.

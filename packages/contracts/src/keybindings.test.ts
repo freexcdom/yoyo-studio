@@ -65,3 +65,22 @@ it.effect("drops malformed resolved rule entries", () =>
     );
   }),
 );
+
+it.effect("accepts first-class agentIsland keybinding commands", () =>
+  Effect.gen(function* () {
+    const parsed = yield* decode(ResolvedKeybindingsConfig, [
+      {
+        command: "agentIsland.toggle",
+        shortcut: { ...shortcut, key: ".", altKey: true, modKey: true },
+      },
+      {
+        command: "agentIsland.nextAttention",
+        shortcut: { ...shortcut, key: "]", altKey: true, modKey: true },
+      },
+    ]);
+    assert.deepEqual(
+      parsed.map((rule) => rule.command),
+      ["agentIsland.toggle", "agentIsland.nextAttention"],
+    );
+  }),
+);

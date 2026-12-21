@@ -117,6 +117,26 @@ describe("OpenCode ACP question form", () => {
     });
   });
 
+  it("keeps the selected choice value in q0 and sends optionNote to the companion field", () => {
+    const form = extractOpenCodeElicitationForm(
+      request({ q0: colorQuestion, q0_custom: colorCompanion }),
+    );
+
+    expect(
+      form?.respond({ q0: { selectedOptionValues: ["blue"], optionNote: "Prefer dark navy" } }),
+    ).toEqual({
+      action: "accept",
+      content: { q0: "blue", q0_custom: "Prefer dark navy" },
+    });
+
+    const strictForm = extractOpenCodeElicitationForm(request({ q0: colorQuestion }));
+    expect(
+      strictForm?.respond({
+        q0: { selectedOptionValues: ["blue"], optionNote: "Should not be accepted" },
+      }),
+    ).toEqual({ action: "cancel" });
+  });
+
   it("cancels empty or multi-value answers to a single-select question", () => {
     const form = extractOpenCodeElicitationForm(
       request({ q0: colorQuestion, q0_custom: colorCompanion }),

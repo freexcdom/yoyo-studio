@@ -31,6 +31,7 @@ import { type AssistantCitationTarget } from "./AssistantCitationSource";
 import { type MessagesTimelineRow, type WorkGroupScrollAnchor } from "./MessagesTimeline.logic";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
 import type { TurnItemDetailSource } from "../../state/queries";
+import type { TurnTokenBadgeSummary } from "../../lib/turnTokenBadge";
 import { type HandoffTimelineRun } from "./V2LifecycleRow";
 
 /**
@@ -109,6 +110,7 @@ export interface TimelineRowSharedState {
   onWorktreeSetupWorkLocally: (() => void) | null;
   onOpenWorktreeSetupTerminal: ((terminalId: string) => void) | null;
   workGroupViewState: WorkGroupViewState;
+  turnTokenUsageByRunId?: ReadonlyMap<RunId, TurnTokenBadgeSummary>;
 }
 
 export interface TimelineRowActivityState {
@@ -120,6 +122,7 @@ export interface TimelineRowActivityState {
   providerStartingLabel: string | null;
   providerStarting: NonNullable<ThreadRunSummary["providerStarting"]> | null;
   latestRunId: RunId | null;
+  activeRunTokenUsage?: TurnTokenBadgeSummary | null;
   backgroundWorktreeSetup: WorktreeSetupSnapshot | null;
   liveAnswerPreview: string | null;
 }

@@ -6,6 +6,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   AuthSettingsWriteScope,
   requiredScopesForServerSettingsPatch,
+  type DesktopBridge,
   type EnvironmentId,
   type ProviderInstanceMutation,
   type ProviderInstanceId,
@@ -80,6 +81,10 @@ let clientSettingsHydrationGeneration = 0;
 let clientSettingsPersistenceQueue: Promise<void> = Promise.resolve();
 let deferredClientSettingsPatchCount = 0;
 let unsubscribeOtherTabClientSettings: (() => void) | null = null;
+let unsubscribeDesktopClientSettings: (() => void) | null = null;
+let subscribedDesktopClientSettingsBridge: DesktopBridge | undefined;
+let latestDesktopClientSettings: ClientSettings | null = null;
+let desktopClientSettingsDrainScheduled = false;
 
 function emitClientSettingsChange() {
   for (const listener of clientSettingsListeners) {
@@ -112,6 +117,7 @@ function setClientSettingsHydrationStatus(nextStatus: ClientSettingsHydrationSta
 
 export function subscribeClientSettings(listener: () => void): () => void {
   clientSettingsListeners.add(listener);
+  ensureDesktopClientSettingsSubscription();
   void hydrateClientSettings().catch(() => undefined);
   return () => {
     clientSettingsListeners.delete(listener);
@@ -150,6 +156,7 @@ async function hydrateClientSettings(): Promise<void> {
   );
   const nextHydration = (async () => {
     try {
+      ensureDesktopClientSettingsSubscription();
       const persistedSettings = await ensureLocalApi().persistence.getClientSettings();
       if (hydrationGeneration !== clientSettingsHydrationGeneration) {
         return;
@@ -195,6 +202,51 @@ function refreshClientSettingsFromOtherTab(): void {
       ...safeErrorLogAttributes(error),
     });
   });
+}
+
+function applyDesktopClientSettingsChange(settings: ClientSettings): void {
+  latestDesktopClientSettings = settings;
+  if (desktopClientSettingsDrainScheduled) {
+    return;
+  }
+  desktopClientSettingsDrainScheduled = true;
+  const generation = clientSettingsHydrationGeneration;
+  void enqueueClientSettingsPersistence(async () => {
+    if (clientSettingsHydrationPromise) {
+      await clientSettingsHydrationPromise.catch(() => undefined);
+    }
+    desktopClientSettingsDrainScheduled = false;
+    const incoming = latestDesktopClientSettings;
+    latestDesktopClientSettings = null;
+    if (incoming === null || generation !== clientSettingsHydrationGeneration) {
+      return;
+    }
+    const next = { ...DEFAULT_CLIENT_SETTINGS, ...incoming };
+    if (!Equal.equals(getClientSettingsSnapshot(), next)) {
+      replaceClientSettingsSnapshot(next);
+    }
+  }).catch((error) => {
+    desktopClientSettingsDrainScheduled = false;
+    console.error(`${CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE} desktop sync failed`, {
+      operation: "desktop-sync",
+      ...safeErrorLogAttributes(error),
+    });
+  });
+}
+
+function ensureDesktopClientSettingsSubscription(): void {
+  const bridge = typeof window !== "undefined" ? window.desktopBridge : undefined;
+  if (bridge === subscribedDesktopClientSettingsBridge) {
+    return;
+  }
+  unsubscribeDesktopClientSettings?.();
+  unsubscribeDesktopClientSettings = null;
+  subscribedDesktopClientSettingsBridge = bridge;
+  if (typeof bridge?.onClientSettingsChange === "function") {
+    unsubscribeDesktopClientSettings = bridge.onClientSettingsChange(
+      applyDesktopClientSettingsChange,
+    );
+  }
 }
 
 const defaultClientSettingsPersistence = (settings: ClientSettings): Promise<void> =>
@@ -649,7 +701,10 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
   const sharedSettingsSyncTargetIds = useSharedSettingsSyncTargetIds(true);
   const updateSettings = (
     patch: UnifiedSettingsPatch,
-    options?: { readonly onFailed?: () => void; readonly onSaved?: () => void },
+    options?: {
+      readonly onFailed?: () => void;
+      readonly onSaved?: (saved?: ServerSettings) => void;
+    },
   ) => {
     const { serverPatch, clientPatch } = splitPatch(patch);
 
@@ -685,7 +740,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
             { environmentId, input: { patch: localPatch } },
             options?.onFailed,
           ).then((result) => {
-            if (result._tag === "Success") options?.onSaved?.();
+            if (result._tag === "Success") options?.onSaved?.(result.value);
           });
         } else {
           warnUnsaved();
@@ -821,6 +876,11 @@ export function __resetClientSettingsPersistenceForTests(): void {
   deferredClientSettingsPatchCount = 0;
   unsubscribeOtherTabClientSettings?.();
   unsubscribeOtherTabClientSettings = null;
+  unsubscribeDesktopClientSettings?.();
+  unsubscribeDesktopClientSettings = null;
+  subscribedDesktopClientSettingsBridge = undefined;
+  latestDesktopClientSettings = null;
+  desktopClientSettingsDrainScheduled = false;
   clientSettingsListeners.clear();
   clientSettingsHydrationListeners.clear();
 }
