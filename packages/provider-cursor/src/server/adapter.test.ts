@@ -38,7 +38,10 @@ import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { buildComputeModeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  buildRuntimeInstructions,
+  computeModeOriginToken,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
@@ -4038,7 +4041,26 @@ it.effect("strips injected computeMode blocks when reading Cursor native snapsho
       interactionMode: "default",
       cwd: workspace,
     });
-    const injected = buildComputeModeInstructions("codex_only");
+    const injectedRuntime = buildRuntimeInstructions({
+      harness: "Cursor",
+      computeMode: "codex_only",
+      computeModeOrigin: computeModeOriginToken("修一下流程卡"),
+    });
+    const unclosedFencePrompt = "```ts\nconst keepCursor = 1;";
+    const unclosedFenceOriginRuntime = buildRuntimeInstructions({
+      harness: "Cursor",
+      computeMode: "mixed",
+      computeModeProfile: {
+        primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "high" },
+        engineering: null,
+        review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+      },
+      computeModeOrigin: computeModeOriginToken(unclosedFencePrompt),
+    });
+    const expectedCleanRuntime = buildRuntimeInstructions({
+      harness: "Cursor",
+    });
+    const unclosedUserQuote = `\`\`\`xml\n${unclosedFenceOriginRuntime}`;
     const adapter = yield* makeCursorAdapterV2({
       instanceId,
       environment: { HOME: workspace },
@@ -4055,7 +4077,7 @@ it.effect("strips injected computeMode blocks when reading Cursor native snapsho
                 type: "user" as const,
                 message: {
                   role: "user" as const,
-                  content: [{ type: "text" as const, text: `修一下流程卡\n\n${injected}` }],
+                  content: [{ type: "text" as const, text: `修一下流程卡\n\n${injectedRuntime}` }],
                 },
               },
               {
@@ -4064,7 +4086,21 @@ it.effect("strips injected computeMode blocks when reading Cursor native snapsho
                 type: "user" as const,
                 message: {
                   role: "user" as const,
-                  content: [{ type: "text" as const, text: injected }],
+                  content: [
+                    {
+                      type: "text" as const,
+                      text: `${unclosedFencePrompt}\n\n${unclosedFenceOriginRuntime}`,
+                    },
+                  ],
+                },
+              },
+              {
+                uuid: "cursor-u-3",
+                agent_id: "native-cursor-cm",
+                type: "user" as const,
+                message: {
+                  role: "user" as const,
+                  content: [{ type: "text" as const, text: unclosedUserQuote }],
                 },
               },
               {
@@ -4098,7 +4134,9 @@ it.effect("strips injected computeMode blocks when reading Cursor native snapsho
     assert.deepEqual(
       snapshot.messages.map((message) => ({ role: message.role, text: message.text })),
       [
-        { role: "user", text: "修一下流程卡" },
+        { role: "user", text: `修一下流程卡\n\n${expectedCleanRuntime}` },
+        { role: "user", text: `${unclosedFencePrompt}\n\n${expectedCleanRuntime}` },
+        { role: "user", text: unclosedUserQuote },
         { role: "assistant", text: "已修复。" },
       ],
     );

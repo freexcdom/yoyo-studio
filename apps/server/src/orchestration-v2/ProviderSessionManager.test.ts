@@ -6845,6 +6845,7 @@ it.effect(
       const state = yield* Ref.make(emptyState);
       const observedTurns: Array<{
         readonly computeMode: unknown;
+        readonly computeModeProfile: unknown;
         readonly messageText: string;
       }> = [];
       const settingsLayer = ServerSettings.layerTest();
@@ -6903,15 +6904,50 @@ it.effect(
           });
 
         yield* dispatch(1, "第一轮普通消息");
-        yield* serverSettings.updateSettings({ computeMode: "google_only" });
+        yield* serverSettings.updateSettings({
+          computeMode: "google_only",
+          computeModeProfiles: {
+            google_only: {
+              primary: {
+                providerInstanceId: "antigravity",
+                model: "gemini-4-neon",
+                effort: "high",
+              },
+              review: {
+                providerInstanceId: "antigravity",
+                model: "gemini-helium",
+                effort: "xhigh",
+              },
+            },
+          },
+        });
         yield* dispatch(2, "第二轮切纯谷歌");
         yield* serverSettings.updateSettings({ computeMode: "codex_only" });
         yield* dispatch(3, "第三轮切纯Codex");
 
         assert.deepEqual(observedTurns, [
-          { computeMode: "mixed", messageText: "第一轮普通消息" },
-          { computeMode: "google_only", messageText: "第二轮切纯谷歌" },
-          { computeMode: "codex_only", messageText: "第三轮切纯Codex" },
+          { computeMode: "mixed", computeModeProfile: undefined, messageText: "第一轮普通消息" },
+          {
+            computeMode: "google_only",
+            computeModeProfile: {
+              primary: {
+                providerInstanceId: "antigravity",
+                model: "gemini-4-neon",
+                effort: "high",
+              },
+              review: {
+                providerInstanceId: "antigravity",
+                model: "gemini-helium",
+                effort: "xhigh",
+              },
+            },
+            messageText: "第二轮切纯谷歌",
+          },
+          {
+            computeMode: "codex_only",
+            computeModeProfile: undefined,
+            messageText: "第三轮切纯Codex",
+          },
         ]);
       });
 
@@ -6926,6 +6962,7 @@ it.effect(
                 Effect.sync(() => {
                   observedTurns.push({
                     computeMode: turnInput.computeMode,
+                    computeModeProfile: turnInput.computeModeProfile,
                     messageText: turnInput.message.text,
                   });
                 }),

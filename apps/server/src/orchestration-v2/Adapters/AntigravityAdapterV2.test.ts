@@ -56,6 +56,8 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import {
   buildComputeModeInstructions,
   buildRuntimeInstructions,
+  computeModeOriginToken,
+  stripComputeModeInstructions,
 } from "@t3tools/provider-core/server/runtimeInstructions";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -2903,7 +2905,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
             );
           });
 
-        yield* sendTurn(1, "第一轮混搭", "mixed");
+        yield* sendTurn(1, "```ts\nconst unclosedFirstTurn = 1;", "mixed");
         yield* sendTurn(2, "第二轮还是混搭", "mixed");
         yield* sendTurn(3, "第三轮切纯谷歌", "google_only");
 
@@ -2913,9 +2915,14 @@ describe("AntigravityAdapterV2 session system prompt", () => {
             .flatMap((block) => (block.type === "text" ? [block.text] : []))
             .join("\n");
 
-        assert.include(promptText(0), '<compute_mode mode="mixed">');
+        assert.match(promptText(0), /<compute_mode mode="mixed" origin="[0-9a-f]{16}">/);
         assert.notInclude(promptText(1), "<compute_mode");
-        assert.include(promptText(2), '<compute_mode mode="google_only">');
+        assert.match(promptText(2), /<compute_mode mode="google_only" origin="[0-9a-f]{16}">/);
+        // Replaying the real first turn (which ended in an unclosed Markdown code fence) must
+        // strip T3's origin-bound `<compute_mode>` cleanly while keeping the user's code intact.
+        const strippedFirstTurn = stripComputeModeInstructions(promptText(0));
+        assert.include(strippedFirstTurn, "```ts\nconst unclosedFirstTurn = 1;");
+        assert.notInclude(strippedFirstTurn, "<compute_mode");
         assert.equal(prompts[2]?.prompt[0]?.type, "text");
         if (prompts[2]?.prompt[0]?.type === "text") {
           assert.equal(prompts[2].prompt[0].text, "第三轮切纯谷歌");
@@ -2943,8 +2950,12 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         const instanceId = ProviderInstanceId.make("antigravity-replay-strip-test");
         const threadId = ThreadId.make("thread-antigravity-replay-strip");
         const modelSelection = { instanceId, model: "gemini-test-low" } as const;
-        const injected = buildComputeModeInstructions("google_only");
-        const splitAt = Math.floor(injected.length / 2);
+        const singleRuntime = buildRuntimeInstructions({
+          harness: "Antigravity",
+          pullRequestLinking: false,
+          computeMode: "google_only",
+        });
+        const splitAt = Math.floor(singleRuntime.length / 2);
         const multiFolderRuntime = buildRuntimeInstructions({
           harness: "Antigravity",
           pullRequestLinking: false,
@@ -2959,11 +2970,6 @@ describe("AntigravityAdapterV2 session system prompt", () => {
               extraRoots: [],
             },
           },
-        });
-        const singleRuntime = buildRuntimeInstructions({
-          harness: "Antigravity",
-          pullRequestLinking: false,
-          computeMode: "google_only",
         });
         const quotedMixedRuntime = buildRuntimeInstructions({
           harness: "Antigravity",
@@ -2984,6 +2990,63 @@ describe("AntigravityAdapterV2 session system prompt", () => {
               extraRoots: [],
             },
           },
+        });
+        const longSlug = `${"m".repeat(157)}-v2`;
+        const longCustomMultiFolderRuntime = buildRuntimeInstructions({
+          harness: "Antigravity",
+          pullRequestLinking: false,
+          computeMode: "mixed",
+          computeModeProfile: {
+            primary: {
+              providerInstanceId: "p".repeat(160),
+              model: `${"m".repeat(157)}-v1`,
+              effort: "e".repeat(160),
+            },
+            engineering: {
+              providerInstanceId: "q".repeat(160),
+              model: longSlug,
+              effort: "f".repeat(160),
+            },
+            review: {
+              providerInstanceId: "r".repeat(160),
+              model: longSlug,
+              effort: "g".repeat(160),
+            },
+          },
+          runtimePolicy: {
+            cwd: "/work/app",
+            workspace: {
+              folders: [
+                { name: "api", path: "/work/api", isGitRepository: true },
+                { name: "web", path: "/work/web", isGitRepository: false },
+              ],
+              extraRoots: [],
+            },
+          },
+        });
+        const unclosedFenceCustomQuote = `\`\`\`xml\n${buildComputeModeInstructions("mixed", {
+          primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "high" },
+          review: { providerInstanceId: "claudeAgent", model: "claude-opus-5-5", effort: "max" },
+        })}`;
+        const unclosedFenceFullRuntimeQuote = `\`\`\`xml\n${singleRuntime}`;
+        const unclosedCodePrompt = "```ts\nconst keepUnclosedUserFence = 1;";
+        const originBoundUnclosedRuntime = buildRuntimeInstructions({
+          harness: "Antigravity",
+          pullRequestLinking: false,
+          computeMode: "mixed",
+          computeModeProfile: {
+            primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "high" },
+            engineering: null,
+            review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+          },
+          computeModeOrigin: computeModeOriginToken(unclosedCodePrompt),
+        });
+        const pastedOriginBoundQuote = `\`\`\`xml\n${originBoundUnclosedRuntime}`;
+        const angleBracketModelRuntime = buildRuntimeInstructions({
+          harness: "Antigravity",
+          pullRequestLinking: false,
+          model: "model-1<preview>",
+          computeMode: "google_only",
         });
         const runtimeInfoCut = multiFolderRuntime.indexOf("</runtime_info>") + 9;
         const computeModeCut = multiFolderRuntime.indexOf("<compute_mode") + 9;
@@ -3026,7 +3089,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
                           messageId: "u-1",
                           content: {
                             type: "text",
-                            text: `请检查流程卡\n\n${injected.slice(0, splitAt)}`,
+                            text: `请检查流程卡\n\n${singleRuntime.slice(0, splitAt)}`,
                           },
                         },
                       });
@@ -3036,7 +3099,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
                         update: {
                           sessionUpdate: "user_message_chunk",
                           messageId: "u-1",
-                          content: { type: "text", text: injected.slice(splitAt) },
+                          content: { type: "text", text: singleRuntime.slice(splitAt) },
                         },
                       });
                       yield* sessionUpdateHandler({
@@ -3046,8 +3109,8 @@ describe("AntigravityAdapterV2 session system prompt", () => {
                           sessionUpdate: "user_message",
                           messageId: "u-2",
                           content: [
-                            { type: "text", text: injected.slice(0, splitAt) },
-                            { type: "text", text: injected.slice(splitAt) },
+                            { type: "text", text: singleRuntime.slice(0, splitAt) },
+                            { type: "text", text: singleRuntime.slice(splitAt) },
                           ],
                         },
                       });
@@ -3059,8 +3122,8 @@ describe("AntigravityAdapterV2 session system prompt", () => {
                           messageId: "u-3",
                           content: [
                             { type: "text", text: "    indentedCode()" },
-                            { type: "text", text: injected.slice(0, 7) },
-                            { type: "text", text: injected.slice(7) },
+                            { type: "text", text: singleRuntime.slice(0, splitAt) },
+                            { type: "text", text: singleRuntime.slice(splitAt) },
                           ],
                         },
                       });
@@ -3109,6 +3172,111 @@ describe("AntigravityAdapterV2 session system prompt", () => {
                           ],
                         },
                       });
+                      // 160-char custom tokens + interspersed empty chunks (>3,400 chars with newlines)
+                      // + trailing multi-folder `<workspace_folders>` must still strip completely.
+                      yield* sessionUpdateHandler({
+                        sessionId: result.sessionId,
+                        _meta: { isReplay: true },
+                        update: {
+                          sessionUpdate: "user_message",
+                          messageId: "u-7",
+                          content: [
+                            { type: "text", text: "长模型空片段测试" },
+                            ...Array.from(longCustomMultiFolderRuntime).flatMap((ch) => [
+                              { type: "text" as const, text: ch },
+                              { type: "text" as const, text: "" },
+                              { type: "text" as const, text: "" },
+                            ]),
+                          ],
+                        },
+                      });
+                      // User prompt containing an unclosed XML fence pasting a custom `<compute_mode>`
+                      // block (no T3 runtime block appended) must stay intact verbatim.
+                      yield* sessionUpdateHandler({
+                        sessionId: result.sessionId,
+                        _meta: { isReplay: true },
+                        update: {
+                          sessionUpdate: "user_message",
+                          messageId: "u-8",
+                          content: [{ type: "text", text: unclosedFenceCustomQuote }],
+                        },
+                      });
+                      // User prompt containing an unclosed XML fence pasting full runtime instructions
+                      // must stay intact verbatim whether replayed as a single block or split after the fence.
+                      yield* sessionUpdateHandler({
+                        sessionId: result.sessionId,
+                        _meta: { isReplay: true },
+                        update: {
+                          sessionUpdate: "user_message",
+                          messageId: "u-9-single",
+                          content: [{ type: "text", text: unclosedFenceFullRuntimeQuote }],
+                        },
+                      });
+                      yield* sessionUpdateHandler({
+                        sessionId: result.sessionId,
+                        _meta: { isReplay: true },
+                        update: {
+                          sessionUpdate: "user_message",
+                          messageId: "u-9-split",
+                          content: [
+                            { type: "text", text: "```xml" },
+                            { type: "text", text: singleRuntime },
+                          ],
+                        },
+                      });
+                      // Runtime instructions whose active model ID contains `<` must still strip `<compute_mode>`.
+                      yield* sessionUpdateHandler({
+                        sessionId: result.sessionId,
+                        _meta: { isReplay: true },
+                        update: {
+                          sessionUpdate: "user_message",
+                          messageId: "u-10-angle-model",
+                          content: [
+                            { type: "text", text: "尖括号模型测试" },
+                            { type: "text", text: angleBracketModelRuntime },
+                          ],
+                        },
+                      });
+                      // Large multi-block user message replays linearly without quadratic suffix rescans.
+                      yield* sessionUpdateHandler({
+                        sessionId: result.sessionId,
+                        _meta: { isReplay: true },
+                        update: {
+                          sessionUpdate: "user_message",
+                          messageId: "u-11-many-blocks",
+                          content: Array.from({ length: 4_000 }, (_, i) => ({
+                            type: "text" as const,
+                            text: `plain line ${i} payload text`,
+                          })),
+                        },
+                      });
+                      // Real T3 origin-bound injection after an unclosed user code fence strips
+                      // cleanly, while pasting that exact logged block in an unclosed XML fence
+                      // (single or split) preserves it verbatim.
+                      yield* sessionUpdateHandler({
+                        sessionId: result.sessionId,
+                        _meta: { isReplay: true },
+                        update: {
+                          sessionUpdate: "user_message",
+                          messageId: "u-12-origin-unclosed",
+                          content: [
+                            { type: "text", text: unclosedCodePrompt },
+                            { type: "text", text: originBoundUnclosedRuntime },
+                          ],
+                        },
+                      });
+                      yield* sessionUpdateHandler({
+                        sessionId: result.sessionId,
+                        _meta: { isReplay: true },
+                        update: {
+                          sessionUpdate: "user_message",
+                          messageId: "u-13-pasted-origin-split",
+                          content: [
+                            { type: "text", text: "```xml" },
+                            { type: "text", text: originBoundUnclosedRuntime },
+                          ],
+                        },
+                      });
                       yield* sessionUpdateHandler({
                         sessionId: result.sessionId,
                         _meta: { isReplay: true },
@@ -3152,8 +3320,12 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         const userTexts = snapshot.messages
           .filter((message) => message.role === "user")
           .map((message) => message.text);
-        assert.include(userTexts, "请检查流程卡");
-        assert.include(userTexts, "    indentedCode()");
+        const firstUserText = userTexts.find((text) => text.startsWith("请检查流程卡"));
+        assert.isDefined(firstUserText);
+        assert.notInclude(firstUserText!, "<compute_mode");
+        const indentedUserText = userTexts.find((text) => text.startsWith("    indentedCode()"));
+        assert.isDefined(indentedUserText);
+        assert.notInclude(indentedUserText!, "<compute_mode");
         const multiFolderUserText = userTexts.find((text) => text.startsWith("多目录测试"));
         assert.isDefined(multiFolderUserText);
         assert.notInclude(multiFolderUserText!, "<compute_mode");
@@ -3167,8 +3339,38 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         assert.include(truncatedFenceUserText!, truncatedFenceExample);
         assert.include(truncatedFenceUserText!, '<compute_mode mode="mixed">');
         assert.notInclude(truncatedFenceUserText!, '<compute_mode mode="codex_only">');
+        const longSplitUserText = userTexts.find((text) => text.startsWith("长模型空片段测试"));
+        assert.isDefined(longSplitUserText);
+        assert.notInclude(longSplitUserText!, "<compute_mode");
+        assert.notInclude(longSplitUserText!, longSlug);
+        assert.include(userTexts, unclosedFenceCustomQuote);
+        const unclosedFullMatches = userTexts.filter(
+          (text) => text === unclosedFenceFullRuntimeQuote,
+        );
+        assert.equal(unclosedFullMatches.length, 2);
+        const angleModelUserText = userTexts.find((text) => text.startsWith("尖括号模型测试"));
+        assert.isDefined(angleModelUserText);
+        assert.notInclude(angleModelUserText!, "<compute_mode");
+        assert.notInclude(angleModelUserText!, "Global compute mode:");
+        const manyBlocksUserText = userTexts.find((text) =>
+          text.startsWith("plain line 0 payload text"),
+        );
+        assert.isDefined(manyBlocksUserText);
+        const originUnclosedUserText = userTexts.find((text) =>
+          text.startsWith(unclosedCodePrompt),
+        );
+        assert.isDefined(originUnclosedUserText);
+        assert.notInclude(originUnclosedUserText!, "<compute_mode");
+        assert.notInclude(originUnclosedUserText!, "gpt-6.3-astra");
+        assert.include(userTexts, pastedOriginBoundQuote);
         for (const text of userTexts) {
-          if (text !== fencedUserText && text !== truncatedFenceUserText) {
+          if (
+            text !== fencedUserText &&
+            text !== truncatedFenceUserText &&
+            text !== unclosedFenceCustomQuote &&
+            text !== unclosedFenceFullRuntimeQuote &&
+            text !== pastedOriginBoundQuote
+          ) {
             assert.notInclude(text, "<compute_mode");
             assert.notInclude(text, "Global compute mode:");
           }

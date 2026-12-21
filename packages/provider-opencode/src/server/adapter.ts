@@ -15,6 +15,7 @@ import { causeErrorTag } from "@t3tools/shared/observability";
 import {
   type AgentFeedbackMode,
   type ComputeMode,
+  type ComputeModeProfile,
   defaultInstanceIdForDriver,
   type ModelSelection,
   type OrchestrationV2AppThread,
@@ -301,6 +302,7 @@ interface ActiveOpenCodeTurn {
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   readonly agentFeedback: AgentFeedbackMode;
   readonly computeMode?: ComputeMode | undefined;
+  readonly computeModeProfile?: ComputeModeProfile | undefined;
   readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
   readonly providerThreadId: OrchestrationV2ProviderTurn["providerThreadId"];
   readonly runOrdinal: number;
@@ -2589,7 +2591,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             agentFeedback: state.parentSubagent.parentTurn.agentFeedback,
             ...(state.parentSubagent.parentTurn.computeMode === undefined
               ? {}
-              : { computeMode: state.parentSubagent.parentTurn.computeMode }),
+              : {
+                  computeMode: state.parentSubagent.parentTurn.computeMode,
+                  ...(state.parentSubagent.parentTurn.computeModeProfile === undefined
+                    ? {}
+                    : { computeModeProfile: state.parentSubagent.parentTurn.computeModeProfile }),
+                }),
             providerTurnId,
             providerThreadId: providerTurn.providerThreadId,
             runOrdinal: state.parentSubagent.parentTurn.runOrdinal,
@@ -3592,7 +3599,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 harness: "OpenCode",
                 model: turn.modelSelection.model,
                 agentFeedback: hasT3Mcp ? turn.agentFeedback : "off",
-                ...(turn.computeMode === undefined ? {} : { computeMode: turn.computeMode }),
+                ...(turn.computeMode === undefined
+                  ? {}
+                  : {
+                      computeMode: turn.computeMode,
+                      ...(turn.computeModeProfile === undefined
+                        ? {}
+                        : { computeModeProfile: turn.computeModeProfile }),
+                    }),
                 runtimePolicy: turn.runtimePolicy,
               }),
             ]
@@ -3871,7 +3885,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 agentFeedback: turnInput.agentFeedback ?? "off",
                 ...(turnInput.computeMode === undefined
                   ? {}
-                  : { computeMode: turnInput.computeMode }),
+                  : {
+                      computeMode: turnInput.computeMode,
+                      ...(turnInput.computeModeProfile === undefined
+                        ? {}
+                        : { computeModeProfile: turnInput.computeModeProfile }),
+                    }),
                 providerTurnId,
                 providerThreadId: turnInput.providerThread.id,
                 runOrdinal: turnInput.runOrdinal,

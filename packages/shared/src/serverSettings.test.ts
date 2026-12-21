@@ -1264,4 +1264,88 @@ describe("codexBoostMode patch normalization", () => {
     expect(step2.disabledGlobalSkillNames).toEqual([]);
     expect(step2.disabledSkillsByProject).toEqual({});
   });
+
+  it("replaces, resets, and prunes default-equivalent computeModeProfiles entries", () => {
+    const step1 = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      computeModeProfiles: {
+        mixed: {
+          primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "high" },
+          engineering: null,
+          review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+        },
+        google_only: {
+          primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "medium" },
+          review: { providerInstanceId: "antigravity", model: "claude-opus-5-5", effort: "high" },
+        },
+      },
+    });
+    expect(step1.computeModeProfiles.mixed).toEqual({
+      primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "high" },
+      engineering: null,
+      review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+    });
+    expect(step1.computeModeProfiles.google_only?.review?.model).toBe("claude-opus-5-5");
+
+    // Resetting mixed via null clears mixed without touching google_only.
+    const step2 = applyServerSettingsPatch(step1, {
+      computeModeProfiles: { mixed: null },
+    });
+    expect(step2.computeModeProfiles.mixed).toBeUndefined();
+    expect(step2.computeModeProfiles.google_only?.review?.model).toBe("claude-opus-5-5");
+
+    // Writing exact defaults back automatically prunes the redundant override.
+    const step3 = applyServerSettingsPatch(step2, {
+      computeModeProfiles: {
+        google_only: {
+          primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "xhigh" },
+          engineering: null,
+          review: { providerInstanceId: "antigravity", model: "gemini-helium", effort: "high" },
+        },
+      },
+    });
+    expect(step3.computeModeProfiles.google_only).toBeUndefined();
+
+    // Concurrent single-slot edits from two clients merge without overwriting each other.
+    const clientA = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      computeModeProfiles: {
+        mixed: {
+          primary: { providerInstanceId: "claudeAgent", model: "claude-opus-5-5", effort: "max" },
+        },
+      },
+    });
+    const clientB = applyServerSettingsPatch(clientA, {
+      computeModeProfiles: {
+        mixed: {
+          review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+        },
+      },
+    });
+    expect(clientB.computeModeProfiles.mixed).toEqual({
+      primary: { providerInstanceId: "claudeAgent", model: "claude-opus-5-5", effort: "max" },
+      review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+    });
+
+    // Single-vendor modes strip any engineering override (even if bypassing schema) and prune if unchanged.
+    const singleVendorStripped = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      computeModeProfiles: {
+        google_only: {
+          engineering: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+        },
+        codex_only: {
+          engineering: {
+            providerInstanceId: "antigravity",
+            model: "gemini-4-neon",
+            effort: "high",
+          },
+          review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "max" },
+        },
+      } as unknown as NonNullable<
+        Parameters<typeof applyServerSettingsPatch>[1]["computeModeProfiles"]
+      >,
+    });
+    expect(singleVendorStripped.computeModeProfiles.google_only).toBeUndefined();
+    expect(singleVendorStripped.computeModeProfiles.codex_only).toEqual({
+      review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "max" },
+    });
+  });
 });

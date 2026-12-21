@@ -16,7 +16,10 @@ import {
   type OrchestrationV2ProviderThread,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { buildComputeModeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  buildComputeModeInstructions,
+  buildRuntimeInstructions,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
@@ -1054,12 +1057,46 @@ it.effect("repeated imports reach linked-worktree sessions behind the scan budge
 );
 
 it.effect(
-  "strips injected computeMode blocks from imported native history messages and user_message turn items",
+  "strips default and custom injected computeMode blocks from imported native history while preserving unclosed user code fences",
   () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const threadId = yield* seedOwner(candidate(CODEX_MODEL_SELECTION, "compute-mode-strip"));
-      const injected = buildComputeModeInstructions("google_only");
+      const injectedRuntime = buildRuntimeInstructions({
+        harness: "Antigravity",
+        pullRequestLinking: false,
+        computeMode: "google_only",
+      });
+      const customInjectedRuntime = buildRuntimeInstructions({
+        harness: "Antigravity",
+        pullRequestLinking: false,
+        computeMode: "mixed",
+        computeModeProfile: {
+          primary: {
+            providerInstanceId: "antigravity",
+            model: "gemini-4-neon",
+            effort: "xhigh",
+          },
+          engineering: {
+            providerInstanceId: "codex",
+            model: "gpt-6.2-sol",
+            effort: "max",
+          },
+          review: {
+            providerInstanceId: "claudeAgent",
+            model: "claude-opus-5-5",
+            effort: "high",
+          },
+        },
+      });
+      const expectedCleanRuntime = buildRuntimeInstructions({
+        harness: "Antigravity",
+        pullRequestLinking: false,
+      });
+      const userUnclosedFenceQuote = `\`\`\`xml\n${buildComputeModeInstructions("mixed", {
+        primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "high" },
+        review: { providerInstanceId: "claudeAgent", model: "claude-opus-5-5", effort: "max" },
+      })}`;
       const adapter = {
         openSession: () =>
           Effect.succeed({
@@ -1077,7 +1114,7 @@ it.effect(
                     runId: null,
                     nodeId: null,
                     role: "user" as const,
-                    text: `请帮我检查按钮间距\n\n${injected}`,
+                    text: `请帮我检查按钮间距\n\n${injectedRuntime}`,
                     attachments: [],
                     streaming: false,
                     createdAt: now,
@@ -1086,12 +1123,26 @@ it.effect(
                   {
                     createdBy: "user" as const,
                     creationSource: "provider" as const,
-                    id: MessageId.make("replayed:cm-only"),
+                    id: MessageId.make("replayed:cm-custom"),
                     threadId,
                     runId: null,
                     nodeId: null,
                     role: "user" as const,
-                    text: injected,
+                    text: `请复核自定义模型配置\n\n${customInjectedRuntime}`,
+                    attachments: [],
+                    streaming: false,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                  {
+                    createdBy: "user" as const,
+                    creationSource: "provider" as const,
+                    id: MessageId.make("replayed:cm-unclosed-quote"),
+                    threadId,
+                    runId: null,
+                    nodeId: null,
+                    role: "user" as const,
+                    text: userUnclosedFenceQuote,
                     attachments: [],
                     streaming: false,
                     createdAt: now,
@@ -1122,11 +1173,20 @@ it.effect(
         workspaceRoot: "/workspace/project",
       });
 
-      expect(importedCount).toBe(2);
+      expect(importedCount).toBe(4);
       const records = yield* projections.getThreadRecords(threadId, ["messages", "turnItems"]);
       const userMessages = records.messages.filter((message) => message.role === "user");
       const userTurnItems = records.turnItems.filter((item) => item.type === "user_message");
-      expect(userMessages.map((message) => message.text)).toEqual(["请帮我检查按钮间距"]);
-      expect(userTurnItems.map((item) => item.text)).toEqual(["请帮我检查按钮间距"]);
+      const expectedTexts = [
+        `请帮我检查按钮间距\n\n${expectedCleanRuntime}`,
+        `请复核自定义模型配置\n\n${expectedCleanRuntime}`,
+        userUnclosedFenceQuote,
+      ];
+      expect(userMessages.map((message) => message.text)).toEqual(expectedTexts);
+      expect(userTurnItems.map((item) => item.text)).toEqual(expectedTexts);
+      for (const message of userMessages.slice(0, 2)) {
+        expect(message.text).not.toContain("<compute_mode");
+        expect(message.text).not.toContain("claude-opus-5-5");
+      }
     }).pipe(Effect.scoped, Effect.provide(persistence)),
 );

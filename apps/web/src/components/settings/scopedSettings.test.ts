@@ -790,6 +790,41 @@ describe("scoped settings mixed values", () => {
     writes = [{ save, environmentId: waiting.environmentId, patch }];
     settle(waiting.environmentId);
     expect(writes).toEqual([]);
+
+    // If an RPC returns Success with an unrelated setting change while dropping a computeModeProfiles
+    // reset (and the server push has not arrived yet), settlePendingScopedWrites must evict the
+    // dropped optimistic patch instead of keeping it settled over stale settings.
+    const envWithCustomGoogle = environment("LegacyServer", {
+      settings: {
+        computeMode: "google_only",
+        computeModeProfiles: {
+          google_only: {
+            primary: { providerInstanceId: "antigravity", model: "gemini-helium", effort: "high" },
+          },
+        },
+      },
+    });
+    const resetPatch = { computeModeProfiles: { google_only: null } };
+    const resetSave = {};
+    const pendingReset: readonly PendingScopedWrite[] = [
+      { save: resetSave, environmentId: envWithCustomGoogle.environmentId, patch: resetPatch },
+    ];
+    const droppedResponse: ServerSettings = {
+      ...envWithCustomGoogle.serverConfig!.settings,
+      enableAgentDeviceAccess: true,
+    };
+    const afterDroppedSettle = settlePendingScopedWrites(
+      pendingReset,
+      { save: resetSave, environmentId: envWithCustomGoogle.environmentId },
+      () => envWithCustomGoogle.serverConfig!.settings,
+      droppedResponse,
+      resetPatch,
+    );
+    expect(afterDroppedSettle).toEqual([]);
+    const projectedAfterDrop = applyPendingScopedWrites([envWithCustomGoogle], afterDroppedSettle);
+    expect(projectedAfterDrop[0]?.serverConfig?.settings.computeModeProfiles.google_only).toEqual({
+      primary: { providerInstanceId: "antigravity", model: "gemini-helium", effort: "high" },
+    });
   });
 });
 
@@ -1019,5 +1054,91 @@ describe("model selection patches at project scope", () => {
       optionsPlan.serverWrites[0]?.patch.projectSettingsOverrides?.[projectId]
         ?.textGenerationModelSelection,
     ).toEqual({ ...saved, options });
+  });
+});
+
+describe("computeModeProfiles drop detection", () => {
+  it("does not misreport a dropped write when restoring a custom profile back to defaults prunes it to {}", async () => {
+    const customEnv = environment("Server", {
+      settings: {
+        computeModeProfiles: {
+          mixed: {
+            primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "xhigh" },
+            engineering: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+            review: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "low" },
+          },
+        },
+      },
+    });
+    const restorePatch: ServerSettingsPatch = {
+      computeModeProfiles: {
+        mixed: {
+          primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "xhigh" },
+          engineering: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+          review: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+        },
+      },
+    };
+    const plan = planScopedSettingsPatch(named, [customEnv], restorePatch);
+    const result = await persistScopedSettingsPatch(
+      plan,
+      async ({ input }) => ({
+        _tag: "Success" as const,
+        value: applyServerSettingsPatch(customEnv.serverConfig!.settings, input.patch),
+      }),
+      vi.fn(),
+    );
+    expect(result.failedEnvironments).toEqual([]);
+    expect(result.savedEnvironmentCount).toBe(1);
+
+    // An older server that silently drops a new custom profile still reports a drop.
+    const defaultEnv = environment("Server", { settings: { computeModeProfiles: {} } });
+    const legacyPlan = planScopedSettingsPatch(named, [defaultEnv], {
+      computeModeProfiles: {
+        mixed: {
+          primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "xhigh" },
+          engineering: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+          review: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "low" },
+        },
+      },
+    });
+    const legacyResult = await persistScopedSettingsPatch(
+      legacyPlan,
+      async () => ({
+        _tag: "Success" as const,
+        value: defaultEnv.serverConfig!.settings,
+      }),
+      vi.fn(),
+    );
+    expect(legacyResult.failedEnvironments).toHaveLength(1);
+    expect(legacyResult.savedEnvironmentCount).toBe(0);
+
+    // Concurrent two-client slot edit: server already has Client A's custom primary when Client B
+    // saves only the review slot; Client B must merge cleanly without falsely reporting a drop.
+    const staleClientBEnv = environment("Server", { settings: { computeModeProfiles: {} } });
+    const concurrentServerState = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      computeModeProfiles: {
+        mixed: {
+          primary: { providerInstanceId: "claudeAgent", model: "claude-opus-5-5", effort: "max" },
+        },
+      },
+    });
+    const clientBPlan = planScopedSettingsPatch(named, [staleClientBEnv], {
+      computeModeProfiles: {
+        mixed: {
+          review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+        },
+      },
+    });
+    const concurrentResult = await persistScopedSettingsPatch(
+      clientBPlan,
+      async ({ input }) => ({
+        _tag: "Success" as const,
+        value: applyServerSettingsPatch(concurrentServerState, input.patch),
+      }),
+      vi.fn(),
+    );
+    expect(concurrentResult.failedEnvironments).toEqual([]);
+    expect(concurrentResult.savedEnvironmentCount).toBe(1);
   });
 });

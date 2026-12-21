@@ -4231,41 +4231,152 @@ it.effect(
     ),
 );
 
-it.effect("persists computeMode to settings.json and reloads it across restarts", () =>
-  Effect.gen(function* () {
-    const serverConfig = yield* ServerConfig.ServerConfig;
-    const fileSystem = yield* FileSystem.FileSystem;
-    const freshServiceLayer = () =>
-      Layer.fresh(ServerSettingsModule.layer).pipe(
-        Layer.provide(ServerSecretStore.layer),
-        Layer.provide(ManagedPolicy.layerTest()),
-        Layer.provide(Layer.fresh(SqlitePersistence.layerMemory)),
+it.effect(
+  "persists computeMode and computeModeProfiles to settings.json and reloads across restarts",
+  () =>
+    Effect.gen(function* () {
+      const serverConfig = yield* ServerConfig.ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const freshServiceLayer = () =>
+        Layer.fresh(ServerSettingsModule.layer).pipe(
+          Layer.provide(ServerSecretStore.layer),
+          Layer.provide(ManagedPolicy.layerTest()),
+          Layer.provide(Layer.fresh(SqlitePersistence.layerMemory)),
+        );
+
+      const customGoogleProfile = {
+        primary: {
+          providerInstanceId: "antigravity",
+          model: "gemini-4-neon",
+          effort: "high",
+        },
+        review: {
+          providerInstanceId: "claudeAgent",
+          model: "claude-opus-5-5",
+          effort: "max",
+        },
+      };
+
+      const firstSettings = yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const initial = yield* service.getSettings;
+        assert.equal(initial.computeMode, "mixed");
+        assert.deepStrictEqual(initial.computeModeProfiles, {});
+        return yield* service.updateSettings({
+          computeMode: "google_only",
+          computeModeProfiles: {
+            google_only: { ...customGoogleProfile, engineering: null },
+          },
+        });
+      }).pipe(Effect.provide(freshServiceLayer()));
+
+      assert.equal(firstSettings.computeMode, "google_only");
+      assert.deepStrictEqual(firstSettings.computeModeProfiles, {
+        google_only: customGoogleProfile,
+      });
+      const raw = JSON.parse(yield* fileSystem.readFileString(serverConfig.settingsPath)) as {
+        computeMode?: unknown;
+        computeModeProfiles?: unknown;
+      };
+      assert.equal(raw.computeMode, "google_only");
+      assert.deepStrictEqual(raw.computeModeProfiles, {
+        google_only: customGoogleProfile,
+      });
+
+      const reloaded = yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        return yield* service.getSettings;
+      }).pipe(Effect.provide(freshServiceLayer()));
+      assert.equal(reloaded.computeMode, "google_only");
+      assert.deepStrictEqual(reloaded.computeModeProfiles, {
+        google_only: customGoogleProfile,
+      });
+
+      const cleared = yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        return yield* service.updateSettings({
+          computeModeProfiles: { google_only: null },
+        });
+      }).pipe(Effect.provide(freshServiceLayer()));
+      assert.deepStrictEqual(cleared.computeModeProfiles, {});
+
+      // Legacy single-vendor `engineering` in settings.json on disk is stripped before strict
+      // decoding so existing settings stay intact and subsequent saves continue to succeed.
+      yield* fileSystem.writeFileString(
+        serverConfig.settingsPath,
+        `${JSON.stringify(
+          {
+            computeMode: "google_only",
+            enableAgentDeviceAccess: true,
+            computeModeProfiles: {
+              google_only: {
+                primary: {
+                  providerInstanceId: "antigravity",
+                  model: "gemini-4-neon",
+                  effort: "high",
+                },
+                engineering: {
+                  providerInstanceId: "codex",
+                  model: "gpt-6.2-sol",
+                  effort: "high",
+                },
+              },
+            },
+          },
+          null,
+          2,
+        )}\n`,
       );
 
-    const firstSettings = yield* Effect.gen(function* () {
-      const service = yield* ServerSettingsModule.ServerSettingsService;
-      const initial = yield* service.getSettings;
-      assert.equal(initial.computeMode, "mixed");
-      return yield* service.updateSettings({ computeMode: "google_only" });
-    }).pipe(Effect.provide(freshServiceLayer()));
+      const migratedAndSaved = yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const loaded = yield* service.getSettings;
+        assert.equal(loaded.computeMode, "google_only");
+        assert.equal(loaded.enableAgentDeviceAccess, true);
+        assert.deepStrictEqual(loaded.computeModeProfiles, {
+          google_only: {
+            primary: {
+              providerInstanceId: "antigravity",
+              model: "gemini-4-neon",
+              effort: "high",
+            },
+          },
+        });
+        return yield* service.updateSettings({
+          computeModeProfiles: {
+            google_only: {
+              review: {
+                providerInstanceId: "antigravity",
+                model: "gemini-helium",
+                effort: "xhigh",
+              },
+            },
+          },
+        });
+      }).pipe(Effect.provide(freshServiceLayer()));
 
-    assert.equal(firstSettings.computeMode, "google_only");
-    const raw = JSON.parse(yield* fileSystem.readFileString(serverConfig.settingsPath)) as {
-      computeMode?: unknown;
-    };
-    assert.equal(raw.computeMode, "google_only");
-
-    const reloaded = yield* Effect.gen(function* () {
-      const service = yield* ServerSettingsModule.ServerSettingsService;
-      return yield* service.getSettings;
-    }).pipe(Effect.provide(freshServiceLayer()));
-    assert.equal(reloaded.computeMode, "google_only");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(
-      ServerConfig.layerTest(process.cwd(), { prefix: "t3-settings-compute-mode-" }).pipe(
-        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      assert.equal(migratedAndSaved.computeMode, "google_only");
+      assert.equal(migratedAndSaved.enableAgentDeviceAccess, true);
+      assert.deepStrictEqual(migratedAndSaved.computeModeProfiles, {
+        google_only: {
+          primary: {
+            providerInstanceId: "antigravity",
+            model: "gemini-4-neon",
+            effort: "high",
+          },
+          review: {
+            providerInstanceId: "antigravity",
+            model: "gemini-helium",
+            effort: "xhigh",
+          },
+        },
+      });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-settings-compute-mode-" }).pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
       ),
     ),
-  ),
 );

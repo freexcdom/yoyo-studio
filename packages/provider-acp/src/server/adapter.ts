@@ -125,6 +125,7 @@ import {
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   buildRuntimeInstructions,
+  computeModeOriginToken,
   stripComputeModeInstructions,
 } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -9676,12 +9677,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               : { previousState: previousInstructionState }),
           });
           const sessionSetup = yield* Ref.get(activeSessionSetup);
-          const runtimeInstructions = buildRuntimeInstructions({
+          const includeComputeMode =
+            flavor.supportsComputeModeInstructions !== false && turnInput.computeMode !== undefined;
+          const runtimeInstructionsInput = {
             agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
-            ...(flavor.supportsComputeModeInstructions === false ||
-            turnInput.computeMode === undefined
-              ? {}
-              : { computeMode: turnInput.computeMode }),
+            ...(includeComputeMode
+              ? {
+                  computeMode: turnInput.computeMode,
+                  ...(turnInput.computeModeProfile === undefined
+                    ? {}
+                    : { computeModeProfile: turnInput.computeModeProfile }),
+                }
+              : {}),
             harness: flavor.runtimeHarness ?? driver,
             subagent: instructionState.subagent,
             model: turnInput.modelSelection.model,
@@ -9689,7 +9696,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             pullRequestLinking:
               sessionSetup === null ||
               flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true,
-          });
+          };
+          const runtimeInstructions = buildRuntimeInstructions(runtimeInstructionsInput);
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =
             !isNativeSlashCommand &&
@@ -9714,7 +9722,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
           }
           if (sendRuntimeInstructions) {
-            prompt.push({ type: "text", text: runtimeInstructions });
+            const wireRuntimeInstructions = includeComputeMode
+              ? buildRuntimeInstructions({
+                  ...runtimeInstructionsInput,
+                  computeModeOrigin: computeModeOriginToken(
+                    prompt
+                      .flatMap((block) => {
+                        const display = acpContentBlockDisplayText(block);
+                        return display === undefined ? [] : [display];
+                      })
+                      .join("\n"),
+                  ),
+                })
+              : runtimeInstructions;
+            prompt.push({ type: "text", text: wireRuntimeInstructions });
           }
           return {
             prompt,

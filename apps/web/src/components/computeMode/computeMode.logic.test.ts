@@ -1,10 +1,26 @@
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  resolveComputeModeProfile,
+  type ServerProvider,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  areResolvedComputeModeProfilesEqual,
   COMPUTE_MODE_ORDER,
+  decodeComputeModeModelValue,
+  encodeComputeModeModelValue,
+  ensureEffortChoicesForSlot,
+  ensureModelChoicesForSlot,
+  findComputeModeModelOption,
   isComputeMode,
+  listSelectableComputeModeModels,
+  listSharedSelectableComputeModeModels,
+  mergePendingComputeModeProfile,
   parseProjectAgentsSummary,
   parseProjectStatusSummary,
+  resolveEffortForModelChange,
 } from "./computeMode.logic";
 
 describe("computeMode.logic", () => {
@@ -253,5 +269,268 @@ HEAD: 70ea896c0d
     expect(listNestedFenceNoHeading.latestHighlight).toBe(
       "First prose bullet after code-only list item.",
     );
+  });
+
+  it("discovers selectable provider models with real reasoning descriptors, preserves offline slugs, and adapts effort on model switches", () => {
+    const providers = [
+      {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        driver: ProviderDriverKind.make("antigravity"),
+        displayName: "Antigravity",
+        enabled: true,
+        availability: "ready",
+        models: [
+          {
+            slug: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "thought_level",
+                  label: "Thought level",
+                  type: "select",
+                  role: "reasoning",
+                  options: [
+                    { id: "low", label: "Low" },
+                    { id: "medium", label: "Medium" },
+                    { id: "high", label: "High", isDefault: true },
+                    { id: "xhigh", label: "Extra High" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        instanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Codex",
+        enabled: true,
+        availability: "ready",
+        models: [
+          {
+            slug: "gpt-6.2-sol",
+            name: "GPT-6.2-Sol",
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "reasoningEffort",
+                  label: "Reasoning",
+                  type: "select",
+                  role: "reasoning",
+                  options: [
+                    { id: "low", label: "Low" },
+                    { id: "medium", label: "Medium" },
+                    { id: "high", label: "High", isDefault: true },
+                    { id: "max", label: "Max" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        instanceId: ProviderInstanceId.make("disabled-provider"),
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Disabled",
+        enabled: false,
+        availability: "ready",
+        models: [{ slug: "hidden-model", name: "Hidden" }],
+      },
+      {
+        instanceId: "p".repeat(161) as ProviderInstanceId,
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Oversized Provider",
+        enabled: true,
+        availability: "ready",
+        models: [{ slug: "valid-model", name: "Valid" }],
+      },
+      {
+        instanceId: ProviderInstanceId.make("edge-provider"),
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Edge Provider",
+        enabled: true,
+        availability: "ready",
+        models: [
+          { slug: "m".repeat(161), name: "Too Long Model" },
+          { slug: "bad\nmodel", name: "Newline Model" },
+          {
+            slug: "m".repeat(160),
+            name: "Max Length Model",
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "reasoningEffort",
+                  label: "Reasoning",
+                  type: "select",
+                  role: "reasoning",
+                  options: [
+                    { id: "e".repeat(161), label: "Too Long Effort" },
+                    { id: "bad\u2028effort", label: "Line Sep Effort" },
+                    { id: "high", label: "High", isDefault: true },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ] as unknown as readonly ServerProvider[];
+
+    // Duplicate provider entries deduplicate cleanly; catalog filters out >160-char IDs rejected by schema.
+    const selectable = listSelectableComputeModeModels([...providers, providers[0]!]);
+    expect(selectable.map((item) => item.value)).toEqual([
+      "antigravity::gemini-4-neon",
+      "codex::gpt-6.2-sol",
+      `edge-provider::${"m".repeat(160)}`,
+    ]);
+    expect(selectable[2]?.effortOptions.map((o) => o.id)).toEqual(["high"]);
+    expect(decodeComputeModeModelValue("antigravity::gemini-4-neon")).toEqual({
+      providerInstanceId: "antigravity",
+      model: "gemini-4-neon",
+    });
+    expect(encodeComputeModeModelValue({ providerInstanceId: "codex", model: "gpt-6.2-sol" })).toBe(
+      "codex::gpt-6.2-sol",
+    );
+
+    // Switching from Gemini xhigh to Codex (no xhigh, has high/max) lands safely on high.
+    const codexOption = selectable[1]!;
+    expect(resolveEffortForModelChange(codexOption, "xhigh")).toBe("high");
+    // Switching from Codex max to Gemini (no max, has xhigh) lands on xhigh.
+    const geminiOption = selectable[0]!;
+    expect(resolveEffortForModelChange(geminiOption, "max")).toBe("xhigh");
+    // Preserves matching effort directly.
+    expect(resolveEffortForModelChange(codexOption, "low")).toBe("low");
+
+    // Offline / saved custom slugs stay selectable instead of disappearing, even when an online
+    // provider shares the exact same model slug under a different instanceId.
+    const withOffline = ensureModelChoicesForSlot(selectable, {
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-5-5",
+      effort: "ultra",
+    });
+    expect(withOffline.map((item) => item.model)).toContain("claude-opus-5-5");
+
+    const offlineSameSlug = {
+      providerInstanceId: "offline-codex",
+      model: "gpt-6.2-sol",
+      effort: "high",
+    };
+    expect(findComputeModeModelOption(selectable, offlineSameSlug)).toBeUndefined();
+    const choicesWithOfflineSameSlug = ensureModelChoicesForSlot(selectable, offlineSameSlug);
+    expect(choicesWithOfflineSameSlug.map((item) => item.value)).toEqual([
+      "antigravity::gemini-4-neon",
+      "codex::gpt-6.2-sol",
+      `edge-provider::${"m".repeat(160)}`,
+      "offline-codex::gpt-6.2-sol",
+    ]);
+    expect(findComputeModeModelOption(choicesWithOfflineSameSlug, offlineSameSlug)?.value).toBe(
+      "offline-codex::gpt-6.2-sol",
+    );
+    expect(ensureEffortChoicesForSlot(geminiOption, "custom-level").map((c) => c.id)).toContain(
+      "custom-level",
+    );
+
+    // Pending profile merges & resolved equality comparisons handle trimming/reset cleanly,
+    // and strip any engineering override on single-vendor modes.
+    const customProfile = {
+      primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "high" },
+      review: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "max" },
+    };
+    const merged = mergePendingComputeModeProfile(
+      {},
+      {
+        mode: "google_only",
+        profile: {
+          ...customProfile,
+          engineering: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+        },
+      },
+    );
+    expect(merged.google_only).toEqual(customProfile);
+    expect(mergePendingComputeModeProfile(merged, { mode: "google_only", profile: null })).toEqual(
+      {},
+    );
+    expect(
+      areResolvedComputeModeProfilesEqual(
+        resolveComputeModeProfile("google_only", {
+          google_only: {
+            primary: {
+              providerInstanceId: " antigravity ",
+              model: " gemini-4-neon ",
+              effort: " high ",
+            },
+            review: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "max" },
+          },
+        }),
+        resolveComputeModeProfile("google_only", { google_only: customProfile }),
+      ),
+    ).toBe(true);
+    // Multi-environment global scope intersects both (providerInstanceId, model) and effort options.
+    const remoteProviders = [
+      {
+        instanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Codex",
+        enabled: true,
+        availability: "ready",
+        models: [
+          {
+            slug: "gpt-6.2-sol",
+            name: "GPT-6.2-Sol",
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "reasoningEffort",
+                  label: "Reasoning",
+                  type: "select",
+                  role: "reasoning",
+                  options: [
+                    { id: "high", label: "High", isDefault: true },
+                    { id: "max", label: "Max" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ] as unknown as readonly ServerProvider[];
+    const sharedAcrossEnvs = listSharedSelectableComputeModeModels([providers, remoteProviders]);
+    expect(sharedAcrossEnvs.map((item) => item.value)).toEqual(["codex::gpt-6.2-sol"]);
+    expect(sharedAcrossEnvs[0]?.effortOptions.map((o) => o.id)).toEqual(["high", "max"]);
+    expect(listSharedSelectableComputeModeModels([providers]).map((item) => item.value)).toEqual(
+      selectable.map((item) => item.value),
+    );
+
+    // When a peer environment leaves optionDescriptors empty, global scope must NOT synthesize
+    // fallback efforts into the intersection; switching to that model saves omitted (default) effort.
+    const remoteWithoutDescriptors = [
+      {
+        instanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Codex",
+        enabled: true,
+        availability: "ready",
+        models: [
+          {
+            slug: "gpt-6.2-sol",
+            name: "GPT-6.2-Sol",
+            capabilities: { optionDescriptors: [] },
+          },
+        ],
+      },
+    ] as unknown as readonly ServerProvider[];
+    const sharedWithoutDeclaredEffort = listSharedSelectableComputeModeModels([
+      providers,
+      remoteWithoutDescriptors,
+    ]);
+    expect(sharedWithoutDeclaredEffort.map((item) => item.value)).toEqual(["codex::gpt-6.2-sol"]);
+    expect(sharedWithoutDeclaredEffort[0]?.effortOptions).toEqual([]);
+    expect(sharedWithoutDeclaredEffort[0]?.hasDeclaredEffortOptions).toBe(false);
+    expect(sharedWithoutDeclaredEffort[0]?.defaultEffort).toBeUndefined();
+    expect(resolveEffortForModelChange(sharedWithoutDeclaredEffort[0], "low")).toBeUndefined();
   });
 });

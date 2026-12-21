@@ -1011,6 +1011,28 @@ function readMcpServerSnippets(file: unknown): unknown {
   });
 }
 
+/** Drops legacy single-vendor `engineering` overrides before strict schema decoding on disk reads. */
+function stripLegacySingleVendorComputeModeEngineering(file: unknown): unknown {
+  if (!Predicate.isObject(file)) return file;
+  const profiles = file.computeModeProfiles;
+  if (!Predicate.isObject(profiles)) return file;
+  let changed = false;
+  const nextProfiles: Record<string, unknown> = { ...profiles };
+  for (const mode of ["google_only", "codex_only"] as const) {
+    const entry = profiles[mode];
+    if (Predicate.isObject(entry) && "engineering" in entry) {
+      const { engineering: _legacyEngineering, ...rest } = entry;
+      if (Object.keys(rest).length === 0) {
+        delete nextProfiles[mode];
+      } else {
+        nextProfiles[mode] = rest;
+      }
+      changed = true;
+    }
+  }
+  return changed ? { ...file, computeModeProfiles: nextProfiles } : file;
+}
+
 /**
  * A settings file as the server reads it: its settings, or the defaults when the file or its
  * legacy fields are rejected, with the cause. Pure, so the CLI reads files as the server does.
@@ -1022,7 +1044,11 @@ function decodeSettingsFile(
   const parsed = decodeSettingsFileJsonExit(raw);
   const decoded = Exit.isFailure(parsed)
     ? parsed
-    : decodePersistedServerSettingsExit(managed.withDefaults(readMcpServerSnippets(parsed.value)));
+    : decodePersistedServerSettingsExit(
+        managed.withDefaults(
+          stripLegacySingleVendorComputeModeEngineering(readMcpServerSnippets(parsed.value)),
+        ),
+      );
   const legacy = decodeLegacyProviderSettingsJsonExit(raw);
   const failure = Exit.isFailure(decoded)
     ? decoded.cause
@@ -1403,7 +1429,9 @@ const make = Effect.gen(function* () {
   const readStoredSettings = Effect.gen(function* () {
     if (!(yield* readConfigExists)) return undefined;
     const parsed = decodeSettingsFileJsonExit(yield* readRawConfig);
-    return Exit.isSuccess(parsed) ? parsed.value : undefined;
+    return Exit.isSuccess(parsed)
+      ? stripLegacySingleVendorComputeModeEngineering(parsed.value)
+      : undefined;
   });
 
   const writeSettingsAtomically = Effect.fnUntraced(

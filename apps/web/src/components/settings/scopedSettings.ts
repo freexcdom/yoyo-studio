@@ -11,6 +11,7 @@ import {
   type ProjectId,
   type ProjectScopedServerSettingKey,
   type ProjectSettingsOverrides,
+  resolveComputeModeProfile,
   ServerSettings,
   type T3ProjectFile,
   type ServerSettingsPatch,
@@ -80,19 +81,41 @@ export const pendingScopedWritesAtom = Atom.make<readonly PendingScopedWrite[]>(
 const pendingWriteApplies = (write: PendingScopedWrite, settings: ServerSettings | undefined) =>
   settings !== undefined && (write.settledOver === undefined || write.settledOver === settings);
 
-/** Settles one environment's write: a failure or an already-pushed result drops it. */
+/** Settles one environment's write: a failure, a dropped patch, or an already-pushed result drops it. */
 export function settlePendingScopedWrites(
   writes: readonly PendingScopedWrite[],
   target: Pick<PendingScopedWrite, "save" | "environmentId">,
   readSettings: (environmentId: EnvironmentId) => ServerSettings | undefined,
   saved?: ServerSettings,
+  sentPatch?: ServerSettingsPatch,
 ): readonly PendingScopedWrite[] {
+  let priorSettingsForTarget: ServerSettings | undefined;
+  let computedPrior = false;
   return writes.flatMap((write) => {
     const current = readSettings(write.environmentId);
     if (write.save !== target.save || write.environmentId !== target.environmentId) {
-      return pendingWriteApplies(write, current) ? [write] : [];
+      if (!pendingWriteApplies(write, current)) return [];
+      if (write.environmentId === target.environmentId && current !== undefined) {
+        priorSettingsForTarget = applyServerSettingsPatch(
+          priorSettingsForTarget ?? current,
+          write.patch,
+        );
+        computedPrior = true;
+      }
+      return [write];
     }
     if (saved === undefined || current === undefined || Equal.equals(current, saved)) return [];
+    const previous = computedPrior ? priorSettingsForTarget! : current;
+    const dropped = droppedSettingKeys(
+      {
+        environmentId: write.environmentId,
+        label: "",
+        patch: sentPatch ?? write.patch,
+        previous,
+      },
+      saved,
+    );
+    if (dropped.length > 0) return [];
     return [{ ...write, settledOver: current }];
   });
 }
@@ -516,18 +539,57 @@ function writeWasDropped(value: unknown, before: unknown, saved: unknown): boole
   return !unchanged && Equal.equals(saved, before);
 }
 
+function computeModeProfilesWriteWasDropped(
+  patchValue: ServerSettingsPatch["computeModeProfiles"],
+  previous: ServerSettings,
+  saved: ServerSettings,
+): boolean {
+  if (!patchValue) return false;
+  const expected = applyServerSettingsPatch(previous, { computeModeProfiles: patchValue });
+  for (const mode of ["mixed", "google_only", "codex_only"] as const) {
+    if (!(mode in patchValue)) continue;
+    const entry = patchValue[mode];
+    if (entry === undefined) continue;
+    const expectedResolved = resolveComputeModeProfile(mode, expected.computeModeProfiles);
+    const previousResolved = resolveComputeModeProfile(mode, previous.computeModeProfiles);
+    const savedResolved = resolveComputeModeProfile(mode, saved.computeModeProfiles);
+    const slotsToCheck: readonly ("primary" | "engineering" | "review")[] =
+      entry === null
+        ? ["primary", "engineering", "review"]
+        : (["primary", "engineering", "review"] as const).filter((slot) => slot in entry);
+    for (const slot of slotsToCheck) {
+      if (
+        !Equal.equals(expectedResolved[slot], previousResolved[slot]) &&
+        !Equal.equals(savedResolved[slot], expectedResolved[slot])
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Older servers silently drop unknown keys; report them so rows cannot stay mixed forever. */
 function droppedSettingKeys(write: ScopedServerWrite, saved: ServerSettings | undefined) {
   if (saved === undefined) return [];
-  return Object.entries(write.patch).flatMap(([key, value]) =>
-    writeWasDropped(
+  return Object.entries(write.patch).flatMap(([key, value]) => {
+    if (key === "computeModeProfiles") {
+      return computeModeProfilesWriteWasDropped(
+        write.patch.computeModeProfiles,
+        write.previous,
+        saved,
+      )
+        ? [key]
+        : [];
+    }
+    return writeWasDropped(
       value,
       write.previous[key as keyof ServerSettings],
       saved[key as keyof ServerSettings],
     )
       ? [key]
-      : [],
-  );
+      : [];
+  });
 }
 
 type ScopedSettingsPlan = ReturnType<typeof planScopedSettingsPatch>;

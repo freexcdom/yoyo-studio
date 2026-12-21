@@ -78,6 +78,10 @@ function formatValue(
       ? resolve(msg("{count, plural, one {{count} day} other {{count} days}}", { count: value }))
       : String(value);
   }
+  if (key === "computeModeProfiles" && typeof value === "object" && value !== null) {
+    const count = Object.keys(value as Record<string, unknown>).length;
+    return count === 0 ? resolve(msg("Default")) : resolve(msg("Customized"));
+  }
   if (typeof value === "string") {
     if (key === "computeMode" && value in COMPUTE_MODE_SHORT_LABELS) {
       return resolve(COMPUTE_MODE_SHORT_LABELS[value as ComputeMode]);

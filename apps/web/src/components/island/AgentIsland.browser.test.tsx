@@ -23,6 +23,7 @@ import {
   DEFAULT_RESOLVED_KEYBINDINGS,
 } from "@t3tools/shared/keybindings";
 import type { LimitPresentations } from "@t3tools/shared/usageLimits";
+import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -2483,4 +2484,459 @@ it("switches global compute mode from Agent Island, shows non-default indicator 
     .element(screen.getByTestId("agent-island-compute-mode-permission-note"))
     .toBeVisible();
   await expect.element(screen.getByTestId("agent-island-compute-mode-codex_only")).toBeDisabled();
+});
+
+it("opens the inline model and effort picker inside Agent Island, stays open while choosing from Select popups, and saves custom profiles", async () => {
+  const providers = [
+    {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+      displayName: "Antigravity",
+      enabled: true,
+      availability: "ready",
+      auth: { status: "authenticated", email: "dev@example.com" },
+      models: [
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "thought_level",
+                label: "Thought level",
+                type: "select",
+                role: "reasoning",
+                options: [
+                  { id: "high", label: "High", isDefault: true },
+                  { id: "xhigh", label: "Extra High" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    },
+    {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Codex",
+      enabled: true,
+      availability: "ready",
+      auth: { status: "authenticated", email: "dev@example.com" },
+      models: [
+        {
+          slug: "gpt-6.2-sol",
+          name: "GPT-6.2-Sol",
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select",
+                role: "reasoning",
+                options: [
+                  { id: "high", label: "High", isDefault: true },
+                  { id: "max", label: "Max" },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          slug: "gpt-6.3-astra",
+          name: "GPT-6.3-Astra",
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select",
+                role: "reasoning",
+                options: [
+                  { id: "high", label: "High", isDefault: true },
+                  { id: "xhigh", label: "Extra High" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    },
+  ] as unknown as ReadonlyArray<ServerProvider>;
+
+  let currentProfiles: Record<string, unknown> = {};
+  const buildPresentations = () =>
+    new Map([
+      [
+        environmentId,
+        {
+          entry: { target: { label: "Local" } },
+          connection: { phase: "connected" },
+          serverConfig: {
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              computeMode: "mixed",
+              computeModeProfiles: currentProfiles,
+            },
+            providers,
+          },
+        },
+      ],
+    ]) as unknown as LimitPresentations;
+
+  setup(
+    [running],
+    {},
+    {
+      primaryEnvironmentId: environmentId,
+      presentations: buildPresentations(),
+    },
+  );
+  state.updateServerSettings.mockImplementation(
+    async (request: { input: { patch: { computeModeProfiles?: Record<string, unknown> } } }) => {
+      if (request.input.patch.computeModeProfiles) {
+        const next = { ...currentProfiles };
+        for (const [key, value] of Object.entries(request.input.patch.computeModeProfiles)) {
+          if (value === null) {
+            delete next[key];
+          } else if (value !== undefined) {
+            next[key] = {
+              ...(typeof next[key] === "object" && next[key] !== null ? next[key] : {}),
+              ...(typeof value === "object" ? value : {}),
+            };
+          }
+        }
+        currentProfiles = next;
+        state.presentations = buildPresentations();
+        state.notify();
+      }
+      return AsyncResult.success({
+        ...DEFAULT_SERVER_SETTINGS,
+        computeMode: "mixed",
+        computeModeProfiles: currentProfiles,
+      });
+    },
+  );
+
+  await using screen = await render(
+    <TooltipProvider>
+      <AgentIsland />
+    </TooltipProvider>,
+  );
+
+  const pill = screen.getByRole("button", { name: "Agent Island: 0 need you, 1 running" });
+  await pill.click();
+  await screen.getByTestId("agent-island-compute-mode-configure").click();
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-profile-editor"))
+    .toBeVisible();
+
+  // Open a Select dropdown, press Escape -> dropdown closes while Agent Island remains open.
+  await screen.getByTestId("agent-island-compute-mode-profile-review-model").click();
+  await expect.element(page.getByRole("option", { name: "GPT-6.3-Astra (Codex)" })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(pill).toHaveAttribute("aria-expanded", "true");
+
+  // Reopen Select dropdown, choose GPT-6.3-Astra while save is pending and then fails ->
+  // Custom badge disappears, editor reverts to persisted GPT-6.2-Sol, and next effort edit uses GPT-6.2-Sol.
+  let resolveFailedSave: ((result: unknown) => void) | undefined;
+  state.updateServerSettings.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        resolveFailedSave = resolve;
+      }),
+  );
+  await screen.getByTestId("agent-island-compute-mode-profile-review-model").click();
+  await page.getByRole("option", { name: "GPT-6.3-Astra (Codex)" }).click();
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-profile-review-model"))
+    .toBeDisabled();
+  await act(async () => {
+    resolveFailedSave?.(AsyncResult.failure(Cause.fail(new Error("save rejected"))));
+  });
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-profile-review-model"))
+    .toBeEnabled();
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-profile-review-model"))
+    .toHaveTextContent("GPT-6.2-Sol (Codex)");
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-custom"))
+    .not.toBeInTheDocument();
+
+  await screen.getByTestId("agent-island-compute-mode-profile-review-effort").click();
+  await page.getByRole("option", { name: "Max" }).click();
+  expect(state.updateServerSettings).toHaveBeenLastCalledWith({
+    environmentId,
+    input: {
+      patch: {
+        computeModeProfiles: {
+          mixed: {
+            review: {
+              providerInstanceId: "codex",
+              model: "gpt-6.2-sol",
+              effort: "max",
+            },
+          },
+        },
+      },
+    },
+  });
+
+  // Now choose GPT-6.3-Astra where RPC succeeds while the WS presentation push is delayed ->
+  // island keeps GPT-6.3-Astra as the settled baseline so a follow-up effort edit sends Astra, not Sol.
+  state.updateServerSettings.mockImplementationOnce(async () =>
+    AsyncResult.success({
+      ...DEFAULT_SERVER_SETTINGS,
+      computeMode: "mixed",
+      computeModeProfiles: {
+        mixed: {
+          review: {
+            providerInstanceId: "codex",
+            model: "gpt-6.3-astra",
+            effort: "xhigh",
+          },
+        },
+      },
+    }),
+  );
+  await screen.getByTestId("agent-island-compute-mode-profile-review-model").click();
+  await page.getByRole("option", { name: "GPT-6.3-Astra (Codex)" }).click();
+  await expect.element(pill).toHaveAttribute("aria-expanded", "true");
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-profile-review-model"))
+    .toHaveTextContent("GPT-6.3-Astra (Codex)");
+  await expect.element(screen.getByText("Custom")).toBeVisible();
+
+  await screen.getByTestId("agent-island-compute-mode-profile-review-effort").click();
+  await page.getByRole("option", { name: "High", exact: true }).click();
+  expect(state.updateServerSettings).toHaveBeenLastCalledWith({
+    environmentId,
+    input: {
+      patch: {
+        computeModeProfiles: {
+          mixed: expect.objectContaining({
+            review: {
+              providerInstanceId: "codex",
+              model: "gpt-6.3-astra",
+              effort: "high",
+            },
+          }),
+        },
+      },
+    },
+  });
+
+  // Push WS echo #1 (Astra/xhigh), echo #2 (Astra/high) so Agent Island catches up, then an
+  // external client reverts to Astra/xhigh -> UI must reflect Extra High, not resurrect High.
+  await act(() => {
+    currentProfiles = {
+      mixed: {
+        review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+      },
+    };
+    state.presentations = buildPresentations();
+    state.notify();
+  });
+  await act(() => {
+    currentProfiles = {
+      mixed: {
+        review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "high" },
+      },
+    };
+    state.presentations = buildPresentations();
+    state.notify();
+  });
+  await act(() => {
+    currentProfiles = {
+      mixed: {
+        review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+      },
+    };
+    state.presentations = buildPresentations();
+    state.notify();
+  });
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-profile-review-effort"))
+    .toHaveTextContent("Extra High");
+
+  // Managed policy locking `computeModeProfiles.mixed` disables profile editing and hides Reset in Agent Island.
+  await act(() => {
+    state.presentations = new Map([
+      [
+        environmentId,
+        {
+          entry: { target: { label: "Local" } },
+          connection: { phase: "connected" },
+          serverConfig: {
+            managedPolicy: {
+              organization: "Example Corp",
+              lockedSettings: ["computeModeProfiles.mixed"],
+              limits: {},
+            },
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              computeMode: "mixed",
+              computeModeProfiles: currentProfiles,
+            },
+            providers,
+          },
+        },
+      ],
+    ]) as unknown as LimitPresentations;
+    state.notify();
+  });
+  await expect.element(screen.getByTestId("agent-island-compute-mode-managed-note")).toBeVisible();
+  await expect.element(screen.getByText("Managed by Example Corp.")).toBeVisible();
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-profile-review-model"))
+    .toBeDisabled();
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-profile-reset"))
+    .not.toBeInTheDocument();
+  await expect.element(screen.getByTestId("agent-island-compute-mode-google_only")).toBeEnabled();
+});
+
+it("does not resurrect a reverted compute mode in Agent Island when a stale RPC finishes after background WS updates across A -> B -> A", async () => {
+  const envB = EnvironmentId.make("env-remote-b");
+  let modeA: "mixed" | "google_only" | "codex_only" = "mixed";
+  let revisionA = 1;
+  const makePresentations = (): LimitPresentations =>
+    new Map([
+      [
+        environmentId,
+        {
+          entry: { target: { label: "Env A" } },
+          connection: { phase: "connected" },
+          serverConfig: {
+            settingsRevision: revisionA,
+            usageAccessRevocationBootId: "boot-a",
+            settings: { ...DEFAULT_SERVER_SETTINGS, computeMode: modeA },
+            providers: [],
+          },
+        },
+      ],
+      [
+        envB,
+        {
+          entry: { target: { label: "Env B" } },
+          connection: { phase: "connected" },
+          serverConfig: {
+            settingsRevision: 1,
+            usageAccessRevocationBootId: "boot-b",
+            settings: { ...DEFAULT_SERVER_SETTINGS, computeMode: "mixed" },
+            providers: [],
+          },
+        },
+      ],
+    ]) as unknown as LimitPresentations;
+
+  setup(
+    [running],
+    {},
+    {
+      pathname: `/${environmentId}/thread-1`,
+      primaryEnvironmentId: environmentId,
+      presentations: makePresentations(),
+    },
+  );
+
+  let resolveLateRpc: ((result: unknown) => void) | undefined;
+  state.updateServerSettings.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        resolveLateRpc = resolve;
+      }),
+  );
+
+  await using screen = await render(
+    <TooltipProvider>
+      <AgentIsland />
+    </TooltipProvider>,
+  );
+
+  const pill = screen.getByRole("button", { name: "Agent Island: 0 need you, 1 running" });
+  await pill.click();
+  await screen.getByTestId("agent-island-compute-mode-google_only").click();
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-panel"))
+    .toHaveAttribute("data-compute-mode", "google_only");
+
+  // Switch active route to env B while env A's RPC is still pending.
+  await act(() => {
+    state.pathname = `/${envB}/thread-b`;
+    state.notify();
+  });
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-panel"))
+    .toHaveAttribute("data-compute-mode", "mixed");
+
+  // While on B, env A receives Google only confirmation and then another client reverts A to Mixed.
+  await act(() => {
+    modeA = "google_only";
+    revisionA = 2;
+    state.presentations = makePresentations();
+    state.notify();
+  });
+  await act(() => {
+    modeA = "mixed";
+    revisionA = 3;
+    state.presentations = makePresentations();
+    state.notify();
+  });
+
+  // Late RPC response for env A arrives after the revert.
+  await act(async () => {
+    resolveLateRpc?.(
+      AsyncResult.success({
+        ...DEFAULT_SERVER_SETTINGS,
+        computeMode: "google_only",
+      }),
+    );
+  });
+
+  // Returning to env A must show Mixed, NOT resurrect the stale Google only RPC response.
+  await act(() => {
+    state.pathname = `/${environmentId}/thread-1`;
+    state.notify();
+  });
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-panel"))
+    .toHaveAttribute("data-compute-mode", "mixed");
+
+  // Coalesced higher-revision update skipping the intermediate Google only echo:
+  // Mixed (rev 3) -> Google only pending RPC -> WS jumps directly to Mixed (rev 5) ->
+  // releasing the late Google only RPC must still show Mixed.
+  let resolveCoalescedRpc: ((result: unknown) => void) | undefined;
+  state.updateServerSettings.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        resolveCoalescedRpc = resolve;
+      }),
+  );
+
+  await screen.getByTestId("agent-island-compute-mode-google_only").click();
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-panel"))
+    .toHaveAttribute("data-compute-mode", "google_only");
+
+  await act(() => {
+    modeA = "mixed";
+    revisionA = 5;
+    state.presentations = makePresentations();
+    state.notify();
+  });
+
+  await act(async () => {
+    resolveCoalescedRpc?.(
+      AsyncResult.success({
+        ...DEFAULT_SERVER_SETTINGS,
+        computeMode: "google_only",
+      }),
+    );
+  });
+
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-panel"))
+    .toHaveAttribute("data-compute-mode", "mixed");
 });

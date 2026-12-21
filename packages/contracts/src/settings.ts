@@ -1238,6 +1238,128 @@ export const ComputeMode = Schema.Literals(["mixed", "google_only", "codex_only"
 export type ComputeMode = typeof ComputeMode.Type;
 const DEFAULT_COMPUTE_MODE: ComputeMode = "mixed";
 
+export const COMPUTE_MODE_TOKEN_MAX_LENGTH = 160;
+const COMPUTE_MODE_DISALLOWED_TOKEN_CHARS = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+const ComputeModeToken = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(COMPUTE_MODE_TOKEN_MAX_LENGTH),
+  Schema.makeFilter(
+    (value) =>
+      !COMPUTE_MODE_DISALLOWED_TOKEN_CHARS.test(value) ||
+      "Compute mode identifier must not contain control or line-breaking characters.",
+  ),
+);
+
+/** One model + reasoning-effort slot inside a compute-mode routing profile. */
+export const ComputeModeModelSlot = Schema.Struct({
+  providerInstanceId: Schema.optionalKey(ComputeModeToken),
+  model: ComputeModeToken,
+  effort: Schema.optionalKey(ComputeModeToken),
+});
+export type ComputeModeModelSlot = typeof ComputeModeModelSlot.Type;
+
+/** Custom model + reasoning-effort overrides for Mixed mode (supports a separate engineering slot). */
+export const ComputeModeProfile = Schema.Struct({
+  /** Primary / UI / orchestration model & effort. */
+  primary: Schema.optionalKey(ComputeModeModelSlot),
+  /** Optional heavy-engineering slot (`null` explicitly follows `primary`). */
+  engineering: Schema.optionalKey(Schema.NullOr(ComputeModeModelSlot)),
+  /** Independent fresh-context adversarial review model & effort. */
+  review: Schema.optionalKey(ComputeModeModelSlot),
+});
+export type ComputeModeProfile = typeof ComputeModeProfile.Type;
+
+/** Single-vendor modes (`google_only`, `codex_only`) always follow `primary` for heavy engineering. */
+const SingleVendorComputeModeProfile = Schema.Struct({
+  primary: Schema.optionalKey(ComputeModeModelSlot),
+  engineering: Schema.optionalKey(Schema.Null),
+  review: Schema.optionalKey(ComputeModeModelSlot),
+});
+
+export const ComputeModeProfiles = Schema.Struct({
+  mixed: Schema.optionalKey(ComputeModeProfile),
+  google_only: Schema.optionalKey(SingleVendorComputeModeProfile),
+  codex_only: Schema.optionalKey(SingleVendorComputeModeProfile),
+});
+export type ComputeModeProfiles = typeof ComputeModeProfiles.Type;
+
+export const ComputeModeProfilesPatch = Schema.Struct({
+  mixed: Schema.optionalKey(Schema.NullOr(ComputeModeProfile)),
+  google_only: Schema.optionalKey(Schema.NullOr(SingleVendorComputeModeProfile)),
+  codex_only: Schema.optionalKey(Schema.NullOr(SingleVendorComputeModeProfile)),
+});
+export type ComputeModeProfilesPatch = typeof ComputeModeProfilesPatch.Type;
+
+export interface ResolvedComputeModeProfile {
+  readonly primary: ComputeModeModelSlot;
+  readonly engineering: ComputeModeModelSlot | null;
+  readonly review: ComputeModeModelSlot;
+}
+
+const DEFAULT_COMPUTE_MODE_PROFILES: Record<ComputeMode, ResolvedComputeModeProfile> = {
+  mixed: {
+    primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "xhigh" },
+    engineering: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+    review: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+  },
+  google_only: {
+    primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "xhigh" },
+    engineering: null,
+    review: { providerInstanceId: "antigravity", model: "gemini-helium", effort: "high" },
+  },
+  codex_only: {
+    primary: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+    engineering: null,
+    review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "high" },
+  },
+};
+
+function computeModeSlotsEqual(
+  left: ComputeModeModelSlot | null | undefined,
+  right: ComputeModeModelSlot | null | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    (left.providerInstanceId ?? undefined) === (right.providerInstanceId ?? undefined) &&
+    left.model === right.model &&
+    (left.effort ?? undefined) === (right.effort ?? undefined)
+  );
+}
+
+export function resolveComputeModeProfile(
+  mode: ComputeMode,
+  profiles?: ComputeModeProfiles | null,
+): ResolvedComputeModeProfile {
+  const defaults = DEFAULT_COMPUTE_MODE_PROFILES[mode];
+  const custom = profiles?.[mode];
+  if (!custom) return defaults;
+  return {
+    primary: custom.primary ?? defaults.primary,
+    engineering:
+      mode !== "mixed"
+        ? null
+        : custom.engineering === undefined
+          ? defaults.engineering
+          : custom.engineering,
+    review: custom.review ?? defaults.review,
+  };
+}
+
+export function isCustomComputeModeProfile(
+  mode: ComputeMode,
+  profiles?: ComputeModeProfiles | null,
+): boolean {
+  const custom = profiles?.[mode];
+  if (!custom) return false;
+  const resolved = resolveComputeModeProfile(mode, profiles);
+  const defaults = DEFAULT_COMPUTE_MODE_PROFILES[mode];
+  return (
+    !computeModeSlotsEqual(resolved.primary, defaults.primary) ||
+    !computeModeSlotsEqual(resolved.engineering, defaults.engineering) ||
+    !computeModeSlotsEqual(resolved.review, defaults.review)
+  );
+}
+
 const StorageRetentionDays = Schema.NullOr(
   Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3650 })),
 );
@@ -1775,6 +1897,9 @@ export const ServerSettings = Schema.Struct({
   /** Global compute routing mode injected silently into provider runtime instructions. */
   computeMode: ComputeMode.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_COMPUTE_MODE))),
 
+  /** Optional per-mode model and reasoning-effort pairing overrides for compute routing. */
+  computeModeProfiles: ComputeModeProfiles.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+
   /** MCP servers T3 adds to every provider session, keyed by server name. */
   mcpServers: McpServers.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** Skill names hidden from every agent on this environment. */
@@ -2184,6 +2309,7 @@ export const ServerSettingsPatch = Schema.Struct({
   codexBoostMode: Schema.optionalKey(CodexBoostModeSettingsPatch),
 
   computeMode: Schema.optionalKey(ComputeMode),
+  computeModeProfiles: Schema.optionalKey(ComputeModeProfilesPatch),
 
   /**
    * Each entry replaces one server; `null` removes it. A sensitive variable

@@ -415,6 +415,67 @@ describe("CodexAdapterV2 runtime policy", () => {
             `<compute_mode mode="${computeMode}">`,
           );
         }
+
+        const customParams = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-compute-custom",
+          codexInput: [{ type: "text", text: userText }],
+          runtimePolicy: policy,
+          modelSelection,
+          computeMode: "mixed",
+          computeModeProfile: {
+            primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "high" },
+            engineering: null,
+            review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "max" },
+          },
+        });
+        assert.deepEqual(customParams.input, [{ type: "text", text: userText }]);
+        assert.include(
+          customParams.additionalContext?.["t3_code_compute_mode"]?.value ?? "",
+          '{model="gpt-6.3-astra", provider="codex", effort="max"}',
+        );
+
+        // Schema-valid 160-char `&`-heavy fields across 3 slots exceed 4,000 bytes as one string;
+        // CodexAdapterV2 splits them by complete slots so no additionalContext entry is truncated.
+        const amp160 = `${"&".repeat(157)}-id`;
+        const oversizedParams = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-compute-oversized",
+          codexInput: [{ type: "text", text: userText }],
+          runtimePolicy: policy,
+          modelSelection,
+          computeMode: "mixed",
+          computeModeProfile: {
+            primary: { providerInstanceId: "codex", model: amp160, effort: amp160 },
+            engineering: { providerInstanceId: "codex", model: amp160, effort: amp160 },
+            review: { providerInstanceId: "codex", model: amp160, effort: amp160 },
+          },
+        });
+        assert.isUndefined(oversizedParams.additionalContext?.["t3_code_compute_mode"]);
+        const splitKeys = Object.keys(oversizedParams.additionalContext ?? {})
+          .filter((key) => key.startsWith("t3_code_compute_mode_"))
+          .toSorted();
+        assert.deepEqual(splitKeys, [
+          "t3_code_compute_mode_01",
+          "t3_code_compute_mode_02",
+          "t3_code_compute_mode_03",
+        ]);
+        const utf8 = new TextEncoder();
+        for (const key of splitKeys) {
+          const entry = oversizedParams.additionalContext?.[key];
+          assert.equal(entry?.kind, "application");
+          assert.isBelow(utf8.encode(entry?.value ?? "").length, 4_000);
+        }
+        assert.include(
+          oversizedParams.additionalContext?.["t3_code_compute_mode_01"]?.value ?? "",
+          "Primary/UI & orchestration:",
+        );
+        assert.include(
+          oversizedParams.additionalContext?.["t3_code_compute_mode_02"]?.value ?? "",
+          "Heavy engineering:",
+        );
+        assert.include(
+          oversizedParams.additionalContext?.["t3_code_compute_mode_03"]?.value ?? "",
+          "Independent fresh-context adversarial review:",
+        );
       }),
   );
 

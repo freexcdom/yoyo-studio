@@ -6,6 +6,7 @@ import {
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   defaultInstanceIdForDriver,
   globalIdleCompaction,
+  isCustomComputeModeProfile,
   type IdleCompactionMode,
   isProviderAvailable,
   isUnconfiguredDefaultInstanceEnabled,
@@ -410,6 +411,101 @@ function normalizeCodexBoostModePatch(
   return { enabled: true, tier, autoDisableAt: trimmed };
 }
 
+function sanitizeComputeModeSlot(
+  slot: NonNullable<NonNullable<ServerSettingsPatch["computeModeProfiles"]>["mixed"]>["primary"],
+) {
+  if (slot === undefined) return undefined;
+  const model = slot.model.trim();
+  if (model.length === 0) return undefined;
+  const providerInstanceId = slot.providerInstanceId?.trim();
+  const effort = slot.effort?.trim();
+  return {
+    ...(providerInstanceId ? { providerInstanceId } : {}),
+    model,
+    ...(effort ? { effort } : {}),
+  };
+}
+
+function normalizeComputeModeProfilesPatch(
+  current: ServerSettings["computeModeProfiles"],
+  patch: NonNullable<ServerSettingsPatch["computeModeProfiles"]>,
+): ServerSettings["computeModeProfiles"] {
+  const next: {
+    mixed?: NonNullable<ServerSettings["computeModeProfiles"]["mixed"]>;
+    google_only?: NonNullable<ServerSettings["computeModeProfiles"]["google_only"]>;
+    codex_only?: NonNullable<ServerSettings["computeModeProfiles"]["codex_only"]>;
+  } = {};
+  if (current.mixed !== undefined) {
+    next.mixed = current.mixed;
+  }
+  for (const mode of ["google_only", "codex_only"] as const) {
+    const existing = current[mode];
+    if (existing !== undefined) {
+      const cleanedExisting = {
+        ...(existing.primary !== undefined ? { primary: existing.primary } : {}),
+        ...(existing.review !== undefined ? { review: existing.review } : {}),
+      };
+      if (
+        Object.keys(cleanedExisting).length > 0 &&
+        isCustomComputeModeProfile(mode, { [mode]: cleanedExisting })
+      ) {
+        next[mode] = cleanedExisting;
+      }
+    }
+  }
+  for (const mode of ["mixed", "google_only", "codex_only"] as const) {
+    if (!(mode in patch)) continue;
+    const entry = patch[mode];
+    if (entry === undefined) continue;
+    if (entry === null) {
+      delete next[mode];
+      continue;
+    }
+    const existing = next[mode];
+    const primary = "primary" in entry ? sanitizeComputeModeSlot(entry.primary) : existing?.primary;
+    const review = "review" in entry ? sanitizeComputeModeSlot(entry.review) : existing?.review;
+    if (mode === "mixed") {
+      const mixedExisting = next.mixed;
+      const engineering =
+        "engineering" in entry
+          ? entry.engineering === null
+            ? null
+            : entry.engineering === undefined
+              ? mixedExisting?.engineering
+              : sanitizeComputeModeSlot(entry.engineering)
+          : mixedExisting?.engineering;
+      const cleaned = {
+        ...(primary !== undefined ? { primary } : {}),
+        ...(engineering !== undefined ? { engineering } : {}),
+        ...(review !== undefined ? { review } : {}),
+      };
+      if (
+        Object.keys(cleaned).length === 0 ||
+        !isCustomComputeModeProfile("mixed", { mixed: cleaned })
+      ) {
+        delete next.mixed;
+      } else {
+        next.mixed = cleaned;
+      }
+      continue;
+    }
+    // Single-vendor modes (`google_only`, `codex_only`) always follow primary for heavy engineering.
+    const cleaned = {
+      ...(primary !== undefined ? { primary } : {}),
+      ...(review !== undefined ? { review } : {}),
+    };
+    if (
+      Object.keys(cleaned).length === 0 ||
+      !isCustomComputeModeProfile(mode, { [mode]: cleaned })
+    ) {
+      delete next[mode];
+    } else {
+      next[mode] = cleaned;
+    }
+  }
+  return next;
+}
+
 export function applyServerSettingsPatch(
   current: ServerSettings,
   rawPatch: ServerSettingsPatch,
@@ -437,6 +533,7 @@ export function applyServerSettingsPatch(
     mcpServers: mcpServersPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     codexBoostMode: codexBoostModePatch,
+    computeModeProfiles: computeModeProfilesPatch,
     projectSettingsOverrides: projectSettingsOverridesPatch,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
     projectAutoPullOverrides: _legacyAutoPull,
@@ -708,6 +805,14 @@ export function applyServerSettingsPatch(
     ...(codexBoostModePatch !== undefined
       ? {
           codexBoostMode: normalizeCodexBoostModePatch(current.codexBoostMode, codexBoostModePatch),
+        }
+      : {}),
+    ...(computeModeProfilesPatch !== undefined
+      ? {
+          computeModeProfiles: normalizeComputeModeProfilesPatch(
+            current.computeModeProfiles,
+            computeModeProfilesPatch,
+          ),
         }
       : {}),
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),

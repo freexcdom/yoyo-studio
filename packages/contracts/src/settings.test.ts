@@ -21,9 +21,11 @@ import {
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
   idleCompactionPatch,
+  isCustomComputeModeProfile,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   requiredScopesForProjectMutation,
   requiredScopesForServerSettingsPatch,
+  resolveComputeModeProfile,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -875,12 +877,88 @@ describe("ServerSettings global computeMode", () => {
     expect(() => decodeServerSettingsPatch({ computeMode: "invalid" })).toThrow();
   });
 
-  it("enforces settings:write scope when patching computeMode", () => {
+  it("enforces settings:write scope when patching computeMode or computeModeProfiles", () => {
     expect(requiredScopesForServerSettingsPatch({ computeMode: "google_only" })).toEqual([
       "settings:write",
     ]);
     expect(requiredScopesForServerSettingsPatch({ computeMode: "codex_only" })).toEqual([
       "settings:write",
     ]);
+    expect(
+      requiredScopesForServerSettingsPatch({
+        computeModeProfiles: {
+          mixed: {
+            primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "high" },
+            engineering: null,
+            review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+          },
+        },
+      }),
+    ).toEqual(["settings:write"]);
+  });
+
+  it("decodes custom computeModeProfiles and nullable per-mode reset patches", () => {
+    expect(DEFAULT_SERVER_SETTINGS.computeModeProfiles).toEqual({});
+    const decoded = decodeServerSettings({
+      computeMode: "mixed",
+      computeModeProfiles: {
+        mixed: {
+          primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "high" },
+          engineering: null,
+          review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+        },
+      },
+    });
+    expect(decoded.computeModeProfiles.mixed).toEqual({
+      primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "high" },
+      engineering: null,
+      review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+    });
+    expect(decodeServerSettingsPatch({ computeModeProfiles: { mixed: null } })).toEqual({
+      computeModeProfiles: { mixed: null },
+    });
+    expect(() =>
+      decodeServerSettingsPatch({
+        computeModeProfiles: {
+          mixed: { primary: { model: "bad\nmodel" } },
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({
+        computeModeProfiles: {
+          mixed: { primary: { model: "ok", effort: "high\u2028level" } },
+        },
+      }),
+    ).toThrow();
+    // Single-vendor modes never allow an independent heavy-engineering model override.
+    for (const singleVendorMode of ["google_only", "codex_only"] as const) {
+      expect(() =>
+        decodeServerSettingsPatch({
+          computeModeProfiles: {
+            [singleVendorMode]: {
+              engineering: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+            },
+          },
+        }),
+      ).toThrow();
+      expect(() =>
+        decodeServerSettings({
+          computeModeProfiles: {
+            [singleVendorMode]: {
+              engineering: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+            },
+          },
+        }),
+      ).toThrow();
+      // Even unvalidated raw objects always resolve engineering to null on single-vendor modes.
+      const rawProfiles = {
+        [singleVendorMode]: {
+          engineering: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+        },
+      } as unknown as Parameters<typeof resolveComputeModeProfile>[1];
+      expect(resolveComputeModeProfile(singleVendorMode, rawProfiles).engineering).toBeNull();
+      expect(isCustomComputeModeProfile(singleVendorMode, rawProfiles)).toBe(false);
+    }
   });
 });

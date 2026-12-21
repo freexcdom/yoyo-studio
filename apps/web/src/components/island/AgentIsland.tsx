@@ -14,6 +14,8 @@ import {
   AuthOrchestrationOperateScope,
   type CodexBoostTier,
   type ComputeMode,
+  type ComputeModeProfile,
+  type ComputeModeProfiles,
   type EnvironmentId,
   type ProviderApprovalDecision,
   type RuntimeRequestId,
@@ -38,6 +40,7 @@ import {
   MessagesSquareIcon,
   MoonIcon,
   RefreshCwIcon,
+  SlidersHorizontalIcon,
   SunIcon,
   ZapIcon,
 } from "lucide-react";
@@ -100,10 +103,12 @@ import { pickHighestPrioritySummonTarget } from "../globalSummonLogic";
 import { suppressNextSidebarRouteReveal } from "../sidebar/routeReveal";
 import { ComposerPendingApprovalActions } from "../chat/ComposerPendingApprovalActions";
 import {
+  ComputeModeProfileEditor,
   ComputeModeSegmentedControl,
   useComputeModeMeta,
   useEnvironmentComputeMode,
 } from "../computeMode/ComputeModeControls";
+import type { SelectableComputeModeModel } from "../computeMode/computeMode.logic";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
@@ -350,8 +355,32 @@ export function AgentIsland({
     computeModeEnvironmentId !== null ? presentations.get(computeModeEnvironmentId) : undefined;
   const computeModeEnvironmentLabel =
     presentations.size > 1 ? (computeModePresentation?.entry.target.label ?? null) : null;
+  const computeModeEnvironmentSnapshots = new Map(
+    [...presentations.entries()].flatMap(([envId, presentation]) =>
+      presentation.serverConfig?.settings
+        ? [
+            [
+              envId,
+              {
+                mode: presentation.serverConfig.settings.computeMode,
+                profiles: presentation.serverConfig.settings.computeModeProfiles,
+                settingsRevision: presentation.serverConfig.settingsRevision,
+                bootId: presentation.serverConfig.usageAccessRevocationBootId,
+              },
+            ] as const,
+          ]
+        : [],
+    ),
+  );
   const computeModeState = useEnvironmentComputeMode(computeModeEnvironmentId, {
     computeModeOverride: computeModePresentation?.serverConfig?.settings?.computeMode,
+    computeModeProfilesOverride:
+      computeModePresentation?.serverConfig?.settings?.computeModeProfiles,
+    settingsRevisionOverride: computeModePresentation?.serverConfig?.settingsRevision,
+    bootIdOverride: computeModePresentation?.serverConfig?.usageAccessRevocationBootId,
+    allEnvironmentSnapshotsOverride: computeModeEnvironmentSnapshots,
+    managedPolicyOverride: computeModePresentation?.serverConfig?.managedPolicy,
+    providersOverride: computeModePresentation?.serverConfig?.providers,
   });
   const nowMinuteMs = Date.parse(useNowMinute());
   const boostTarget = resolveAgentIslandCodexBoostEnvironment({
@@ -696,7 +725,7 @@ export function AgentIsland({
       target instanceof Element &&
       (shellRef.current?.contains(target) ||
         target.closest(
-          '[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"],[data-slot="menu-popup"],[data-slot="popover-popup"]',
+          '[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"],[data-slot="menu-popup"],[data-slot="popover-popup"],[data-slot="select-popup"]',
         ) !== null)
     ) {
       return;
@@ -1121,11 +1150,24 @@ export function AgentIsland({
                   computeModeEnvironmentId !== null
                     ? {
                         mode: computeModeState.computeMode,
+                        profiles: computeModeState.computeModeProfiles,
+                        selectableModels: computeModeState.selectableModels,
                         canWriteSettings: computeModeState.canWriteSettings,
+                        canEditMode: computeModeState.canEditMode,
+                        canEditProfile: computeModeState.canEditProfile,
+                        managedOrganization:
+                          computeModeState.modeLockedByManagedPolicy ||
+                          computeModeState.profileLockedByManagedPolicy
+                            ? computeModeState.managedOrganization
+                            : null,
                         pending: computeModeState.pending,
+                        profileResetKey: computeModeState.profileResetKey,
                         environmentLabel: computeModeEnvironmentLabel,
                         onSelect: (nextMode: ComputeMode) =>
                           void computeModeState.setComputeMode(nextMode),
+                        onUpdateProfile: (mode: ComputeMode, profile: ComputeModeProfile | null) =>
+                          void computeModeState.updateComputeModeProfile(mode, profile),
+                        onPinOpen: () => setPinnedOpen(true),
                       }
                     : null
                 }
@@ -1177,14 +1219,24 @@ interface AgentIslandFormattedRemoteBoost {
 
 interface AgentIslandComputeModeCardProps {
   readonly mode: ComputeMode;
+  readonly profiles: ComputeModeProfiles;
+  readonly selectableModels: readonly SelectableComputeModeModel[];
   readonly canWriteSettings: boolean;
+  readonly canEditMode: boolean;
+  readonly canEditProfile: boolean;
+  readonly managedOrganization: string | null;
   readonly pending: boolean;
+  readonly profileResetKey: number;
   readonly environmentLabel: string | null;
   readonly onSelect: (nextMode: ComputeMode) => void;
+  readonly onUpdateProfile: (mode: ComputeMode, profile: ComputeModeProfile | null) => void;
+  readonly onPinOpen: () => void;
 }
 
 function AgentIslandComputeModeSection(props: AgentIslandComputeModeCardProps) {
-  const meta = useComputeModeMeta(props.mode);
+  const gt = useGT();
+  const [editingModels, setEditingModels] = useState(false);
+  const meta = useComputeModeMeta(props.mode, props.profiles, props.selectableModels);
 
   return (
     <div
@@ -1203,6 +1255,11 @@ function AgentIslandComputeModeSection(props: AgentIslandComputeModeCardProps) {
             <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", meta.dotClassName)} />
             <span>{meta.shortLabel}</span>
           </Badge>
+          {meta.isCustomized ? (
+            <Badge variant="secondary" size="sm" data-testid="agent-island-compute-mode-custom">
+              <T>Custom</T>
+            </Badge>
+          ) : null}
           {props.environmentLabel ? (
             <Badge variant="secondary" size="sm">
               {props.environmentLabel}
@@ -1211,18 +1268,56 @@ function AgentIslandComputeModeSection(props: AgentIslandComputeModeCardProps) {
         </div>
         <ComputeModeSegmentedControl
           value={props.mode}
-          disabled={!props.canWriteSettings || props.pending}
+          disabled={!props.canEditMode || props.pending}
           testIdPrefix="agent-island-compute-mode"
           onSelect={props.onSelect}
         />
       </div>
-      <p className="text-2xs leading-snug text-muted-foreground">{meta.reviewSummary}</p>
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1 space-y-0.5 text-2xs leading-snug text-muted-foreground">
+          <p className="truncate">{meta.devSummary}</p>
+          <p className="truncate">{meta.reviewSummary}</p>
+        </div>
+        <Button
+          size="xs"
+          variant={editingModels ? "secondary" : "outline"}
+          data-testid="agent-island-compute-mode-configure"
+          onClick={() => {
+            const next = !editingModels;
+            setEditingModels(next);
+            if (next) props.onPinOpen();
+          }}
+        >
+          <SlidersHorizontalIcon aria-hidden className="size-3" />
+          <span>{editingModels ? gt("Done") : gt("Models")}</span>
+        </Button>
+      </div>
+      {editingModels ? (
+        <ComputeModeProfileEditor
+          mode={props.mode}
+          profiles={props.profiles}
+          selectableModels={props.selectableModels}
+          disabled={!props.canEditProfile || props.pending}
+          hideReset={!props.canEditProfile}
+          overlayResetKey={props.profileResetKey}
+          testIdPrefix="agent-island-compute-mode-profile"
+          onChangeProfile={(mode, nextProfile) => props.onUpdateProfile(mode, nextProfile)}
+          onResetMode={(mode) => props.onUpdateProfile(mode, null)}
+        />
+      ) : null}
       {!props.canWriteSettings ? (
         <p
           data-testid="agent-island-compute-mode-permission-note"
           className="text-2xs text-muted-foreground"
         >
           <T>Settings write permission is required to change compute mode.</T>
+        </p>
+      ) : props.managedOrganization ? (
+        <p
+          data-testid="agent-island-compute-mode-managed-note"
+          className="text-2xs text-muted-foreground"
+        >
+          {gt("Managed by {organization}.", { organization: props.managedOrganization })}
         </p>
       ) : null}
     </div>

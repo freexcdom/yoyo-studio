@@ -43,6 +43,7 @@ import {
   type AgentFeedbackMode,
   type CodexBoostTier,
   type ComputeMode,
+  type ComputeModeProfile,
   CodexSettings,
   defaultInstanceIdForDriver,
   isOrchestrationV2WorkActive,
@@ -197,7 +198,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
-  buildComputeModeInstructions,
+  buildComputeModeCodexSections,
   buildWorkspaceInstructions,
 } from "@t3tools/provider-core/server/runtimeInstructions";
 
@@ -1054,6 +1055,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly t3LinkedEnvironments?: boolean | undefined;
     readonly agentFeedback?: AgentFeedbackMode;
     readonly computeMode?: ComputeMode | undefined;
+    readonly computeModeProfile?: ComputeModeProfile | undefined;
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
     /** ChatGPT token sharing does not accept service tiers. */
@@ -1147,16 +1149,29 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       workspaceInstructions === ""
         ? undefined
         : { t3_code_workspace: { kind: "application" as const, value: workspaceInstructions } };
-    const computeModeInstructions = buildComputeModeInstructions(input.computeMode);
+    const computeModeSections = buildComputeModeCodexSections(
+      input.computeMode,
+      input.computeModeProfile,
+    );
     const computeModeContext =
-      computeModeInstructions === ""
+      computeModeSections.length === 0
         ? undefined
-        : {
-            t3_code_compute_mode: {
-              kind: "application" as const,
-              value: computeModeInstructions,
-            },
-          };
+        : computeModeSections.length === 1
+          ? {
+              t3_code_compute_mode: {
+                kind: "application" as const,
+                value: computeModeSections[0]!,
+              },
+            }
+          : Object.fromEntries(
+              computeModeSections.map((section, index) => [
+                `t3_code_compute_mode_${String(index + 1).padStart(2, "0")}`,
+                {
+                  kind: "application" as const,
+                  value: section,
+                },
+              ]),
+            );
     const additionalContext =
       t3Context === undefined &&
       workspaceContext === undefined &&
@@ -8360,7 +8375,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               agentFeedback: turnInput.agentFeedback ?? "off",
               ...(turnInput.computeMode === undefined
                 ? {}
-                : { computeMode: turnInput.computeMode }),
+                : {
+                    computeMode: turnInput.computeMode,
+                    ...(turnInput.computeModeProfile === undefined
+                      ? {}
+                      : { computeModeProfile: turnInput.computeModeProfile }),
+                  }),
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               omitServiceTier,

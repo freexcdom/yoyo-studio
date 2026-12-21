@@ -8641,6 +8641,27 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             : undefined;
         assert.include(additionalContext ?? "", '<compute_mode mode="codex_only">');
         yield* settle;
+
+        // Turn 5 stays on codex_only but customizes its model/effort profile: hook still delivers the updated pairing!
+        yield* harness.runtime.startTurn({
+          ...turn(5, "codex_only"),
+          computeModeProfile: {
+            primary: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "xhigh" },
+            review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "max" },
+          },
+        });
+        assert.strictEqual(harness.getOpenedOptions(), originalOptions);
+        const customHookOutput = yield* Effect.promise(invokeHook);
+        const customAdditionalContext =
+          "hookSpecificOutput" in customHookOutput &&
+          customHookOutput.hookSpecificOutput?.hookEventName === "UserPromptSubmit"
+            ? customHookOutput.hookSpecificOutput.additionalContext
+            : undefined;
+        assert.include(
+          customAdditionalContext ?? "",
+          '{model="gpt-6.3-astra", provider="codex", effort="max"}',
+        );
+        yield* settle;
         assert.isTrue(yield* harness.hasPendingBackgroundWork);
       }).pipe(
         Effect.provide(

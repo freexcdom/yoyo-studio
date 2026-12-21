@@ -2,6 +2,7 @@ import type { OrchestrationV2HistoricalMessage } from "@t3tools/contracts";
 import {
   type AgentFeedbackMode,
   type ComputeMode,
+  type ComputeModeProfile,
   ChatAttachment,
   CheckpointId,
   MessageId,
@@ -591,6 +592,7 @@ export interface ProviderAdapterV2EnsureThreadInput {
 export interface ProviderAdapterV2TurnInput {
   readonly agentFeedback?: AgentFeedbackMode;
   readonly computeMode?: ComputeMode | undefined;
+  readonly computeModeProfile?: ComputeModeProfile | undefined;
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: ThreadId;
   readonly runId: RunId;

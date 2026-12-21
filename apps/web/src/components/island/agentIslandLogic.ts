@@ -606,9 +606,10 @@ interface AgentIslandKeyTarget {
 
 const EDITABLE_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
 // Open menus, dialogs and listboxes own their own Enter, Escape and arrows.
-const OWNED_KEYBOARD_SCOPE = '[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"]';
+const OWNED_KEYBOARD_SCOPE =
+  '[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"],[data-slot="select-popup"],[role="combobox"][aria-expanded="true"]';
 const INTERACTIVE_CONTROL =
-  'button,a,[role="button"],[role="menuitem"],[role="checkbox"],[role="switch"]';
+  'button,a,[role="button"],[role="combobox"],[role="menuitem"],[role="checkbox"],[role="switch"]';
 
 function isKeyboardOwnedTarget(target: AgentIslandKeyTarget | null): boolean {
   if (target === null) return false;

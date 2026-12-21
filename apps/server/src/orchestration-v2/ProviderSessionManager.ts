@@ -561,11 +561,14 @@ export const layerWithOptions = (
             Effect.map((settings) => settings.agentFeedback.mode),
             Effect.orElseSucceed(() => "off" as const),
           );
-      // Read per turn, so compute-mode switches take effect silently on every subsequent turn.
-      const activeComputeMode = Option.isNone(serverSettings)
+      // Read per turn, so compute-mode and custom-profile switches take effect silently on every subsequent turn.
+      const activeComputeModeConfig = Option.isNone(serverSettings)
         ? Effect.undefined
         : serverSettings.value.getSettings.pipe(
-            Effect.map((settings) => settings.computeMode),
+            Effect.map((settings) => ({
+              computeMode: settings.computeMode,
+              computeModeProfile: settings.computeModeProfiles?.[settings.computeMode],
+            })),
             Effect.orElseSucceed(() => undefined),
           );
       const agentAccessSettings = Effect.fn("ProviderSessionManagerV2.agentAccessSettings")(
@@ -2967,12 +2970,19 @@ export const layerWithOptions = (
             ),
           startTurn: (input) =>
             busyTurn(input, () =>
-              Effect.all([agentFeedbackMode, activeComputeMode]).pipe(
-                Effect.flatMap(([agentFeedback, computeMode]) =>
+              Effect.all([agentFeedbackMode, activeComputeModeConfig]).pipe(
+                Effect.flatMap(([agentFeedback, computeModeConfig]) =>
                   runtime.startTurn({
                     ...input,
                     agentFeedback,
-                    ...(computeMode === undefined ? {} : { computeMode }),
+                    ...(computeModeConfig === undefined
+                      ? {}
+                      : {
+                          computeMode: computeModeConfig.computeMode,
+                          ...(computeModeConfig.computeModeProfile === undefined
+                            ? {}
+                            : { computeModeProfile: computeModeConfig.computeModeProfile }),
+                        }),
                   }),
                 ),
                 turnMetrics("send", input.modelSelection.model),

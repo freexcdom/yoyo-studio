@@ -13,6 +13,7 @@ import {
   type EnvironmentId,
   type ProjectScopedServerSettingKey,
   type ServerSettings,
+  type ServerSettingsPatch,
   type UnifiedSettings,
 } from "@t3tools/contracts";
 
@@ -76,13 +77,18 @@ function useRunScopedPlan() {
       return;
     }
     const save = {};
-    const settle = (environmentId: EnvironmentId, saved?: ServerSettings) =>
+    const settle = (
+      environmentId: EnvironmentId,
+      saved?: ServerSettings,
+      sentPatch?: ServerSettingsPatch,
+    ) =>
       appAtomRegistry.update(pendingScopedWritesAtom, (writes) =>
         settlePendingScopedWrites(
           writes,
           { save, environmentId },
           (id) => readSettings(id) ?? undefined,
           saved,
+          sentPatch,
         ),
       );
     appAtomRegistry.update(pendingScopedWritesAtom, (writes) => [
@@ -109,7 +115,11 @@ function useRunScopedPlan() {
               settle(request.environmentId);
               throw error;
             });
-        settle(request.environmentId, result._tag === "Success" ? result.value : undefined);
+        settle(
+          request.environmentId,
+          result._tag === "Success" ? result.value : undefined,
+          request.input.patch,
+        );
         return result;
       },
       persistClientSettingsPatch,

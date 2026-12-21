@@ -64,6 +64,7 @@ import { cursorWorkspaceMcpServers } from "./workspaceMcpServers.ts";
 import { t3OrchestrationPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   buildRuntimeInstructions,
+  computeModeOriginToken,
   stripComputeModeInstructions,
 } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -2943,19 +2944,34 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               detail: "Cursor turn requires non-empty text or attachments.",
             });
           }
-          const runtimeInstructions = buildRuntimeInstructions({
+          const runtimeInstructionsInput = {
             agentFeedback: mcpServers === undefined ? "off" : (turnInput.agentFeedback ?? "off"),
-            ...(turnInput.computeMode === undefined ? {} : { computeMode: turnInput.computeMode }),
+            ...(turnInput.computeMode === undefined
+              ? {}
+              : {
+                  computeMode: turnInput.computeMode,
+                  ...(turnInput.computeModeProfile === undefined
+                    ? {}
+                    : { computeModeProfile: turnInput.computeModeProfile }),
+                }),
             harness: "Cursor",
             model: turnInput.modelSelection.model,
             runtimePolicy: turnInput.runtimePolicy,
-          });
+          };
+          const runtimeInstructions = buildRuntimeInstructions(runtimeInstructionsInput);
           // Resend only on a new/compacted/rewound conversation or when the instructions change.
           const sendRuntimeInstructions = delivered.runtime !== runtimeInstructions;
+          const wireRuntimeInstructions =
+            sendRuntimeInstructions && turnInput.computeMode !== undefined
+              ? buildRuntimeInstructions({
+                  ...runtimeInstructionsInput,
+                  computeModeOrigin: computeModeOriginToken(userText),
+                })
+              : runtimeInstructions;
           const text = sendRuntimeInstructions
             ? userText.length === 0
-              ? runtimeInstructions
-              : `${userText}\n\n${runtimeInstructions}`
+              ? wireRuntimeInstructions
+              : `${userText}\n\n${wireRuntimeInstructions}`
             : userText;
           return {
             message: images.length === 0 ? text : ({ text, images } satisfies SDKUserMessage),

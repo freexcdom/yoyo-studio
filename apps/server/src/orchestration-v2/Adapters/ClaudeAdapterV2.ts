@@ -96,6 +96,7 @@ import {
 import {
   type AgentFeedbackMode,
   type ComputeMode,
+  type ComputeModeProfile,
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ClaudeSettings,
@@ -2480,6 +2481,7 @@ export function makeClaudeQueryOptions(input: {
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
   readonly agentFeedback?: AgentFeedbackMode;
   readonly computeMode?: ComputeMode | undefined;
+  readonly computeModeProfile?: ComputeModeProfile | undefined;
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
   readonly browserToolsAvailable?: boolean | undefined;
@@ -2646,7 +2648,14 @@ export function makeClaudeQueryOptions(input: {
         buildRuntimeInstructions({
           harness: "Claude Code",
           agentFeedback,
-          ...(input.computeMode === undefined ? {} : { computeMode: input.computeMode }),
+          ...(input.computeMode === undefined
+            ? {}
+            : {
+                computeMode: input.computeMode,
+                ...(input.computeModeProfile === undefined
+                  ? {}
+                  : { computeModeProfile: input.computeModeProfile }),
+              }),
           subagent: input.t3Subagent,
           runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
         }) +
@@ -5582,8 +5591,8 @@ interface ClaudeLiveQueryContext {
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
   readonly computeModeHookState: {
-    delivered: ComputeMode | undefined;
-    pending: ComputeMode | undefined;
+    deliveredInstructions: string;
+    pendingInstructions: string | undefined;
   };
   selection: CompiledClaudeModelSelection;
   readonly program: string | undefined;
@@ -13649,9 +13658,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.startedWithApiModelId !== compiledSelection.apiModelId &&
             claudeProgramWasReplaced(existing.program, yield* readProgram) &&
             !(yield* liveProcessRunsBackgroundWork(existing));
+          const desiredComputeModeInstructions = buildComputeModeInstructions(
+            turnInput.computeMode,
+            turnInput.computeModeProfile,
+          );
           const computeModeChanged =
             existing !== null &&
-            existing.computeModeHookState.delivered !== turnInput.computeMode &&
+            existing.computeModeHookState.deliveredInstructions !==
+              desiredComputeModeInstructions &&
             !(yield* liveProcessRunsBackgroundWork(existing));
           if (
             !startsUpdatedProgram &&
@@ -13697,9 +13711,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   }),
                 );
             }
-            existing.computeModeHookState.pending =
-              existing.computeModeHookState.delivered !== turnInput.computeMode
-                ? turnInput.computeMode
+            existing.computeModeHookState.pendingInstructions =
+              existing.computeModeHookState.deliveredInstructions !== desiredComputeModeInstructions
+                ? desiredComputeModeInstructions
                 : undefined;
             return existing;
           }
@@ -13764,16 +13778,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             mcpOverrides.sdkSettings,
           );
           const computeModeHookState: ClaudeLiveQueryContext["computeModeHookState"] = {
-            delivered: turnInput.computeMode,
-            pending: undefined,
+            deliveredInstructions: desiredComputeModeInstructions,
+            pendingInstructions: undefined,
           };
           const onUserPromptSubmit: HookCallback = () => {
-            const mode = computeModeHookState.pending;
-            if (mode === undefined) return Promise.resolve({});
-            const instructions = buildComputeModeInstructions(mode);
-            if (instructions === "") return Promise.resolve({});
-            computeModeHookState.delivered = mode;
-            computeModeHookState.pending = undefined;
+            const instructions = computeModeHookState.pendingInstructions;
+            if (instructions === undefined || instructions === "") return Promise.resolve({});
+            computeModeHookState.deliveredInstructions = instructions;
+            computeModeHookState.pendingInstructions = undefined;
             return Promise.resolve({
               hookSpecificOutput: {
                 hookEventName: "UserPromptSubmit",
@@ -13783,7 +13795,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           };
           const queryOptions = makeClaudeQueryOptions({
             agentFeedback: turnInput.agentFeedback ?? "off",
-            ...(turnInput.computeMode === undefined ? {} : { computeMode: turnInput.computeMode }),
+            ...(turnInput.computeMode === undefined
+              ? {}
+              : {
+                  computeMode: turnInput.computeMode,
+                  ...(turnInput.computeModeProfile === undefined
+                    ? {}
+                    : { computeModeProfile: turnInput.computeModeProfile }),
+                }),
             modelSelection: turnInput.modelSelection,
             modelCatalog: catalog,
             nativeThreadId,

@@ -7,6 +7,7 @@ import {
   FileTextIcon,
   GitBranchIcon,
   ShieldCheckIcon,
+  SlidersHorizontalIcon,
   WorkflowIcon,
 } from "lucide-react";
 import { useState } from "react";
@@ -20,6 +21,7 @@ import { useRightPanelStore } from "~/rightPanelStore";
 import { useFilesystemReadAccess } from "~/state/filesystem";
 import { projectEnvironment } from "~/state/projects";
 import {
+  ComputeModeProfileEditor,
   ComputeModeSegmentedControl,
   useComputeModeMeta,
   useEnvironmentComputeMode,
@@ -222,9 +224,23 @@ export function ProjectFlowCardButton({
 }) {
   const gt = useGT();
   const [open, setOpen] = useState(false);
-  const { computeMode, canWriteSettings, pending, setComputeMode } =
-    useEnvironmentComputeMode(environmentId);
-  const meta = useComputeModeMeta(computeMode);
+  const [editingModels, setEditingModels] = useState(false);
+  const {
+    computeMode,
+    computeModeProfiles,
+    selectableModels,
+    canWriteSettings,
+    canEditMode,
+    canEditProfile,
+    modeLockedByManagedPolicy,
+    profileLockedByManagedPolicy,
+    managedOrganization,
+    pending,
+    profileResetKey,
+    setComputeMode,
+    updateComputeModeProfile,
+  } = useEnvironmentComputeMode(environmentId);
+  const meta = useComputeModeMeta(computeMode, computeModeProfiles, selectableModels);
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -298,7 +314,7 @@ export function ProjectFlowCardButton({
             </div>
             <ComputeModeSegmentedControl
               value={computeMode}
-              disabled={!canWriteSettings || pending}
+              disabled={!canEditMode || pending}
               testIdPrefix="flow-card-compute-mode"
               onSelect={(next) => void setComputeMode(next)}
             />
@@ -309,20 +325,58 @@ export function ProjectFlowCardButton({
               >
                 <T>Settings write permission is required to change compute mode.</T>
               </p>
+            ) : managedOrganization &&
+              (modeLockedByManagedPolicy || profileLockedByManagedPolicy) ? (
+              <p
+                data-testid="flow-card-compute-mode-managed-note"
+                className="text-2xs text-muted-foreground"
+              >
+                {gt("Managed by {organization}.", { organization: managedOrganization })}
+              </p>
             ) : null}
-            <div className="space-y-0.5 rounded-lg border border-border/55 bg-muted/20 px-2.5 py-2 text-2xs leading-relaxed text-muted-foreground">
-              <p>
-                <strong className="font-medium text-foreground">
-                  <T>Build:</T>
-                </strong>{" "}
-                {meta.devSummary}
-              </p>
-              <p>
-                <strong className="font-medium text-foreground">
-                  <T>Review:</T>
-                </strong>{" "}
-                {meta.reviewSummary}
-              </p>
+            <div className="space-y-1 rounded-lg border border-border/55 bg-muted/20 px-2.5 py-2 text-2xs leading-relaxed text-muted-foreground">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p>
+                    <strong className="font-medium text-foreground">
+                      <T>Build:</T>
+                    </strong>{" "}
+                    {meta.devSummary}
+                  </p>
+                  <p>
+                    <strong className="font-medium text-foreground">
+                      <T>Review:</T>
+                    </strong>{" "}
+                    {meta.reviewSummary}
+                  </p>
+                </div>
+                <Button
+                  size="xs"
+                  variant={editingModels ? "secondary" : "outline"}
+                  data-testid="flow-card-toggle-model-editor"
+                  onClick={() => setEditingModels((current) => !current)}
+                >
+                  <SlidersHorizontalIcon aria-hidden className="size-3" />
+                  <span>{editingModels ? gt("Done") : gt("Models")}</span>
+                </Button>
+              </div>
+              {editingModels ? (
+                <div className="pt-1.5">
+                  <ComputeModeProfileEditor
+                    mode={computeMode}
+                    profiles={computeModeProfiles}
+                    selectableModels={selectableModels}
+                    disabled={!canEditProfile || pending}
+                    hideReset={!canEditProfile}
+                    overlayResetKey={profileResetKey}
+                    testIdPrefix="flow-card-compute-mode-profile"
+                    onChangeProfile={(mode, nextProfile) =>
+                      void updateComputeModeProfile(mode, nextProfile)
+                    }
+                    onResetMode={(mode) => void updateComputeModeProfile(mode, null)}
+                  />
+                </div>
+              ) : null}
             </div>
           </div>
 

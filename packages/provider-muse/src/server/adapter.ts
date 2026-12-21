@@ -2202,7 +2202,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       agentFeedback: hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
                       ...(turnInput.computeMode === undefined
                         ? {}
-                        : { computeMode: turnInput.computeMode }),
+                        : {
+                            computeMode: turnInput.computeMode,
+                            ...(turnInput.computeModeProfile === undefined
+                              ? {}
+                              : { computeModeProfile: turnInput.computeModeProfile }),
+                          }),
                       harness: "Muse Code",
                       model: session.model ?? undefined,
                       reasoningEffort: effort,
