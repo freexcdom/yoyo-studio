@@ -1,5 +1,5 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: Feature request
-    url: https://github.com/pingdotgg/t3code/discussions/categories/ideas
-    about: Suggest an improvement or new capability in Discussions.
+  - name: Yoyo Studio Project Page & Changelog / 项目专题与更新日志
+    url: https://luoshi.cc/yoyo-studio/
+    about: View highlights, comparison with upstream, and release timeline.

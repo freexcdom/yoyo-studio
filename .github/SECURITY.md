@@ -1,8 +1,7 @@
-# Security policy
+# Security Policy
 
-Report security vulnerabilities affecting T3 Code or T3 Tools-operated infrastructure to
-[security@t3.codes](mailto:security@t3.codes). Please do not disclose them publicly until we have had
-a reasonable opportunity to investigate and remediate them.
+Please report security vulnerabilities affecting **Yoyo Studio** privately via GitHub Security Advisories:
 
-See the [full security policy](https://t3.codes/security-policy) for reporting details, scope,
-and safe harbor terms for good-faith research.
+- https://github.com/freexcdom/yoyo-studio/security/advisories/new
+
+Do not open public issues for unpatched security vulnerabilities. See the repository root [SECURITY.md](../SECURITY.md) for the security model overview and upstream notes.

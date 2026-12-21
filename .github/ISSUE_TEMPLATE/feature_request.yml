@@ -1,0 +1,25 @@
+name: Feature Request / 功能建议
+description: Suggest a practical workflow improvement or new feature for Yoyo Studio.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share a real workflow pain point or improvement idea for **Yoyo Studio**.
+        欢迎提出实用的提效想法或功能建议！
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve? / 想解决什么实际痛点？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / 期望的效果或交互方式
+    validations:
+      required: true

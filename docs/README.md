@@ -1,6 +1,8 @@
-# T3 Code docs
+# Yoyo Studio Docs
 
-## Using T3 Code
+> Core documentation inherited from upstream [T3 Code](https://github.com/pingdotgg/t3code) (MIT). For Yoyo Studio-specific enhancements, see the root [README.md](../README.md) and [luoshi.cc/yoyo-studio](https://luoshi.cc/yoyo-studio/).
+
+## Using the Workspace
 
 - [Install T3 Code](./user/install.md)
 - [Messages and context](./user/composer.md)
