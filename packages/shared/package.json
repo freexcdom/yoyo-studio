@@ -320,6 +320,10 @@
       "types": "./src/threadLinks.ts",
       "import": "./src/threadLinks.ts"
     },
+    "./fileContentRevision": {
+      "types": "./src/fileContentRevision.ts",
+      "import": "./src/fileContentRevision.ts"
+    },
     "./composerContextReferences": {
       "types": "./src/composerContextReferences.ts",
       "import": "./src/composerContextReferences.ts"

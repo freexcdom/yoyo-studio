@@ -1,3 +1,4 @@
+import type { OptimisticProjectFile } from "@t3tools/client-runtime/state/projects";
 import {
   AuthFilesystemReadScope,
   EnvironmentId,
@@ -282,6 +283,20 @@ describe("project query refresh", () => {
         expect(query.data, label).toBe(data);
         expect(query.isPending, label).toBe(result.waiting);
       }
+
+      // A disabled query (e.g. an open attachment with the same path) ignores unsaved drafts.
+      const optimistic = Atom.make<OptimisticProjectFile | null>({
+        saved: false,
+        data: file("unsaved draft"),
+        replaces: [],
+        changedOnDisk: true,
+      });
+      projectMocks.optimisticFile.mockReturnValue(optimistic);
+      reactHooks.beginRender();
+      expect(useProjectFileQuery(environmentId, "/repo", "src/preview.ts", false)).toMatchObject({
+        data: null,
+        changedOnDisk: false,
+      });
     } finally {
       unmount();
       registry.dispose();

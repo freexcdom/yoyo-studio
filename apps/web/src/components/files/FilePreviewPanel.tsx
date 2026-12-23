@@ -3,6 +3,7 @@ import { DownloadIcon, CopyIcon, CheckIcon, Code2Icon, EyeIcon, Table2Icon } fro
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "~/i18n/messages";
 import { namedClipboardTarget, useCopyToClipboard } from "~/hooks/useCopyToClipboard";
+import { Button } from "~/components/ui/button";
 import { Spinner } from "~/components/ui/spinner";
 import {
   type AssetResource,
@@ -131,12 +132,19 @@ import { projectFileCacheKey } from "./fileContentRevision";
 import {
   filePreviewReadErrorMessage,
   isMarkdownPreviewFile,
+  RENDER_MARKDOWN_IN_DIALOG_STORAGE_KEY,
+  RENDER_MARKDOWN_STORAGE_KEY,
   resolveFilePreviewPath,
   shouldShowFileExplorer,
   workspaceAssetResource,
 } from "./filePreviewMode";
 import { setMarkdownTaskChecked } from "@t3tools/shared/markdownTaskEdits";
-import { changeFileSaveSession, useFileSaveSession } from "./fileSaveSessions";
+import {
+  changeFileSaveSession,
+  dropFileDraft,
+  saveOverChangedFile,
+  useFileSaveSession,
+} from "./fileSaveSessions";
 import { revisionedQuery } from "~/state/revisionedQuery";
 import {
   getOptimisticProjectFileQueryData,
@@ -156,6 +164,8 @@ interface FilePreviewPanelProps {
   relativePath: string | null;
   attachment?: ChatFileAttachment;
   threadRef: ScopedThreadRef;
+  /** Shown over the chat to read one file: Markdown opens rendered and the explorer closed. */
+  dialog?: boolean;
   composerDraftTarget: ScopedThreadRef | DraftId;
   keybindings: ResolvedKeybindingsConfig;
   availableEditors: ReadonlyArray<EditorId>;
@@ -176,7 +186,6 @@ const MermaidFilePreview = lazy(() =>
 );
 
 const FILE_EXPLORER_STORAGE_KEY = "t3code.fileExplorerOpen";
-const RENDER_MARKDOWN_STORAGE_KEY = "t3code.renderMarkdown";
 const RENDER_BROWSER_FILE_STORAGE_KEY = "t3code.renderBrowserFile";
 const RENDER_TABLE_STORAGE_KEY = "t3code.renderTable";
 type FilePostRender = <LAnnotation>(
@@ -927,7 +936,7 @@ function EditableFileSurface({
   }: EditorChangeEvent<"file", FileCommentAnnotationGroup, undefined>) => {
     if (file.contents === getProjectFileContents(environmentId, cwd, relativePath)) return;
     setEditedContents(file.contents);
-    setProjectFileQueryData(environmentId, cwd, relativePath, file.contents);
+    setProjectFileQueryData(environmentId, cwd, relativePath, file.contents, contents);
     changeFileSaveSession(saveTarget, file.contents);
     if (!nextLineAnnotations) return;
     const remapped = remapFileCommentAnnotations(nextLineAnnotations);
@@ -1191,7 +1200,7 @@ function RenderedMarkdownSurface({
           getOptimisticProjectFileQueryData(environmentId, cwd, relativePath)?.contents ?? contents;
         const nextContents = setMarkdownTaskChecked(currentContents, markerOffset, checked);
         if (nextContents === currentContents) return;
-        setProjectFileQueryData(environmentId, cwd, relativePath, nextContents);
+        setProjectFileQueryData(environmentId, cwd, relativePath, nextContents, currentContents);
         changeFileSaveSession(saveTarget, nextContents);
       };
 
@@ -1238,6 +1247,7 @@ export default function FilePreviewPanel({
   relativePath: requestedPath,
   attachment,
   threadRef,
+  dialog = false,
   composerDraftTarget,
   keybindings,
   availableEditors,
@@ -1320,15 +1330,15 @@ export default function FilePreviewPanel({
     !isFolder && (file.data !== null || file.error !== null) && canRevealInFileManager;
   // Everything preview-related keys off previewPath; a folder has no preview.
   const previewPath = isFolder ? null : relativePath;
-  const [explorerOpen, setExplorerOpen] = useState(initialExplorerOpen);
+  const [explorerOpen, setExplorerOpen] = useState(() => !dialog && initialExplorerOpen());
   const showExplorer = shouldShowFileExplorer({
     relativePath: previewPath,
     explorerOpen,
     attachmentOpen: attachment !== undefined,
   });
   const [renderMarkdownPreferred, setRenderMarkdownPreferred] = useLocalStorage(
-    RENDER_MARKDOWN_STORAGE_KEY,
-    false,
+    dialog ? RENDER_MARKDOWN_IN_DIALOG_STORAGE_KEY : RENDER_MARKDOWN_STORAGE_KEY,
+    dialog,
     Schema.Boolean,
   );
   const [renderBrowserFilePreferred, setRenderBrowserFilePreferred] = useLocalStorage(
@@ -1527,6 +1537,7 @@ export default function FilePreviewPanel({
   const toggleExplorer = () => {
     setExplorerOpen((current) => {
       const next = !current;
+      if (dialog) return next;
       try {
         setLocalStorageItem(FILE_EXPLORER_STORAGE_KEY, next, Schema.Boolean);
       } catch (error) {
@@ -1689,6 +1700,38 @@ export default function FilePreviewPanel({
       {relativePath && !attachment && !isHostFile && !canWriteFiles && !fileAccess.isPending ? (
         <div className="shrink-0 border-b px-3 py-1.5 text-2xs text-muted-foreground">
           <T>Read-only connection. Unsaved edits are kept until write access returns.</T>
+        </div>
+      ) : null}
+      {relativePath && file.changedOnDisk ? (
+        <div
+          role="status"
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-1.5 text-xs"
+        >
+          <span className="min-w-48 flex-1 text-muted-foreground">
+            <T>The file changed on disk while you were editing. Saving replaces that change.</T>
+          </span>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={!canWriteFiles || file.isOverwriting}
+            onClick={() =>
+              saveOverChangedFile({ environmentId, cwd, relativePath }, onPendingChange)
+            }
+          >
+            <T>Save</T>
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={file.isOverwriting}
+            onClick={() => {
+              dropFileDraft({ environmentId, cwd, relativePath });
+              onPendingChange(relativePath, false);
+              file.refresh();
+            }}
+          >
+            <T>Load the file and drop my changes</T>
+          </Button>
         </div>
       ) : null}
       {previewPath &&

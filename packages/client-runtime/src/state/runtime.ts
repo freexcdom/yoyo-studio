@@ -402,6 +402,14 @@ export function isAtomCommandInterrupted(result: AtomCommandResult<unknown, unkn
   return result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause);
 }
 
+/** A transport failure or defect leaves the command unanswered on the wire. */
+export function isAtomCommandOutcomeUnknown(result: AtomCommandResult<unknown, unknown>): boolean {
+  if (result._tag !== "Failure") return false;
+  if (Cause.hasDies(result.cause)) return true;
+  const error = Cause.squash(result.cause);
+  return isEnvironmentRpcUnavailable(error);
+}
+
 export function squashAtomCommandFailure(result: {
   readonly cause: Cause.Cause<unknown>;
 }): unknown {

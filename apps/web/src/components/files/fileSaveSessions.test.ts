@@ -36,6 +36,7 @@ function setup() {
     },
     persist,
     confirm,
+    reportFailure: vi.fn<FileSaveSessionDeps["reportFailure"]>(() => () => {}),
     readUnsaved: () => state.unsaved,
   });
   const writes = () => persist.mock.calls.map(([written, contents]) => [written, contents]);
