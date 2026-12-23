@@ -40,6 +40,21 @@ it.layer(layerTest)("WorkspacePathsLive", (it) => {
         expect(stat.type).toBe("Directory");
       }),
     );
+
+    it.effect("preserves trailing whitespace in directory names", () =>
+      Effect.gen(function* () {
+        const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir();
+        const suffix = (yield* HostProcess.isWindows) ? "\u00a0" : " ";
+        const trailing = path.join(cwd, `folder${suffix}`);
+        yield* fileSystem.makeDirectory(trailing);
+
+        const resolved = yield* workspacePaths.normalizeWorkspaceRoot(trailing);
+        expect(resolved).toBe(trailing);
+      }),
+    );
   });
 
   describe("resolveRelativePathWithinRoot", () => {

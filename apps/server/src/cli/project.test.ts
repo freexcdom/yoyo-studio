@@ -24,6 +24,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as References from "effect/References";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { Command } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
@@ -409,6 +410,116 @@ const readNativeThreadState = Effect.fn("ProjectCliTest.readNativeThreadState")(
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   "project deletion with native V2 threads",
   (it) => {
+    it.effect(
+      "does not delete a project's threads from a sibling folder whose name ends in whitespace",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { baseDir, workspaceRoot, project } = yield* makeProjectLookupFixture();
+          const sibling = workspaceRoot + ((yield* HostProcess.isWindows) ? "\u00a0" : " ");
+          yield* fs.makeDirectory(sibling);
+          const threadId = ThreadId.make("sibling-thread");
+          yield* seedNativeThreads(baseDir, [
+            { id: threadId, projectId: project.id, archived: false },
+          ]);
+
+          const result = yield* Effect.result(
+            runCli(["project", "remove", sibling, "--force", "--base-dir", baseDir]),
+          );
+          assert.isNull((yield* readNativeThreadState(baseDir, threadId)).thread.deletedAt);
+          assert.equal(result._tag, "Failure");
+
+          // CLI add must reject trailing whitespace instead of colliding with a trimmed sibling.
+          const addError = yield* runCli(["project", "add", sibling, "--base-dir", baseDir]).pipe(
+            Effect.flip,
+          );
+          assert.include(addError.message, "cannot end in whitespace");
+        }),
+    );
+
+    it.effect(
+      "rejects trailing-whitespace folders in ProjectService and never removes a legacy whitespace row from its trimmed sibling",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-v2-project-stored-ws-" });
+          const baseDir = NodePath.join(root, "state");
+          const trimmedSibling = NodePath.join(root, "app");
+          const suffix = (yield* HostProcess.isWindows) ? "\u00a0" : " ";
+          const storedRoot = `${trimmedSibling}${suffix}`;
+          yield* fs.makeDirectory(trimmedSibling);
+          yield* fs.makeDirectory(storedRoot);
+
+          const rejected = yield* withProjectService(baseDir, (projects) =>
+            projects.create({
+              commandId: CommandId.make("project-cli-reject-stored-ws"),
+              projectId: "project-reject-trailing-ws" as ProjectId,
+              title: "Stored Whitespace",
+              workspaceRoot: storedRoot,
+            }),
+          ).pipe(Effect.flip);
+          assert.include(rejected.message, "whitespace");
+
+          // Rejecting before mkdir avoids leaving a stray folder on disk when createWorkspaceRootIfMissing is true.
+          const missingTrailing = `${NodePath.join(root, "never-created")}${suffix}`;
+          for (const candidate of [
+            missingTrailing,
+            `${missingTrailing}${NodePath.sep}`,
+            `${missingTrailing}${NodePath.sep}.`,
+          ]) {
+            const rejectedMissing = yield* withProjectService(baseDir, (projects) =>
+              projects.create({
+                commandId: CommandId.make(`project-cli-reject-missing-ws-${candidate.length}`),
+                projectId: "project-reject-missing-ws" as ProjectId,
+                title: "Missing Whitespace",
+                workspaceRoot: candidate,
+                createWorkspaceRootIfMissing: true,
+              }),
+            ).pipe(Effect.flip);
+            assert.include(rejectedMissing.message, "whitespace");
+            assert.isFalse(yield* fs.exists(missingTrailing));
+          }
+
+          // Even if a legacy row already holds a whitespace-suffixed root, removing the trimmed sibling must miss it.
+          const storedId = "project-stored-trailing-ws" as ProjectId;
+          yield* withProjectService(baseDir, (projects) =>
+            projects.create({
+              commandId: CommandId.make("project-cli-seed-stored-ws"),
+              projectId: storedId,
+              title: "Legacy Whitespace",
+              workspaceRoot: trimmedSibling,
+            }),
+          );
+          const config = yield* makeConfig(baseDir);
+          yield* Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`UPDATE projection_projects SET workspace_root = ${storedRoot} WHERE project_id = ${storedId}`,
+          ).pipe(
+            Effect.provide(
+              SqlitePersistence.layerConfig.pipe(
+                Layer.provide(ServerConfig.layer(config)),
+                Layer.provide(NodeServices.layer),
+              ),
+            ),
+          );
+          const threadId = ThreadId.make("stored-ws-thread");
+          yield* seedNativeThreads(baseDir, [
+            { id: threadId, projectId: storedId, archived: false },
+          ]);
+
+          const result = yield* Effect.result(
+            runCli(["project", "remove", trimmedSibling, "--force", "--base-dir", baseDir]),
+          );
+          assert.equal(result._tag, "Failure");
+          assert.isNull((yield* readNativeThreadState(baseDir, threadId)).thread.deletedAt);
+          assert.deepEqual(
+            (yield* readProjects(baseDir)).projects.map((entry) => entry.id),
+            [storedId],
+          );
+        }),
+    );
+
     it.effect.each([
       { label: "an active thread", archived: false, missing: false },
       {

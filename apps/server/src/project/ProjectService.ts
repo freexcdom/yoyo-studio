@@ -10,6 +10,7 @@ import {
   type ProjectSnapshot,
   type ThreadId,
 } from "@t3tools/contracts";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Clock from "effect/Clock";
@@ -372,6 +373,17 @@ export const make = Effect.gen(function* () {
     ).pipe(Effect.andThen(withDiscovered(workspaceRoot, normalized)));
   };
 
+  const rejectTrailingWhitespaceRoot = Effect.fn("ProjectService.rejectTrailingWhitespaceRoot")(
+    function* (projectId: ProjectId, workspaceRoot: string) {
+      if (workspaceRoot === workspaceRoot.trim()) return;
+      return yield* new ProjectInvalidError({
+        projectId,
+        detail:
+          "Project paths cannot start or end with whitespace. Rename the folder before adding it.",
+      });
+    },
+  );
+
   // Git for Windows can't trust an index written inside the distro and rereads every file across the
   // share, so git status can hit its timeout. Checked before normalizing, which already stats the share.
   const rejectWslSharePath = Effect.fn("ProjectService.rejectWslSharePath")(function* (
@@ -538,11 +550,17 @@ export const make = Effect.gen(function* () {
   const create: ProjectService["Service"]["create"] = Effect.fn("ProjectService.create")(
     function* (input) {
       yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
+      const candidateRoot = path.resolve(
+        expandHomePath(input.workspaceRoot, yield* HostProcess.HomeDirectory),
+      );
+      yield* rejectTrailingWhitespaceRoot(input.projectId, input.workspaceRoot);
+      yield* rejectTrailingWhitespaceRoot(input.projectId, candidateRoot);
       const workspaceRoot = yield* normalizeWorkspaceRoot({
         projectId: input.projectId,
         workspaceRoot: input.workspaceRoot,
         createIfMissing: input.createWorkspaceRootIfMissing ?? false,
       });
+      yield* rejectTrailingWhitespaceRoot(input.projectId, workspaceRoot);
       yield* rejectWorktreeContainer(input.projectId, workspaceRoot);
       const trackedFolders = yield* normalizeTrackedFolders(
         input.projectId,
@@ -581,6 +599,7 @@ export const make = Effect.gen(function* () {
               workspaceRoot: input.workspaceRoot,
             });
       if (workspaceRoot !== previousRoot) {
+        yield* rejectTrailingWhitespaceRoot(input.projectId, workspaceRoot);
         yield* rejectWorktreeContainer(input.projectId, workspaceRoot);
       }
       const command = {

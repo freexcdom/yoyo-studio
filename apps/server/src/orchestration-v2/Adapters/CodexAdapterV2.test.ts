@@ -12636,6 +12636,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         > => event.type === "provider_turn.updated" && event.threadId === harness.threadId,
       )?.providerTurn.id;
       assert.isDefined(providerTurnId);
+      assert.isTrue(yield* harness.runtime.releaseOnNetworkChange!);
+      assert.isTrue(
+        yield* harness.runtime.hasPendingBackgroundWorkForThread!(harness.providerThread),
+      );
 
       yield* harness.runtime.interruptTurn({
         providerThread: harness.providerThread,
@@ -12665,6 +12669,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       );
       assertChildProviderTerminalBeforeRoot(harness.events, harness.threadId);
       assert.isFalse(yield* harness.hasPendingBackgroundWork);
+      assert.isFalse(
+        yield* harness.runtime.hasPendingBackgroundWorkForThread!(harness.providerThread),
+      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

@@ -14309,6 +14309,146 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           WAKE_TASK_ID,
         );
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
+        assert.isFalse(yield* harness.runtime.releaseOnNetworkChange!);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "withholds releaseOnNetworkChange while a backgrounded subagent owes a wake and clears it after a tool result",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const now = yield* DateTime.now;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-subagent-network-change-1"),
+            providerTurnOrdinal: 1,
+            text: "Spawn subagent in background",
+            attachments: [],
+          }),
+        );
+        assert.isTrue(yield* harness.runtime.releaseOnNetworkChange!);
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_started",
+            task_id: "subagent-net-1",
+            tool_use_id: "toolu_subagent_net_1",
+            description: "Background research",
+            is_backgrounded: true,
+            task_type: "local_agent",
+            uuid: "00000000-0000-4000-8000-000000007001",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_notification",
+            task_id: "subagent-net-1",
+            tool_use_id: "toolu_subagent_net_1",
+            status: "completed",
+            output_file: "/tmp/subagent-net-1.out",
+            summary: "Done",
+            uuid: "00000000-0000-4000-8000-000000007002",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            num_turns: 1,
+            result: "ok",
+            uuid: "00000000-0000-4000-8000-000000007003",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.awaitTerminal(1);
+        assert.isFalse(yield* harness.runtime.releaseOnNetworkChange!);
+
+        // A later turn whose root user tool_result arrives after the subagent notification clears the owed wake.
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-subagent-network-change-2"),
+            providerTurnOrdinal: 2,
+            text: "Spawn and follow with tool result",
+            attachments: [],
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_started",
+            task_id: "subagent-net-2",
+            tool_use_id: "toolu_subagent_net_2",
+            description: "Background research 2",
+            is_backgrounded: true,
+            task_type: "local_agent",
+            uuid: "00000000-0000-4000-8000-000000007004",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_notification",
+            task_id: "subagent-net-2",
+            tool_use_id: "toolu_subagent_net_2",
+            status: "completed",
+            output_file: "/tmp/subagent-net-2.out",
+            summary: "Done 2",
+            uuid: "00000000-0000-4000-8000-000000007005",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "user",
+            parent_tool_use_id: null,
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: "toolu_follow_read",
+                  content: "file contents",
+                },
+              ],
+            },
+            uuid: "00000000-0000-4000-8000-000000007006",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            num_turns: 1,
+            result: "ok",
+            uuid: "00000000-0000-4000-8000-000000007007",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.awaitTerminal(2);
+        assert.isTrue(yield* harness.runtime.releaseOnNetworkChange!);
       }).pipe(
         Effect.provide(
           Layer.mergeAll(

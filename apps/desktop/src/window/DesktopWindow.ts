@@ -285,6 +285,11 @@ function windowBoundsEqual(
   );
 }
 
+type WindowState = {
+  readonly bounds: DesktopAppSettings.DesktopWindowBounds;
+  readonly isMaximized: boolean;
+};
+
 export function resolveInitialMainWindowBounds(
   persistedBounds: DesktopAppSettings.DesktopWindowBounds | null,
   displays: readonly DisplayBounds[],
@@ -296,6 +301,93 @@ export function resolveInitialMainWindowBounds(
     return persistedBounds;
   }
   return DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE;
+}
+
+function restoredOnAnotherDisplay(
+  previousBounds: DisplayBounds,
+  currentBounds: DisplayBounds,
+  displays: readonly DisplayBounds[],
+): boolean {
+  const previousDisplay = displayMatching(previousBounds, displays);
+  return (
+    previousDisplay !== undefined &&
+    windowFitsWithinDisplay(previousBounds, previousDisplay) &&
+    displayMatching(currentBounds, displays) !== previousDisplay
+  );
+}
+
+// Remembers the last state seen while the window was not minimized.
+function makeWindowStateReader(
+  window: Electron.BrowserWindow,
+  initialState: WindowState | null,
+  normalizeBounds: (
+    bounds: DesktopAppSettings.DesktopWindowBounds,
+  ) => DesktopAppSettings.DesktopWindowBounds | null = DesktopAppSettings.normalizeMainWindowBounds,
+): () => WindowState | null {
+  let lastState = initialState;
+  return () => {
+    if (window.isDestroyed()) {
+      return null;
+    }
+    // Minimized windows report stale state on some platforms (macOS: not maximized, the
+    // pre-move normal frame; Windows: -32000), so they keep the state seen before minimizing.
+    if (window.isMinimized()) {
+      return lastState;
+    }
+    const isMaximized = window.isMaximized();
+    const bounds =
+      window.isFullScreen() || isMaximized
+        ? normalBoundsOnWindowDisplay(
+            window.getNormalBounds(),
+            window.getBounds(),
+            readDisplayBoundsOrEmpty(),
+          )
+        : window.getBounds();
+    const normalizedBounds = normalizeBounds({
+      x: Math.round(bounds.x),
+      y: Math.round(bounds.y),
+      width: Math.round(bounds.width),
+      height: Math.round(bounds.height),
+    });
+    lastState = normalizedBounds === null ? null : { bounds: normalizedBounds, isMaximized };
+    return lastState;
+  };
+}
+
+// Windows can restore a hidden-titlebar window onto the primary display, and emits move there
+// before restore, so the state to return to is captured at minimize.
+function returnToDisplayAfterRestore(
+  window: Electron.BrowserWindow,
+  readState: () => WindowState | null,
+): () => void {
+  let minimizedState: WindowState | null = null;
+  const clearPendingRestore = () => {
+    minimizedState = null;
+  };
+  const returnToDisplay = () => {
+    const previous = minimizedState;
+    minimizedState = null;
+    if (
+      previous === null ||
+      window.isDestroyed() ||
+      window.isMinimized() ||
+      window.isFullScreen() ||
+      !restoredOnAnotherDisplay(previous.bounds, window.getBounds(), readDisplayBoundsOrEmpty())
+    ) {
+      return;
+    }
+    if (window.isMaximized()) window.unmaximize();
+    window.setBounds(previous.bounds);
+    if (previous.isMaximized) window.maximize();
+  };
+  window.on("minimize", () => {
+    minimizedState = readState();
+  });
+  window.on("restore", () => {
+    // Electron drops setBounds on a maximized window while it is still emitting restore.
+    setImmediate(returnToDisplay);
+  });
+  return clearPendingRestore;
 }
 
 function resolveInitialRoomsWindowBounds(
@@ -547,6 +639,7 @@ export const make = Effect.gen(function* () {
   const closingRoomsWindows = new WeakSet<Electron.BrowserWindow>();
   const pendingMainReveals = new WeakMap<Electron.BrowserWindow, Effect.Effect<void>>();
   const pendingRoomsReveals = new WeakMap<Electron.BrowserWindow, Effect.Effect<void>>();
+  const clearPendingRoomsRestore = new WeakMap<Electron.BrowserWindow, () => void>();
   const latestRoomsTargets = new WeakMap<Electron.BrowserWindow, DesktopRoomsWindowTarget>();
   const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
     Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
@@ -857,38 +950,12 @@ export const make = Effect.gen(function* () {
     let boundsPersistFiber: Fiber.Fiber<void, never> | undefined;
     let pendingBoundsPersistFiber: Fiber.Fiber<void, never> | undefined;
     let boundsPersistenceEnabled = persistedBounds === null || restoredPersistedBounds;
-    let lastPersistableState: {
-      readonly bounds: DesktopAppSettings.DesktopWindowBounds;
-      readonly isMaximized: boolean;
-    } | null = null;
-    const readPersistableState = () => {
-      if (window.isDestroyed()) {
-        return null;
-      }
-      // Minimized windows report stale state on some platforms (macOS: not maximized, the
-      // pre-move normal frame; Windows: -32000), so they keep the state seen before minimizing.
-      if (window.isMinimized()) {
-        return lastPersistableState;
-      }
-      const isMaximized = window.isMaximized();
-      const bounds =
-        window.isFullScreen() || isMaximized
-          ? normalBoundsOnWindowDisplay(
-              window.getNormalBounds(),
-              window.getBounds(),
-              readDisplayBoundsOrEmpty(),
-            )
-          : window.getBounds();
-      const persistableBounds = DesktopAppSettings.normalizeMainWindowBounds({
-        x: Math.round(bounds.x),
-        y: Math.round(bounds.y),
-        width: Math.round(bounds.width),
-        height: Math.round(bounds.height),
-      });
-      lastPersistableState =
-        persistableBounds === null ? null : { bounds: persistableBounds, isMaximized };
-      return lastPersistableState;
-    };
+    const readPersistableState = makeWindowStateReader(
+      window,
+      restoredPersistedBounds
+        ? { bounds: persistedBounds, isMaximized: persistedSettings.mainWindowMaximized }
+        : null,
+    );
     const fallbackWindowBounds = boundsPersistenceEnabled
       ? null
       : (readPersistableState()?.bounds ?? null);
@@ -1084,6 +1151,9 @@ export const make = Effect.gen(function* () {
     window.on("move", scheduleBoundsPersist);
     window.on("maximize", scheduleBoundsPersist);
     window.on("unmaximize", scheduleBoundsPersist);
+    if (environment.platform === "win32") {
+      returnToDisplayAfterRestore(window, readPersistableState);
+    }
     window.on("close", (event) => {
       runFork(flushBoundsPersist);
       if (
@@ -1465,7 +1535,9 @@ export const make = Effect.gen(function* () {
       const currentBounds = window.isMinimized() ? window.getNormalBounds() : window.getBounds();
       const repositioned = resolveVisibleReuseBounds(currentBounds, readDisplayAreasOrEmpty());
       if (repositioned !== null) {
+        clearPendingRoomsRestore.get(window)?.();
         if (window.isMinimized()) window.restore();
+        clearPendingRoomsRestore.get(window)?.();
         window.setBounds(repositioned);
       }
       const target: DesktopRoomsWindowTarget = {
@@ -1577,36 +1649,13 @@ export const make = Effect.gen(function* () {
     let boundsPersistFiber: Fiber.Fiber<void, never> | undefined;
     let pendingBoundsPersistFiber: Fiber.Fiber<void, never> | undefined;
     let boundsPersistenceEnabled = persistedBounds === null || restoredPersistedBounds;
-    let lastPersistableState: {
-      readonly bounds: DesktopAppSettings.DesktopWindowBounds;
-      readonly isMaximized: boolean;
-    } | null = null;
-    const readPersistableState = () => {
-      if (window.isDestroyed()) {
-        return null;
-      }
-      if (window.isMinimized()) {
-        return lastPersistableState;
-      }
-      const isMaximized = window.isMaximized();
-      const bounds =
-        window.isFullScreen() || isMaximized
-          ? normalBoundsOnWindowDisplay(
-              window.getNormalBounds(),
-              window.getBounds(),
-              readDisplayBoundsOrEmpty(),
-            )
-          : window.getBounds();
-      const persistableBounds = DesktopAppSettings.normalizeRoomsWindowBounds({
-        x: Math.round(bounds.x),
-        y: Math.round(bounds.y),
-        width: Math.round(bounds.width),
-        height: Math.round(bounds.height),
-      });
-      lastPersistableState =
-        persistableBounds === null ? null : { bounds: persistableBounds, isMaximized };
-      return lastPersistableState;
-    };
+    const readPersistableState = makeWindowStateReader(
+      window,
+      restoredPersistedBounds
+        ? { bounds: persistedBounds, isMaximized: persistedSettings.roomsWindowMaximized }
+        : null,
+      DesktopAppSettings.normalizeRoomsWindowBounds,
+    );
     const fallbackWindowBounds = boundsPersistenceEnabled
       ? null
       : (readPersistableState()?.bounds ?? null);
@@ -1714,6 +1763,12 @@ export const make = Effect.gen(function* () {
     window.on("move", scheduleBoundsPersist);
     window.on("maximize", scheduleBoundsPersist);
     window.on("unmaximize", scheduleBoundsPersist);
+    if (environment.platform === "win32") {
+      clearPendingRoomsRestore.set(
+        window,
+        returnToDisplayAfterRestore(window, readPersistableState),
+      );
+    }
     window.on("close", () => {
       closingRoomsWindows.add(window);
       pendingRoomsReveals.delete(window);

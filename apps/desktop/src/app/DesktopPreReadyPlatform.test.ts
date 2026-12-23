@@ -17,6 +17,9 @@ const {
   execFileSyncMock,
   readFileSyncMock,
   symlinkSyncMock,
+  appOnMock,
+  appOffMock,
+  getGPUInfoMock,
 } = vi.hoisted(() => ({
   appendSwitchMock: vi.fn(),
   getSwitchValueMock: vi.fn(),
@@ -29,10 +32,16 @@ const {
   execFileSyncMock: vi.fn(),
   readFileSyncMock: vi.fn(),
   symlinkSyncMock: vi.fn(),
+  appOnMock: vi.fn(),
+  appOffMock: vi.fn(),
+  getGPUInfoMock: vi.fn<() => Promise<unknown>>(),
 }));
 
 vi.mock("electron", () => ({
   app: {
+    on: appOnMock,
+    off: appOffMock,
+    getGPUInfo: getGPUInfoMock,
     setDesktopName: setDesktopNameMock,
     getVersion: () => "0.0.37",
     isPackaged: true,
@@ -76,7 +85,63 @@ describe("DesktopPreReadyPlatform", () => {
     execFileSyncMock.mockReset();
     readFileSyncMock.mockReset().mockReturnValue("{}");
     symlinkSyncMock.mockReset();
+    appOnMock.mockReset();
+    appOffMock.mockReset();
+    getGPUInfoMock.mockReset().mockResolvedValue({});
   });
+
+  it.effect("appends disable-gpu-process-crash-limit after the last GPU fallback rejects", () =>
+    Effect.gen(function* () {
+      getGPUInfoMock.mockRejectedValueOnce(new Error("GPU access blocked"));
+      yield* DesktopPreReadyPlatform.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(HostProcess.Platform, "win32"),
+            Layer.succeed(HostProcess.HomeDirectory, "/tmp"),
+          ),
+        ),
+      );
+      const handler = appOnMock.mock.calls.find(([event]) => event === "child-process-gone")?.[1];
+      assert.isDefined(handler);
+      handler?.({}, { type: "GPU" });
+      yield* Effect.promise(() => Promise.resolve());
+      assert.isTrue(
+        appOffMock.mock.calls.some(
+          ([event, fn]) => event === "child-process-gone" && fn === handler,
+        ),
+      );
+      assert.isTrue(
+        appendSwitchMock.mock.calls.some(([name]) => name === "disable-gpu-process-crash-limit"),
+      );
+    }),
+  );
+
+  it.effect(
+    "ignores non-GPU child exits and keeps listening while basic GPU info still resolves",
+    () =>
+      Effect.gen(function* () {
+        yield* DesktopPreReadyPlatform.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.Platform, "win32"),
+              Layer.succeed(HostProcess.HomeDirectory, "/tmp"),
+            ),
+          ),
+        );
+        const handler = appOnMock.mock.calls.find(([event]) => event === "child-process-gone")?.[1];
+        assert.isDefined(handler);
+        handler?.({}, { type: "Utility" });
+        assert.equal(getGPUInfoMock.mock.calls.length, 0);
+
+        handler?.({}, { type: "GPU" });
+        yield* Effect.promise(() => Promise.resolve());
+        assert.equal(getGPUInfoMock.mock.calls.length, 1);
+        assert.equal(appOffMock.mock.calls.length, 0);
+        assert.isFalse(
+          appendSwitchMock.mock.calls.some(([name]) => name === "disable-gpu-process-crash-limit"),
+        );
+      }),
+  );
 
   it.effect("persists Linux scaling synchronously across relaunches and settings rewrites", () => {
     vi.stubEnv("T3CODE_HOME", "/isolated");
