@@ -20,12 +20,14 @@ export function hasMarkdownFilePrimaryAction(input: {
   canOpenInBrowser: boolean;
   canOpenInPanel: boolean;
   canOpenMedia?: boolean;
+  canOpenWithDefaultApp?: boolean;
 }): boolean {
   return (
     input.canOpenInEditor ||
     input.canOpenInBrowser ||
     input.canOpenInPanel ||
-    input.canOpenMedia === true
+    input.canOpenMedia === true ||
+    input.canOpenWithDefaultApp === true
   );
 }
 
@@ -57,6 +59,12 @@ export function shouldUseMarkdownFileBrowserPrimaryAction(input: {
   canOpenInEditor: boolean;
   canOpenInBrowser: boolean;
   canOpenInPanel: boolean;
+  canOpenWithDefaultApp?: boolean;
 }): boolean {
-  return input.canOpenInBrowser && !input.canOpenInEditor && !input.canOpenInPanel;
+  return (
+    input.canOpenInBrowser &&
+    !input.canOpenInEditor &&
+    !input.canOpenInPanel &&
+    input.canOpenWithDefaultApp !== true
+  );
 }

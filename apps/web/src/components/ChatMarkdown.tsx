@@ -153,6 +153,11 @@ import { cn } from "../lib/utils";
 import { resolveRemoteOpenState, useRemoteOpenResolution } from "../remoteOpen";
 import { rightPanelHostRef, useRightPanelStore } from "../rightPanelStore";
 import { FileLinkOpenerContext } from "./files/fileLinkOpener";
+import {
+  confirmSystemDefaultAppLaunch,
+  requiresSystemDefaultAppConfirmation,
+  resolveSystemDefaultAppPolicy,
+} from "./files/systemDefaultApp";
 import { useOpenIssueLink } from "../lib/openIssueLink";
 import { issueTrackerEnvironment } from "../state/issueTrackers";
 import { useEnvironmentQuery } from "../state/query";
@@ -660,6 +665,21 @@ function useChatMarkdownState(
   const canUseShellActions =
     canOperateHost &&
     canUseMarkdownFileShellActions(environmentId, remoteOpen.state.mode, remoteOpen.isResolved);
+  const localExecEnvironmentIdRef = useRef<EnvironmentId | null>(
+    canUseMarkdownFileShellActions(environmentId, remoteOpen.state.mode, remoteOpen.isResolved)
+      ? environmentId
+      : null,
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes live local-exec environment id to a ref checked after async lookup/confirmation
+  useLayoutEffect(() => {
+    localExecEnvironmentIdRef.current = canUseMarkdownFileShellActions(
+      environmentId,
+      remoteOpen.state.mode,
+      remoteOpen.isResolved,
+    )
+      ? environmentId
+      : null;
+  });
   const openMarkdownMedia = (
     source: string,
     resolvedFilePath?: string,
@@ -771,6 +791,43 @@ function useChatMarkdownState(
     return openInEditor({
       environmentId,
       input: { cwd: filePath, editor: "file-manager", reveal: true },
+    });
+  };
+  const openFileWithDefaultApp = async (filePath: string, requireConfirm: boolean) => {
+    if (environmentId === null) {
+      return AsyncResult.failure<void, PreferredEditorEnvironmentRequiredError>(
+        Cause.fail(new PreferredEditorEnvironmentRequiredError({ targetPath: filePath })),
+      );
+    }
+    if (
+      localExecEnvironmentIdRef.current !== environmentId ||
+      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+    ) {
+      return AsyncResult.failure<void, Error>(
+        Cause.fail(new Error(gt("This connection cannot open files on this environment."))),
+      );
+    }
+    if (requireConfirm || requiresSystemDefaultAppConfirmation(filePath)) {
+      const confirmed = await confirmSystemDefaultAppLaunch({
+        absolutePath: filePath,
+        confirm: readLocalApi()?.dialogs.confirm,
+        resolve: messages,
+      });
+      if (!confirmed) {
+        return AsyncResult.success(undefined);
+      }
+      if (
+        localExecEnvironmentIdRef.current !== environmentId ||
+        !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+      ) {
+        return AsyncResult.failure<void, Error>(
+          Cause.fail(new Error(gt("This connection cannot open files on this environment."))),
+        );
+      }
+    }
+    return openInEditor({
+      environmentId,
+      input: { cwd: filePath, editor: "file-manager" },
     });
   };
   const diffThemeName = resolveDiffThemeName(resolvedTheme);
@@ -1014,6 +1071,14 @@ function useChatMarkdownState(
       isClientHost &&
       canOperateHost &&
       availableEditors.includes("file-manager");
+    const systemAppPolicy = isAppBundle
+      ? null
+      : resolveSystemDefaultAppPolicy(fileLinkMeta.filePath);
+    const canOpenWithDefaultApp =
+      environmentId !== null &&
+      systemAppPolicy !== null &&
+      canUseShellActions &&
+      availableEditors.includes("file-manager");
     const mediaPath = mediaSource ?? fileLinkMeta.filePath;
     const canPreviewMedia =
       mediaMimeTypeFromExtension(
@@ -1056,13 +1121,23 @@ function useChatMarkdownState(
                   environmentId,
                   input: { cwd: (await resolveHostPath()).absolutePath, editor: "file-manager" },
                 })
-            : canUseShellActions
+            : canUseShellActions && !canOpenWithDefaultApp
               ? async () =>
                   openInPreferredEditor(
                     markdownFileEditorTarget(fileLinkMeta, await resolveHostPath()),
                   )
               : undefined
         }
+        onOpenWithDefaultApp={
+          canOpenWithDefaultApp
+            ? async () =>
+                openFileWithDefaultApp(
+                  (await resolveHostPath()).absolutePath,
+                  systemAppPolicy === "confirm",
+                )
+            : undefined
+        }
+        canPreviewInApp={canOpenWithDefaultApp && systemAppPolicy === "direct"}
         resolveDragPath={async () =>
           resolvePathLinkTarget((await resolveHostPath()).absolutePath, cwd ?? "")
         }

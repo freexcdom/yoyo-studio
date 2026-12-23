@@ -15181,5 +15181,10 @@
   "27d76249d09eb69f": "Guide de revue prêt",
   "faa3bb26abb39c93": "Échec du guide de revue",
   "b7df38b7d8792d78": "Ouvrir le guide",
-  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue"
+  "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue",
+  "8ab876b185fdc9f3": "Cette connexion ne peut pas ouvrir de fichiers dans cet environnement.",
+  "9f00699819e19db9": "Ouvrir avec l’application par défaut",
+  "ae0c8ffc5acb487d": "Aperçu dans l’application",
+  "2800c79dc7714cd0": "Ouvrir « {fileName} » avec l’application par défaut du système ?",
+  "12d8cc0b0427b972": "Ce fichier est un exécutable ou un programme d’installation et va s’exécuter sur votre ordinateur :\n{path}"
 }

@@ -15181,5 +15181,10 @@
   "27d76249d09eb69f": "Guia de revisão pronto",
   "faa3bb26abb39c93": "O guia de revisão falhou",
   "b7df38b7d8792d78": "Abrir guia",
-  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão"
+  "9e91e9a77b664e4e": "Não foi possível iniciar um guia de revisão",
+  "8ab876b185fdc9f3": "Esta conexão não pode abrir arquivos neste ambiente.",
+  "9f00699819e19db9": "Abrir com aplicativo padrão",
+  "ae0c8ffc5acb487d": "Visualizar no app",
+  "2800c79dc7714cd0": "Abrir \"{fileName}\" com o aplicativo padrão do sistema?",
+  "12d8cc0b0427b972": "Este arquivo é um executável ou instalador e será executado no seu computador:\n{path}"
 }

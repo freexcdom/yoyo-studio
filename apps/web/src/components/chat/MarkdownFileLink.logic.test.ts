@@ -1,6 +1,9 @@
 import { expect, it } from "vite-plus/test";
 
-import { shouldUseMarkdownFileBrowserPrimaryAction } from "./MarkdownFileLink.logic";
+import {
+  hasMarkdownFilePrimaryAction,
+  shouldUseMarkdownFileBrowserPrimaryAction,
+} from "./MarkdownFileLink.logic";
 
 it("opens PDFs in the file panel and uses the browser only when no other destination exists", () => {
   expect(
@@ -22,6 +25,22 @@ it("opens PDFs in the file panel and uses the browser only when no other destina
       canOpenInEditor: false,
       canOpenInBrowser: true,
       canOpenInPanel: false,
+    }),
+  ).toBe(true);
+  expect(
+    shouldUseMarkdownFileBrowserPrimaryAction({
+      canOpenInEditor: false,
+      canOpenInBrowser: true,
+      canOpenInPanel: false,
+      canOpenWithDefaultApp: true,
+    }),
+  ).toBe(false);
+  expect(
+    hasMarkdownFilePrimaryAction({
+      canOpenInEditor: false,
+      canOpenInBrowser: false,
+      canOpenInPanel: false,
+      canOpenWithDefaultApp: true,
     }),
   ).toBe(true);
 });

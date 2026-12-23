@@ -1,5 +1,13 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { DownloadIcon, CopyIcon, CheckIcon, Code2Icon, EyeIcon, Table2Icon } from "lucide-react";
+import {
+  DownloadIcon,
+  ExternalLinkIcon,
+  CopyIcon,
+  CheckIcon,
+  Code2Icon,
+  EyeIcon,
+  Table2Icon,
+} from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "~/i18n/messages";
 import { namedClipboardTarget, useCopyToClipboard } from "~/hooks/useCopyToClipboard";
@@ -7,6 +15,7 @@ import { Button } from "~/components/ui/button";
 import { Spinner } from "~/components/ui/spinner";
 import {
   type AssetResource,
+  AuthOrchestrationOperateScope,
   AuthPreviewOperateScope,
   type EditorId,
   type EnvironmentId,
@@ -55,6 +64,7 @@ import {
   Suspense,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentProps,
@@ -67,7 +77,8 @@ import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
 import { MediaVideoPlayer } from "~/components/media/MediaVideoPlayer";
 import { MediaActions, type MediaActionSource } from "~/components/media/MediaActions";
-import { useRemoteOpenState } from "~/remoteOpen";
+import { useRemoteOpenResolution, useRemoteOpenState } from "~/remoteOpen";
+import { readLocalApi } from "~/localApi";
 import { useClientSettings } from "~/hooks/useSettings";
 import { useTheme } from "~/hooks/useTheme";
 import { useStableCallback } from "~/hooks/useStableCallback";
@@ -89,7 +100,8 @@ import { useEnvironmentHttpBaseUrl, usePrimaryEnvironmentId } from "~/state/envi
 import { hostEnvironmentIdAtom } from "~/state/primaryEnvironment";
 import { previewEnvironment } from "~/state/preview";
 import { serverEnvironment } from "~/state/server";
-import { useEnvironmentScope } from "~/state/session";
+import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
+import { shellEnvironment } from "~/state/shell";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 
@@ -138,6 +150,10 @@ import {
   shouldShowFileExplorer,
   workspaceAssetResource,
 } from "./filePreviewMode";
+import {
+  confirmSystemDefaultAppLaunch,
+  requiresSystemDefaultAppConfirmation,
+} from "./systemDefaultApp";
 import { setMarkdownTaskChecked } from "@t3tools/shared/markdownTaskEdits";
 import {
   changeFileSaveSession,
@@ -285,7 +301,9 @@ export function WorkspaceBrowserPreview(props: {
   readonly workspaceRoot: string;
   readonly title: string;
   readonly workspaceMutationId: string | null;
+  readonly onOpenWithDefaultApp?: (() => void) | undefined;
 }) {
+  const gt = useGT();
   const pdf = isPdfPreviewFile(props.absolutePath);
   const resource = workspaceAssetResource({
     kind: pdf ? "media-file" : "workspace-file",
@@ -364,11 +382,21 @@ export function WorkspaceBrowserPreview(props: {
       pdf={pdf}
       threadRef={props.threadRef}
       pdfActions={
-        <WorkspacePdfSaveAction
-          environmentId={props.environmentId}
-          resource={resource}
-          name={props.title}
-        />
+        <>
+          {props.onOpenWithDefaultApp ? (
+            <FileSurfaceAction
+              label={gt("Open with default app")}
+              onPress={props.onOpenWithDefaultApp}
+            >
+              <ExternalLinkIcon className="size-3.5" />
+            </FileSurfaceAction>
+          ) : null}
+          <WorkspacePdfSaveAction
+            environmentId={props.environmentId}
+            resource={resource}
+            name={props.title}
+          />
+        </>
       }
     />
   );
@@ -536,6 +564,7 @@ function WorkspaceDocumentPreview(props: {
   readonly name: string;
   readonly workspaceMutationId: string | null;
   readonly refreshRevision: number;
+  readonly onOpenWithDefaultApp?: (() => void) | undefined;
 }) {
   const resource =
     props.draft && props.document
@@ -581,6 +610,7 @@ function WorkspaceDocumentPreview(props: {
       sizeBytes={0}
       asset={{ environmentId: props.environmentId, resource }}
       origin={gt("File", { $context: "label for a file opened from the workspace" })}
+      onOpenWithDefaultApp={props.onOpenWithDefaultApp}
     />
   );
 }
@@ -1271,9 +1301,11 @@ export default function FilePreviewPanel({
   const [wordWrapOverride, setWordWrapOverride] = useState<boolean | null>(null);
   const wordWrap = wordWrapOverride ?? defaultWordWrap;
   const canOperatePreview = useEnvironmentScope(environmentId, AuthPreviewOperateScope);
+  const canOperateHost = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const hostEnvironmentId = useAtomValue(hostEnvironmentIdAtom);
   const remoteOpenState = useRemoteOpenState(environmentId);
+  const remoteOpenResolution = useRemoteOpenResolution(environmentId);
   const canRevealInFileManager = useAtomValue(
     serverEnvironment.configValueAtom(environmentId),
     (config) => config?.shellRevealInFileManager === true,
@@ -1286,6 +1318,22 @@ export default function FilePreviewPanel({
   });
   const openPreview = useAtomCommand(previewEnvironment.open, {
     reportFailure: false,
+  });
+  const openInEditorCommand = useAtomCommand(shellEnvironment.openInEditor, {
+    reportFailure: false,
+  });
+  const openingDefaultAppPathsRef = useRef(new Set<string>());
+  const localExecEnvironmentIdRef = useRef<EnvironmentId | null>(
+    remoteOpenResolution.isResolved && remoteOpenResolution.state.mode === "local-exec"
+      ? environmentId
+      : null,
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes live local-exec environment id to a ref checked after async confirmation
+  useLayoutEffect(() => {
+    localExecEnvironmentIdRef.current =
+      remoteOpenResolution.isResolved && remoteOpenResolution.state.mode === "local-exec"
+        ? environmentId
+        : null;
   });
   const isVideo = relativePath !== null && isWorkspaceVideoPreviewPath(relativePath);
   const isAudio = relativePath !== null && !isVideo && isWorkspaceAudioPreviewPath(relativePath);
@@ -1572,6 +1620,72 @@ export default function FilePreviewPanel({
     })();
   };
 
+  const canOpenWithDefaultApp =
+    canOperateHost &&
+    remoteOpenResolution.isResolved &&
+    remoteOpenResolution.state.mode === "local-exec" &&
+    availableEditors.includes("file-manager") &&
+    !isFolder &&
+    absolutePath !== null;
+  const openCurrentFileWithDefaultApp = useStableCallback(() => {
+    if (
+      !canOpenWithDefaultApp ||
+      absolutePath === null ||
+      openingDefaultAppPathsRef.current.has(absolutePath)
+    ) {
+      return;
+    }
+    if (
+      localExecEnvironmentIdRef.current !== environmentId ||
+      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+    ) {
+      return;
+    }
+    const targetPath = absolutePath;
+    openingDefaultAppPathsRef.current.add(targetPath);
+    void (async () => {
+      try {
+        if (requiresSystemDefaultAppConfirmation(targetPath)) {
+          const confirmed = await confirmSystemDefaultAppLaunch({
+            absolutePath: targetPath,
+            confirm: readLocalApi()?.dialogs.confirm,
+            resolve: m,
+          });
+          if (!confirmed) return;
+          if (
+            localExecEnvironmentIdRef.current !== environmentId ||
+            !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+          ) {
+            return;
+          }
+        }
+        const result = await openInEditorCommand({
+          environmentId,
+          input: { cwd: targetPath, editor: "file-manager" },
+        });
+        if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+        const error = squashAtomCommandFailure(result);
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: gt("Unable to open file"),
+            description: thrownErrorMessage(error, m) ?? gt("An error occurred."),
+          }),
+        );
+      } catch (cause) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: gt("Unable to open file"),
+            description: thrownErrorMessage(cause, m) ?? gt("An error occurred."),
+          }),
+        );
+      }
+    })().finally(() => {
+      openingDefaultAppPathsRef.current.delete(targetPath);
+    });
+  });
+
   if (attachment === undefined && !canReadFiles) {
     if (fileAccess.isPending) {
       return (
@@ -1818,6 +1932,9 @@ export default function FilePreviewPanel({
               workspaceRoot={cwd}
               title={relativePath}
               workspaceMutationId={workspaceMutationId}
+              onOpenWithDefaultApp={
+                canOpenWithDefaultApp ? openCurrentFileWithDefaultApp : undefined
+              }
             />
           ) : relativePath && absolutePath && showsLargeText ? (
             <WorkspaceLargeTextPreview
@@ -1852,6 +1969,9 @@ export default function FilePreviewPanel({
               name={relativePath.split(/[\\/]/).at(-1) || relativePath}
               workspaceMutationId={workspaceMutationId}
               refreshRevision={fileRefreshRevision}
+              onOpenWithDefaultApp={
+                canOpenWithDefaultApp ? openCurrentFileWithDefaultApp : undefined
+              }
             />
           ) : relativePath && file.error && file.data === null ? (
             <div

@@ -16,12 +16,14 @@ import { useRightPanelStore } from "../rightPanelStore";
 
 const state = vi.hoisted(() => ({
   allowed: true,
+  remoteMode: "local-exec" as "local-exec" | "remote-unavailable",
   listeners: new Set<() => void>(),
   openEditor: vi.fn(),
   link: vi.fn(),
   unlink: vi.fn(),
   search: vi.fn(),
   choose: vi.fn(),
+  confirm: vi.fn(),
   openFile: vi.fn(),
   openExternal: vi.fn(),
   copy: vi.fn(),
@@ -79,10 +81,22 @@ vi.mock(import("../state/entities"), async (original) => ({
   readThreadShell: (() => ({ pullRequests: state.pullRequests })) as never,
   useProjects: (() => [{ id: projectId, environmentId: threadRef.environmentId }]) as never,
 }));
-vi.mock(import("../remoteOpen"), async (original) => ({
-  ...(await original()),
-  useRemoteOpenResolution: () => ({ state: { mode: "local-exec" }, isResolved: true }) as never,
-}));
+vi.mock(import("../remoteOpen"), async (original) => {
+  const { useSyncExternalStore } = await import("react");
+  return {
+    ...(await original()),
+    useRemoteOpenResolution: () => {
+      const mode = useSyncExternalStore(
+        (listener) => {
+          state.listeners.add(listener);
+          return () => state.listeners.delete(listener);
+        },
+        () => state.remoteMode,
+      );
+      return { state: { mode }, isResolved: true } as never;
+    },
+  };
+});
 vi.mock(import("../hooks/useLocalStorage"), async (original) => ({
   ...(await original()),
   useLocalStorage: (() => ["vscode", vi.fn()]) as never,
@@ -93,6 +107,7 @@ vi.mock(import("../localApi"), async (original) => ({
   readLocalApi: () =>
     ({
       contextMenu: { show: state.choose },
+      dialogs: { confirm: state.confirm },
       shell: { openExternal: state.openExternal },
     }) as never,
 }));
@@ -130,6 +145,7 @@ const serverConfig = {
 function setup() {
   using stack = new DisposableStack();
   state.allowed = true;
+  state.remoteMode = "local-exec";
   state.listeners.clear();
   state.pullRequests = [];
   state.openEditor.mockReset().mockResolvedValue(AsyncResult.success(undefined));
@@ -137,6 +153,7 @@ function setup() {
   state.unlink.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.search.mockReset().mockResolvedValue(AsyncResult.success({ entries: [] }));
   state.choose.mockReset().mockResolvedValue(null);
+  state.confirm.mockReset().mockResolvedValue(true);
   state.openFile.mockReset();
   state.openExternal.mockReset().mockResolvedValue(undefined);
   state.copy.mockReset().mockResolvedValue(undefined);
@@ -323,4 +340,120 @@ it("preserves keyboard activation of a file-options button", async () => {
   }
   await userEvent.click(button);
   await vi.waitFor(() => expect(state.choose.mock.lastCall?.[2]).toBe("mouse"));
+});
+
+it("opens PDF and Excel links directly with the system default app while preserving in-app preview via context menu", async () => {
+  using _setup = setup();
+  await using screen = await renderMarkdown("[Report](docs/report.pdf) [Budget](data/budget.xlsx)");
+  const [pdfAnchor, excelAnchor] = Array.from(screen.container.querySelectorAll("a"));
+
+  await act(async () => pdfAnchor!.click());
+  await vi.waitFor(() =>
+    expect(state.openEditor).toHaveBeenCalledWith({
+      environmentId: threadRef.environmentId,
+      input: { cwd: "/work/docs/report.pdf", editor: "file-manager" },
+    }),
+  );
+  expect(state.confirm).not.toHaveBeenCalled();
+  expect(state.openFile).not.toHaveBeenCalled();
+
+  await act(async () => excelAnchor!.click());
+  await vi.waitFor(() =>
+    expect(state.openEditor).toHaveBeenCalledWith({
+      environmentId: threadRef.environmentId,
+      input: { cwd: "/work/data/budget.xlsx", editor: "file-manager" },
+    }),
+  );
+
+  // Context menu preserves Preview in app as a reverse path.
+  state.choose.mockResolvedValueOnce("preview-in-app");
+  await act(async () => {
+    pdfAnchor!.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }),
+    );
+  });
+  expect(offeredActions()).toEqual([
+    "open-default-app",
+    "preview-in-app",
+    "reveal",
+    "copy-relative",
+    "copy-full",
+  ]);
+  await vi.waitFor(() =>
+    expect(state.openFile).toHaveBeenCalledWith(threadRef, "docs/report.pdf", undefined),
+  );
+
+  // When host permission is revoked, PDF falls back cleanly to in-app preview.
+  state.openEditor.mockClear();
+  state.openFile.mockClear();
+  await setAllowed(false);
+  await act(async () => pdfAnchor!.click());
+  expect(state.openFile).toHaveBeenCalledWith(threadRef, "docs/report.pdf", undefined);
+  expect(state.openEditor).not.toHaveBeenCalled();
+});
+
+it("requires confirmation before launching .exe installers and blocks launch if permission is revoked mid-dialog", async () => {
+  using _setup = setup();
+  await using screen = await renderMarkdown("[Setup](release/Yoyo-Studio-0.1.11-x64.exe)");
+
+  // Cancel skips launching.
+  state.confirm.mockResolvedValueOnce(false);
+  await act(async () => screen.anchor().click());
+  await vi.waitFor(() => expect(state.confirm).toHaveBeenCalledOnce());
+  expect(state.confirm).toHaveBeenCalledWith(
+    expect.stringContaining("Yoyo-Studio-0.1.11-x64.exe"),
+    { variant: "destructive" },
+  );
+  expect(state.openEditor).not.toHaveBeenCalled();
+
+  // Confirm launches via file-manager.
+  state.confirm.mockResolvedValueOnce(true);
+  await act(async () => screen.anchor().click());
+  await vi.waitFor(() =>
+    expect(state.openEditor).toHaveBeenCalledExactlyOnceWith({
+      environmentId: threadRef.environmentId,
+      input: { cwd: "/work/release/Yoyo-Studio-0.1.11-x64.exe", editor: "file-manager" },
+    }),
+  );
+
+  // Revoking permission while confirmation dialog is open blocks launch.
+  state.openEditor.mockClear();
+  let resolveConfirm: (approved: boolean) => void = () => {
+    throw new Error("Confirm dialog not opened");
+  };
+  state.confirm.mockImplementationOnce(
+    () =>
+      new Promise<boolean>((resolve) => {
+        resolveConfirm = resolve;
+      }),
+  );
+  await act(async () => screen.anchor().click());
+  await vi.waitFor(() => expect(state.confirm).toHaveBeenCalledTimes(3));
+  await act(async () => {
+    state.allowed = false;
+    resolveConfirm(true);
+  });
+  expect(state.openEditor).not.toHaveBeenCalled();
+
+  // Switching away from local-exec while confirmation dialog is open also blocks launch.
+  await setAllowed(true);
+  let resolveRemoteConfirm: (approved: boolean) => void = () => {
+    throw new Error("Remote confirm dialog not opened");
+  };
+  state.confirm.mockImplementationOnce(
+    () =>
+      new Promise<boolean>((resolve) => {
+        resolveRemoteConfirm = resolve;
+      }),
+  );
+  await act(async () => screen.anchor().click());
+  await vi.waitFor(() => expect(state.confirm).toHaveBeenCalledTimes(4));
+  await act(async () => {
+    state.remoteMode = "remote-unavailable";
+    for (const listener of state.listeners) listener();
+  });
+  await act(async () => {
+    resolveRemoteConfirm(true);
+  });
+  expect(state.openEditor).not.toHaveBeenCalled();
 });

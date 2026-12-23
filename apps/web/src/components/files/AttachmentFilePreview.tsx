@@ -14,6 +14,7 @@ import {
 import {
   ChevronRightIcon,
   DownloadIcon,
+  ExternalLinkIcon,
   Trash2Icon,
   WrapTextIcon,
   XIcon,
@@ -30,6 +31,7 @@ import { m, type MessageResolver } from "~/i18n/messages";
 import { useAssetUrlRefresh } from "~/assets/assetUrls";
 import ChatMarkdown from "~/components/ChatMarkdown";
 import { maskMarkdownFrontmatter } from "@t3tools/shared/markdownFrontmatter";
+import { Button } from "~/components/ui/button";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { toastManager } from "~/components/ui/toast";
 import { namedClipboardTarget, useCopyToClipboard } from "~/hooks/useCopyToClipboard";
@@ -111,6 +113,7 @@ export function AttachmentFilePreview(props: {
   htmlRender?: boolean;
   threadRef?: ScopedThreadRef;
   origin?: string;
+  onOpenWithDefaultApp?: (() => void) | undefined;
   onRemove?: () => void;
   onClose?: () => void;
 }) {
@@ -284,6 +287,21 @@ export function AttachmentFilePreview(props: {
     });
   };
 
+  const showsFallbackNoPreview =
+    !failure &&
+    !streamsText &&
+    Boolean(url) &&
+    !needsText &&
+    kind !== "archive" &&
+    kind !== "sqlite" &&
+    kind !== "font" &&
+    !officeKind &&
+    kind !== "pdf" &&
+    kind !== "html" &&
+    kind !== "audio" &&
+    kind !== "video" &&
+    kind !== "image";
+
   const body = failure ? (
     <FileSurfaceFailure
       message={failure}
@@ -404,6 +422,18 @@ export function AttachmentFilePreview(props: {
           <T>Save it to open in an app that supports this format files.</T>
         )}
       </p>
+      {props.onOpenWithDefaultApp ? (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="mt-2"
+          onClick={props.onOpenWithDefaultApp}
+        >
+          <ExternalLinkIcon aria-hidden className="size-3.5" />
+          <span>{gt("Open with default app")}</span>
+        </Button>
+      ) : null}
     </div>
   );
 
@@ -483,6 +513,14 @@ export function AttachmentFilePreview(props: {
             }}
           >
             {isCopied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
+          </FileSurfaceAction>
+        ) : null}
+        {props.onOpenWithDefaultApp && !showsFallbackNoPreview ? (
+          <FileSurfaceAction
+            label={gt("Open with default app")}
+            onPress={props.onOpenWithDefaultApp}
+          >
+            <ExternalLinkIcon className="size-3.5" />
           </FileSurfaceAction>
         ) : null}
         {url ? (

@@ -15197,5 +15197,10 @@
   "27d76249d09eb69f": "Review guide ready",
   "faa3bb26abb39c93": "Review guide failed",
   "b7df38b7d8792d78": "Open guide",
-  "9e91e9a77b664e4e": "Could not start a review guide"
+  "9e91e9a77b664e4e": "Could not start a review guide",
+  "8ab876b185fdc9f3": "This connection cannot open files on this environment.",
+  "9f00699819e19db9": "Open with default app",
+  "ae0c8ffc5acb487d": "Preview in app",
+  "2800c79dc7714cd0": "Open \"{fileName}\" with the system default app?",
+  "12d8cc0b0427b972": "This file is an executable or installer and will run on your computer:\n{path}"
 }

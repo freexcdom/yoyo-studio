@@ -1,5 +1,10 @@
 import { DEFAULT_THEMES, preloadHighlighter } from "@pierre/diffs";
-import { EnvironmentId, ThreadId, type ProjectReadFileResult } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+  type EditorId,
+  type ProjectReadFileResult,
+} from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { StrictMode, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -15,6 +20,7 @@ import {
 
 const state = vi.hoisted(() => ({
   file: null as ProjectReadFileResult | null,
+  readError: null as { readonly failure: "binary_file"; readonly message: string } | null,
   optimistic: null as ProjectReadFileResult | null,
   writeFile: vi.fn(),
   assetUrl: { _tag: "Loading" } as import("~/assets/assetUrls").AssetUrlState,
@@ -150,7 +156,7 @@ vi.mock(import("./projectFilesQueryState"), async (original) => ({
     data: state.file,
     error: null,
     isPending: false,
-    readError: null,
+    readError: state.readError as never,
     isNotFile: false,
     isFile: true,
     changedOnDisk: false,
@@ -186,6 +192,7 @@ function setup() {
   localStorage.setItem(keys[0]!, "false");
   localStorage.setItem(keys[1]!, "true");
   state.file = null;
+  state.readError = null;
   state.optimistic = null;
   state.assetUrl = { _tag: "Loading" };
   state.assetResources = [];
@@ -218,7 +225,11 @@ function markdownPreview(
   return filePreview(relativePath);
 }
 
-function filePreview(relativePath: string, workspaceMutationId: string | null = null) {
+function filePreview(
+  relativePath: string,
+  workspaceMutationId: string | null = null,
+  availableEditors: ReadonlyArray<EditorId> = [],
+) {
   return (
     <FilePreviewPanel
       environmentId={environmentId}
@@ -228,7 +239,7 @@ function filePreview(relativePath: string, workspaceMutationId: string | null = 
       threadRef={threadRef}
       composerDraftTarget={threadRef}
       keybindings={[]}
-      availableEditors={[]}
+      availableEditors={availableEditors}
       openInShortcutEnabled={false}
       revealLine={null}
       revealRequestId={0}
@@ -752,5 +763,44 @@ describe("rendered Markdown relative images", () => {
     expect(state.assetResources).toContainEqual(
       expect.objectContaining({ _tag: "media-file", path: expectedPath }),
     );
+  });
+});
+
+describe("open document with system default app", () => {
+  it("exposes Open with default app on document previews when file-manager is available", async () => {
+    using _settings = setup();
+    state.assetUrl = {
+      _tag: "Success",
+      url: "/assets/report.docx",
+      expiresAt: Number.MAX_SAFE_INTEGER,
+      fileRevision: "revision-1",
+      waiting: false,
+    };
+    await using screen = await render(filePreview("report.docx", "mutation-1", ["file-manager"]));
+    const button = screen.getByRole("button", { name: "Open with default app" });
+    await userEvent.click(button);
+    await vi.waitFor(() =>
+      expect(state.writeFile).toHaveBeenCalledWith({
+        environmentId,
+        input: { cwd: "/workspace/report.docx", editor: "file-manager" },
+      }),
+    );
+  });
+
+  it("renders a single Open with default app button on unsupported binary fallbacks", async () => {
+    using _settings = setup();
+    state.readError = { failure: "binary_file", message: "binary" };
+    state.assetUrl = {
+      _tag: "Success",
+      url: "/assets/setup.exe",
+      expiresAt: Number.MAX_SAFE_INTEGER,
+      fileRevision: "revision-1",
+      waiting: false,
+    };
+    state.mintUrl.mockResolvedValue("/assets/setup.exe");
+    await using screen = await render(filePreview("setup.exe", "mutation-1", ["file-manager"]));
+    await expect.element(screen.getByText("No preview for this file")).toBeVisible();
+    const openButtons = screen.getByRole("button", { name: "Open with default app" }).elements();
+    expect(openButtons).toHaveLength(1);
   });
 });
