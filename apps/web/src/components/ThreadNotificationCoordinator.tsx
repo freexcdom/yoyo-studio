@@ -8,6 +8,7 @@ import {
 } from "@t3tools/client-runtime/state/models";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -27,6 +28,12 @@ import { isWindowsPlatform } from "../lib/utils";
 import { environmentSummaries } from "../state/presentation";
 import { isRoomTriggeredRun } from "../state/rooms/useRoomsController";
 import { environmentShell } from "../state/shell";
+import {
+  clearAllThreadDings,
+  clearThreadDing,
+  pruneThreadDings,
+  recordThreadDing,
+} from "../state/threadDingStore";
 import { environmentThreadShells } from "../state/threads";
 import {
   hasDesktopNotifications,
@@ -37,7 +44,12 @@ import {
   unlockNotificationAudio,
 } from "../threadNotifications";
 import { resolveBackgroundThreadRequest } from "./backgroundThreadAnnouncement";
-import { resolveSidebarThreadStatus, type SidebarThreadStatus } from "./Sidebar.logic";
+import {
+  hasUnseenCompletion,
+  resolveSidebarRowStatus,
+  resolveSidebarThreadStatus,
+  type SidebarThreadStatus,
+} from "./Sidebar.logic";
 import {
   createThreadNotificationGate,
   isSnoozedForNotification,
@@ -132,6 +144,7 @@ export function startThreadNotifications(
     if (environmentId === undefined || threadId === undefined) return;
     const opened = threadKey({ environmentId, threadId });
     closeToasts((key) => key === opened);
+    clearThreadDing(scopedThreadKey(scopeThreadRef(environmentId, threadId)));
   };
   // A notification shown before the tag filter turned on must not stay on screen. While hiding,
   // one whose thread left the live list (archived) cannot be judged, so it closes too.
@@ -142,6 +155,24 @@ export function startThreadNotifications(
       : null;
     const shouldClose = (key: string) => hidden.has(key) || (live !== null && !live.has(key));
     closeToasts(shouldClose);
+    const hiddenScoped = new Set(
+      [...hidden].map((key) => {
+        const parsed = parseThreadKey(key);
+        return scopedThreadKey(scopeThreadRef(parsed.environmentId, parsed.threadId));
+      }),
+    );
+    const liveScoped =
+      live === null
+        ? null
+        : new Set(
+            registry
+              .get(environmentThreadShells.threadRefsAtom)
+              .map((ref) => scopedThreadKey(scopeThreadRef(ref.environmentId, ref.threadId))),
+          );
+    pruneThreadDings(
+      (scopedKey) =>
+        hiddenScoped.has(scopedKey) || (liveScoped !== null && !liveScoped.has(scopedKey)),
+    );
     const count = pending.size;
     for (const [tag, entry] of pending) {
       if (!shouldClose(threadKey(entry))) continue;
@@ -187,6 +218,12 @@ export function startThreadNotifications(
       return;
     }
     const active = activeThread();
+    if (active.environmentId !== environmentId || active.threadId !== thread.id) {
+      recordThreadDing(
+        scopedThreadKey(scopeThreadRef(environmentId, thread.id)),
+        kind === "completion" ? "completion" : "attention",
+      );
+    }
     const title =
       kind === "completion"
         ? m(msg("Thread completed"))
@@ -342,6 +379,32 @@ export function startThreadNotifications(
       };
       next.set(thread.id, state);
       changed.push([prior, state]);
+      const rowStatus = resolveSidebarRowStatus(thread);
+      const stillNeedsAttention =
+        rowStatus === "input" ||
+        rowStatus === "request" ||
+        rowStatus === "approval" ||
+        rowStatus === "failed" ||
+        rowStatus === "limited";
+      const stillHasUnseenCompletion =
+        rowStatus === "ready" &&
+        hasUnseenCompletion(thread, {
+          muteAgentTriggeredCompletions: getClientSettings().muteAgentTriggeredCompletions,
+        });
+      if (
+        rawThread.archivedAt !== null ||
+        rawThread.deletedAt !== null ||
+        rawThread.settledOverride === "settled" ||
+        (rawThread.settledOverride !== "active" && rawThread.settledAt !== null) ||
+        (!stillNeedsAttention && !stillHasUnseenCompletion)
+      ) {
+        clearThreadDing(scopedThreadKey(scopeThreadRef(environmentId, rawThread.id)));
+      }
+    }
+    for (const priorId of previous.keys()) {
+      if (!next.has(priorId)) {
+        clearThreadDing(scopedThreadKey(scopeThreadRef(environmentId, priorId)));
+      }
     }
     entry.reconnecting = false;
     entry.previous = next;
@@ -432,6 +495,11 @@ export function startThreadNotifications(
   const pruneRemovedEnvironments = () => {
     const activeIds = new Set(registry.get(environmentSummaries.environmentIdsAtom));
     closeToasts((key) => !activeIds.has(parseThreadKey(key).environmentId));
+    pruneThreadDings((scopedKey) => {
+      const separator = scopedKey.indexOf(":");
+      const envId = (separator === -1 ? scopedKey : scopedKey.slice(0, separator)) as EnvironmentId;
+      return !activeIds.has(envId);
+    });
     const count = pending.size;
     for (const [tag, entry] of pending) {
       if (activeIds.has(entry.environmentId)) continue;
@@ -504,5 +572,6 @@ export function startThreadNotifications(
     watched.clear();
     stopModeListeners();
     closeToasts(() => true);
+    clearAllThreadDings();
   };
 }

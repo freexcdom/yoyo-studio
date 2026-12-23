@@ -50,6 +50,8 @@ import {
   readThreadShell,
   readThreadShells,
 } from "../state/entities";
+import { clearOptimisticCompletedRead } from "../components/island/agentIslandLogic";
+import { clearThreadDing } from "../state/threadDingStore";
 import { useUiStateStore } from "../uiStateStore";
 import { useDiffPanelStore } from "../diffPanelStore";
 import { usePreviewMiniPlayerStore } from "../previewMiniPlayerStore";
@@ -233,6 +235,7 @@ function useMarkThreadUnread() {
   });
   const markThreadUnreadLocal = useUiStateStore((state) => state.markThreadUnread);
   return (target: ScopedThreadRef) => {
+    clearOptimisticCompletedRead(scopedThreadKey(target));
     if (readEnvironmentServerConfigLoaded(target.environmentId)) {
       void markThreadUnreadMutation({
         environmentId: target.environmentId,
@@ -249,6 +252,7 @@ export function useAcknowledgeThreadWoke() {
   const visitThreadMutation = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
   const markThreadVisited = useUiStateStore((state) => state.markThreadVisited);
   return (target: ScopedThreadRef, wokeAt: string) => {
+    clearThreadDing(scopedThreadKey(target));
     if (readEnvironmentServerConfigLoaded(target.environmentId)) {
       void visitThreadMutation({
         environmentId: target.environmentId,
@@ -268,6 +272,7 @@ function expireThreadUndos(target: ScopedThreadRef, kinds: readonly string[]) {
 }
 
 function clearDeletedThreadPanelState(ref: ScopedThreadRef) {
+  clearThreadDing(scopedThreadKey(ref));
   clearThreadPreviewState(ref);
   useRightPanelStore.getState().removeThread(ref);
   useDiffPanelStore.getState().removeThread(ref);
@@ -438,6 +443,7 @@ export function useThreadActions() {
       return archiveResult;
     }
     expireThreadUndos(threadRef, LIST_PLACEMENT_UNDO_KINDS);
+    clearThreadDing(scopedThreadKey(threadRef));
     const wokeAt = threadWokeAt(thread, { now: new Date().toISOString() });
     if (wokeAt !== null) {
       markThreadVisited(scopedThreadKey(threadRef), wokeAt);
@@ -852,7 +858,6 @@ export function useThreadActions() {
       );
     }
     const resolved = resolveThreadTarget(target);
-    // oxlint-disable-next-line react/purity -- runs in an event handler (oxc#27309)
     const nowIso = new Date().toISOString();
     const wokeAt = resolved ? threadWokeAt(resolved.thread, { now: nowIso }) : null;
     const undoPlan = ThreadUndo.planThreadUndo("settle", resolved?.thread);
@@ -869,6 +874,7 @@ export function useThreadActions() {
       action.finish();
       return result;
     }
+    clearThreadDing(scopedThreadKey(target));
     if (wokeAt !== null) {
       markThreadVisited(scopedThreadKey(target), wokeAt);
     }
@@ -965,7 +971,6 @@ export function useThreadActions() {
       );
     }
     const resolved = resolveThreadTarget(target);
-    // oxlint-disable-next-line react/purity -- runs in an event handler (oxc#27309)
     if (resolved && !canSnooze(resolved.thread, { now: new Date().toISOString() })) {
       return AsyncResult.failure(
         Cause.fail(
@@ -985,6 +990,7 @@ export function useThreadActions() {
       action.finish();
       return result;
     }
+    clearThreadDing(scopedThreadKey(target));
     showThreadUndoNotice({
       action: "Snoozed",
       claim: action,

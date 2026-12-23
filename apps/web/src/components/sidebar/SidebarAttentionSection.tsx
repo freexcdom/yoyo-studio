@@ -3,8 +3,6 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { formatWorkingDurationLabel } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import * as DateTime from "effect/DateTime";
-import { AsyncResult } from "effect/reactivity";
 import { useGT, useMessages } from "gt-react";
 import {
   AlertCircleIcon,
@@ -19,36 +17,25 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useId, useState, useSyncExternalStore } from "react";
 
+import { useMarkThreadRead } from "../../hooks/useMarkThreadRead";
 import { useVisibleSecond } from "../../hooks/useNowSecond";
 import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import {
-  readEnvironmentServerConfigLoaded,
   readEnvironmentShellSequence,
-  refreshEnvironmentShell,
   useProjects,
   useQuietThreadShells,
   useThreadCheckpointSummaries,
   useThreadVisibleTurnItems,
-  watchEnvironmentShellSequenceAtLeast,
 } from "../../state/entities";
 import { formatUnreadBadgeCount } from "../../state/rooms/notifications";
 import { readActiveRoomId, useRoomsBadgeSummary } from "../../state/rooms/useRoomsController";
-import { orchestrationEnvironment } from "../../state/orchestration";
-import { threadEnvironment } from "../../state/threads";
-import { useAtomCommand } from "../../state/use-atom-command";
-import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { useUiStateStore } from "../../uiStateStore";
 import {
-  acknowledgeOptimisticCompletedRead,
-  attachOptimisticCompletedReadCleanup,
-  clearOptimisticCompletedRead,
   deriveAgentIslandSummary,
   getOptimisticCompletedReadsSnapshot,
   reconcileOptimisticCompletedReads,
-  recordOptimisticCompletedRead,
-  startBoundedAuthoritativeReadCheck,
   subscribeOptimisticCompletedReads,
   type AgentIslandCompletedItem,
   type AgentIslandSummary,
@@ -61,7 +48,6 @@ import {
   extractCompletedSummaryPreview,
   extractLatestCompletedAssistantText,
   groupProjectTasks,
-  nextVisitedTimestampForCompletion,
   projectTitlesByKey,
   sortCompletedTasksByPriority,
   summarizeCheckpointChangedFiles,
@@ -429,12 +415,7 @@ export function SidebarAttentionSection() {
     (settings) => settings.muteAgentTriggeredCompletions,
   );
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
-  const markThreadVisited = useUiStateStore((state) => state.markThreadVisited);
-  const visitThreadMutation = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
-  const loadThreadFamily = useAtomQueryRunner(orchestrationEnvironment.threadFamily, {
-    reportFailure: false,
-    refresh: true,
-  });
+  const { markThreadRead, markThreadsRead } = useMarkThreadRead();
   const optimisticReadByKey = useSyncExternalStore(
     subscribeOptimisticCompletedReads,
     getOptimisticCompletedReadsSnapshot,
@@ -469,103 +450,23 @@ export function SidebarAttentionSection() {
   const gt = useGT();
 
   const markItemRead = (item: AgentIslandCompletedItem) => {
-    const visitedAt = nextVisitedTimestampForCompletion(item.completedAt);
-    const operationId = recordOptimisticCompletedRead(item.key, {
-      environmentId: item.threadRef.environmentId,
-      baselineLastVisitedAt: item.serverLastVisitedAt,
+    markThreadRead({
+      key: item.key,
+      threadRef: item.threadRef,
       completedAt: item.completedAt,
-      acknowledgedSequence: null,
+      serverLastVisitedAt: item.serverLastVisitedAt,
     });
-    if (
-      item.serverLastVisitedAt !== undefined &&
-      readEnvironmentServerConfigLoaded(item.threadRef.environmentId)
-    ) {
-      void visitThreadMutation({
-        environmentId: item.threadRef.environmentId,
-        input: { threadId: item.threadRef.threadId, visitedAt },
-      }).then((result) => {
-        if (result._tag === "Failure") {
-          clearOptimisticCompletedRead(item.key, operationId);
-          return;
-        }
-        const envId = item.threadRef.environmentId;
-        const stillWaiting = acknowledgeOptimisticCompletedRead(
-          item.key,
-          operationId,
-          result.value.sequence,
-          readEnvironmentShellSequence(envId),
-        );
-        if (stillWaiting) {
-          const ackSequence = result.value.sequence;
-          const cancelWatch = watchEnvironmentShellSequenceAtLeast(envId, ackSequence, {
-            onReached: () => {
-              clearOptimisticCompletedRead(item.key, operationId);
-            },
-            onTimeout: () => {
-              const cancelRetry = startBoundedAuthoritativeReadCheck({
-                key: item.key,
-                operationId,
-                acknowledgedSequence: ackSequence,
-                completedAt: item.completedAt,
-                fetchAuthoritative: async (signal) => {
-                  const familyResult = await loadThreadFamily(
-                    {
-                      environmentId: envId,
-                      input: { threadId: item.threadRef.threadId },
-                    },
-                    { signal },
-                  );
-                  if (!AsyncResult.isSuccess(familyResult)) return null;
-                  const authoritative = familyResult.value.threads.find(
-                    (candidate) => candidate.id === item.threadRef.threadId,
-                  );
-                  const authoritativeLastVisitedAt =
-                    authoritative?.lastVisitedAt === undefined
-                      ? undefined
-                      : authoritative.lastVisitedAt === null
-                        ? null
-                        : DateTime.formatIso(authoritative.lastVisitedAt);
-                  return {
-                    snapshotSequence: familyResult.value.snapshotSequence,
-                    authoritativeLastVisitedAt,
-                  };
-                },
-                onExhausted: () => {
-                  const currentSequence = readEnvironmentShellSequence(envId);
-                  if (currentSequence !== undefined && currentSequence >= ackSequence) {
-                    clearOptimisticCompletedRead(item.key, operationId);
-                    return;
-                  }
-                  refreshEnvironmentShell(envId);
-                  const cancelResyncWatch = watchEnvironmentShellSequenceAtLeast(
-                    envId,
-                    ackSequence,
-                    {
-                      onReached: () => {
-                        clearOptimisticCompletedRead(item.key, operationId);
-                      },
-                    },
-                  );
-                  attachOptimisticCompletedReadCleanup(item.key, operationId, cancelResyncWatch);
-                },
-              });
-              attachOptimisticCompletedReadCleanup(item.key, operationId, cancelRetry);
-            },
-          });
-          attachOptimisticCompletedReadCleanup(item.key, operationId, cancelWatch);
-        }
-      });
-      return;
-    }
-    if (item.serverLastVisitedAt === undefined) {
-      markThreadVisited(item.key, visitedAt);
-    }
   };
 
   const markAllCompletedRead = () => {
-    for (const item of summary.completedUnreadItems) {
-      markItemRead(item);
-    }
+    markThreadsRead(
+      summary.completedUnreadItems.map((item) => ({
+        key: item.key,
+        threadRef: item.threadRef,
+        completedAt: item.completedAt,
+        serverLastVisitedAt: item.serverLastVisitedAt,
+      })),
+    );
   };
 
   const { attentionItems, runningCount, completedUnreadCount } = summary;

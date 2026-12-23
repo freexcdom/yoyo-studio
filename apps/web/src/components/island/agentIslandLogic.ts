@@ -418,6 +418,18 @@ function isWaiting(thread: AgentIslandThread): boolean {
   return backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []);
 }
 
+/** Pure read-only check safe inside `useSyncExternalStore` snapshots. */
+export function isThreadOptimisticallyRead(
+  key: string,
+  thread: Pick<AgentIslandThread, "lastVisitedAt" | "latestRun">,
+  optimisticReadByKey?: ReadonlyMap<string, OptimisticCompletedRead>,
+  environmentSequenceById?: ReadonlyMap<EnvironmentId, number>,
+): boolean {
+  const optimistic = optimisticReadByKey?.get(key);
+  if (!optimistic) return false;
+  return !isOptimisticReadSuperseded(optimistic, thread, environmentSequenceById);
+}
+
 /** Same rule as the sidebar's unread dot: a finished run newer than the last visit. */
 function hasUnreadCompletion(
   thread: AgentIslandThread,
@@ -660,12 +672,28 @@ export type AgentIslandNextAttentionTarget =
   | { readonly kind: "attention"; readonly item: AgentIslandAttentionItem }
   | { readonly kind: "completed"; readonly item: AgentIslandCompletedItem };
 
-/** Cycles through pending attention items first, falling back to unread completed threads. */
+/** Cycles through pending attention items first, prioritizing the thread that just dinged when unread. */
 export function selectNextAttentionTarget(input: {
   readonly attentionItems: ReadonlyArray<AgentIslandAttentionItem>;
   readonly completedUnreadItems: ReadonlyArray<AgentIslandCompletedItem>;
   readonly currentThreadKey: string | null;
+  readonly lastDingedThreadKey?: string | null;
 }): AgentIslandNextAttentionTarget | null {
+  if (input.lastDingedThreadKey && input.lastDingedThreadKey !== input.currentThreadKey) {
+    const dingedAttention = input.attentionItems.find(
+      (item) => item.key === input.lastDingedThreadKey,
+    );
+    if (dingedAttention) {
+      return { kind: "attention", item: dingedAttention };
+    }
+    const dingedCompleted = input.completedUnreadItems.find(
+      (item) => item.key === input.lastDingedThreadKey,
+    );
+    if (dingedCompleted) {
+      return { kind: "completed", item: dingedCompleted };
+    }
+  }
+
   const selectCyclic = <T extends { readonly key: string }>(items: ReadonlyArray<T>): T | null => {
     if (items.length === 0) return null;
     if (input.currentThreadKey === null) return items[0] ?? null;

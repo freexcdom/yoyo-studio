@@ -6,6 +6,10 @@ import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2Pe
 import { isLatestRunSettled } from "../../session-logic";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import {
+  isThreadOptimisticallyRead,
+  type OptimisticCompletedRead,
+} from "../island/agentIslandLogic";
+import {
   hasUnseenCompletion,
   resolveSidebarRowStatus,
   resolveThreadLastVisitedAt,
@@ -136,6 +140,7 @@ export function deriveProjectRailStatuses(input: {
   readonly scopeGroups: readonly SidebarProjectSnapshot[];
   readonly threads: readonly EnvironmentThreadShell[];
   readonly localLastVisitedAtById: Readonly<Record<string, string>>;
+  readonly optimisticReadByKey?: ReadonlyMap<string, OptimisticCompletedRead>;
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly muteAgentTriggeredCompletions?: boolean;
 }): {
@@ -179,12 +184,17 @@ export function deriveProjectRailStatuses(input: {
       ),
     };
     const rowStatus = resolveSidebarRowStatus(statusInput);
+    const optimisticallyRead = isThreadOptimisticallyRead(
+      threadKey,
+      thread,
+      input.optimisticReadByKey,
+    );
     const isAttention =
       rowStatus === "input" ||
       rowStatus === "approval" ||
       rowStatus === "request" ||
       rowStatus === "limited";
-    const isFailed = rowStatus === "failed";
+    const isFailed = rowStatus === "failed" && !optimisticallyRead;
     const isWorking =
       rowStatus === "working" ||
       rowStatus === "preparing" ||
@@ -192,6 +202,7 @@ export function deriveProjectRailStatuses(input: {
     const isUnread =
       !isWorking &&
       rowStatus === "ready" &&
+      !optimisticallyRead &&
       hasUnseenCompletion(statusInput, {
         muteAgentTriggeredCompletions: input.muteAgentTriggeredCompletions ?? false,
       });

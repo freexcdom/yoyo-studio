@@ -88,6 +88,7 @@ vi.mock(import("../threadNotifications"), async (original) => ({
 }));
 
 import { startThreadNotifications } from "./ThreadNotificationCoordinator";
+import { getThreadDingSnapshot } from "../state/threadDingStore";
 
 let registry: AtomRegistry.AtomRegistry;
 const shellAtom = Atom.family((_id: string) => Atom.make<unknown>(null));
@@ -124,6 +125,7 @@ const thread = {
   latestUserMessageAt: null as string | null,
   latestUserAuthoredMessageAt: undefined as string | null | undefined,
   latestRunAgentTriggered: undefined as boolean | undefined,
+  lastVisitedAt: null as string | null,
 };
 let focused = false;
 let visibility = "visible";
@@ -194,7 +196,7 @@ function toV2ThreadShell(input: typeof thread) {
     archivedAt: input.archivedAt ? DateTime.makeUnsafe(input.archivedAt) : null,
     settledOverride: null,
     settledAt: null,
-    lastVisitedAt: null,
+    lastVisitedAt: input.lastVisitedAt ? DateTime.makeUnsafe(input.lastVisitedAt) : null,
     deletedAt: null,
   };
 }
@@ -575,4 +577,46 @@ it("mutes agent-triggered completions (toast, desktop, sound, badge) while still
   );
   expect(TestNotification.sent.at(-1)?.title).toBe("Thread completed");
   expect(state.sound).toHaveBeenCalled();
+});
+
+it("clears stale dings when a thread is read remotely so lastDingedThreadKey falls back cleanly", async () => {
+  using _timers = fakeTimers({ now: Date.parse("2026-09-13T07:01:00.000Z") });
+  await using app = setup();
+  const threadARunning = {
+    id: "thread-a",
+    lastVisitedAt: "2026-09-13T07:00:00.000Z",
+    latestTurn: { turnId: "turn-a", state: "running", completedAt: null },
+  };
+  const threadADone = {
+    id: "thread-a",
+    lastVisitedAt: "2026-09-13T07:00:00.000Z",
+    latestTurn: { turnId: "turn-a", state: "completed", completedAt: "2026-09-13T07:01:00.000Z" },
+  };
+  const threadBRunning = {
+    id: "thread-b",
+    lastVisitedAt: "2026-09-13T07:00:00.000Z",
+    latestTurn: { turnId: "turn-b", state: "running", completedAt: null },
+  };
+  const threadBDone = {
+    id: "thread-b",
+    lastVisitedAt: "2026-09-13T07:00:00.000Z",
+    latestTurn: { turnId: "turn-b", state: "completed", completedAt: "2026-09-13T07:02:00.000Z" },
+  };
+
+  state.shells.set("one", shell(threadARunning, threadBRunning));
+  app.start();
+
+  state.shells.set("one", shell(threadADone, threadBRunning));
+  expect(getThreadDingSnapshot().lastDingedThreadKey).toBe("one:thread-a");
+
+  vi.advanceTimersByTime(1000);
+  state.shells.set("one", shell(threadADone, threadBDone));
+  expect(getThreadDingSnapshot().lastDingedThreadKey).toBe("one:thread-b");
+
+  // Remote client reads thread-b -> its ding clears and lastDingedThreadKey falls back to thread-a.
+  state.shells.set(
+    "one",
+    shell(threadADone, { ...threadBDone, lastVisitedAt: "2026-09-13T07:03:00.000Z" }),
+  );
+  expect(getThreadDingSnapshot().lastDingedThreadKey).toBe("one:thread-a");
 });

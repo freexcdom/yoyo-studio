@@ -306,6 +306,66 @@ describe("sidebar numbered jumps", () => {
       expect(screen.router!.state.location.pathname).toBe(`/draft/${draftId}`),
     );
   });
+
+  it("navigates via numbered jump shortcuts inside Running filter even when the Working shelf is collapsed", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      sidebarWorkingShelfEnabled: true,
+    });
+    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    const web = project("web");
+    const idleThread = makeThreadFixture({
+      environmentId: web.environmentId,
+      id: ThreadId.make("thread-idle"),
+      projectId: web.id,
+      title: "Idle active thread",
+    });
+    const runningThread = makeThreadFixture({
+      environmentId: web.environmentId,
+      id: ThreadId.make("thread-running"),
+      projectId: web.id,
+      title: "Running shelf thread",
+      runtime: {
+        status: "running",
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+    const idleRef = scopeThreadRef(idleThread.environmentId, idleThread.id);
+    vi.mocked(useProjects).mockReturnValue([web]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([idleThread, runningThread]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef: idleRef });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: null,
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn(),
+      routeDraftId: null,
+      routeThreadRef: idleRef,
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+      { router: "/local/thread-idle" },
+    );
+
+    await userEvent.click(screen.getByTestId("sidebar-filter-running"));
+    await expect.element(screen.getByText("Running shelf thread").first()).toBeVisible();
+
+    await userEvent.keyboard("{Control>}1{/Control}");
+    await vi.waitFor(() =>
+      expect(screen.router!.state.location.pathname).toBe("/local/thread-running"),
+    );
+  });
 });
 
 function threadShell(projectId: ProjectId, index: number): EnvironmentThreadShell {

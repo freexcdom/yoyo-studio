@@ -121,6 +121,7 @@ import {
   useCodexBoostState,
   type CodexBoostControlMode,
 } from "../usage/CodexBoostControls";
+import { clearThreadDing, getThreadDingSnapshot } from "../../state/threadDingStore";
 import { barColor } from "../usage/UsageLimits";
 import "./agentIsland.css";
 import {
@@ -611,6 +612,7 @@ export function AgentIsland({
       attentionItems: summary.attentionItems,
       completedUnreadItems: summary.completedUnreadItems,
       currentThreadKey: routeInfo.currentThreadKey,
+      lastDingedThreadKey: getThreadDingSnapshot().lastDingedThreadKey,
     });
     if (target === null) {
       toastManager.add({
@@ -619,6 +621,7 @@ export function AgentIsland({
       });
       return;
     }
+    clearThreadDing(target.item.key);
     closeIsland();
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);

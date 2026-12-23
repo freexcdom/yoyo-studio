@@ -519,4 +519,112 @@ describe("sidebarProjectRail.logic", () => {
       activeCount: 1,
     });
   });
+
+  it("clears unread badge immediately when optimisticReadByKey marks a completed thread read", () => {
+    const yoyo = makeGroup("yoyo", "Yoyo Studio", true);
+    const unreadThread = makeThread("t-done", "yoyo", {
+      runtime: {
+        status: "completed",
+        activeRunId: null,
+        activityStartedAt: null,
+      } as unknown as EnvironmentThreadShell["runtime"],
+      latestRun: {
+        runId: "run-1",
+        status: "completed",
+        requestedAt: null,
+        startedAt: null,
+        completedAt: "2026-12-23T10:05:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+      lastVisitedAt: "2026-12-23T10:00:00.000Z",
+    });
+
+    const before = deriveProjectRailStatuses({
+      scopeGroups: [yoyo],
+      threads: [unreadThread],
+      localLastVisitedAtById: {},
+      delegatedUnderParent: new Set(),
+    });
+    expect(before.byScopeKey.get(yoyo.projectKey)).toMatchObject({
+      dot: "unread",
+      unreadCount: 1,
+    });
+
+    const after = deriveProjectRailStatuses({
+      scopeGroups: [yoyo],
+      threads: [unreadThread],
+      localLastVisitedAtById: {},
+      optimisticReadByKey: new Map([
+        [
+          `${ENV}:t-done`,
+          {
+            operationId: 1,
+            environmentId: ENV,
+            baselineLastVisitedAt: "2026-12-23T10:00:00.000Z",
+            completedAt: "2026-12-23T10:05:00.000Z",
+            acknowledgedSequence: null,
+          },
+        ],
+      ]),
+      delegatedUnderParent: new Set(),
+    });
+    expect(after.byScopeKey.get(yoyo.projectKey)).toMatchObject({
+      dot: null,
+      unreadCount: 0,
+    });
+
+    // Also clears failed indicators immediately when a failed run is optimistically marked read.
+    const failedThread = makeThread("t-fail", "yoyo", {
+      runtime: {
+        status: "failed",
+        activeRunId: null,
+        activityStartedAt: null,
+      } as unknown as EnvironmentThreadShell["runtime"],
+      latestRun: {
+        runId: "run-fail",
+        status: "failed",
+        requestedAt: null,
+        startedAt: null,
+        completedAt: "2026-12-23T10:06:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+      lastVisitedAt: "2026-12-23T10:00:00.000Z",
+    });
+
+    const beforeFail = deriveProjectRailStatuses({
+      scopeGroups: [yoyo],
+      threads: [failedThread],
+      localLastVisitedAtById: {},
+      delegatedUnderParent: new Set(),
+    });
+    expect(beforeFail.byScopeKey.get(yoyo.projectKey)).toMatchObject({
+      dot: "failed",
+      failedCount: 1,
+      unreadCount: 0,
+    });
+
+    const afterFail = deriveProjectRailStatuses({
+      scopeGroups: [yoyo],
+      threads: [failedThread],
+      localLastVisitedAtById: {},
+      optimisticReadByKey: new Map([
+        [
+          `${ENV}:t-fail`,
+          {
+            operationId: 2,
+            environmentId: ENV,
+            baselineLastVisitedAt: "2026-12-23T10:00:00.000Z",
+            completedAt: "2026-12-23T10:06:00.000Z",
+            acknowledgedSequence: null,
+          },
+        ],
+      ]),
+      delegatedUnderParent: new Set(),
+    });
+    expect(afterFail.byScopeKey.get(yoyo.projectKey)).toMatchObject({
+      dot: null,
+      failedCount: 0,
+      unreadCount: 0,
+    });
+  });
 });
