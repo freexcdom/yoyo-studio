@@ -88,6 +88,10 @@ const WORKTREE_REMOVE_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const REF_SNAPSHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
+// `git worktree add` creates this file of a new worktree and fills it a moment later. Another
+// `git worktree add` that reads it in between stops before it makes anything or runs a hook.
+const STOPPED_AT_UNFINISHED_WORKTREE =
+  /^(?:Preparing worktree [^\r\n]*\r?\n)?fatal: failed to read (?:[^\r\n]*[\\/])?worktrees[\\/][^\\/\r\n]+[\\/]commondir: [^\r\n]*\r?\n?$/;
 const PREPARED_COMMIT_PATCH_MAX_OUTPUT_BYTES = 49_000;
 const RANGE_COMMIT_SUMMARY_MAX_OUTPUT_BYTES = 19_000;
 const RANGE_DIFF_SUMMARY_MAX_OUTPUT_BYTES = 19_000;
@@ -237,6 +241,8 @@ interface ExecuteGitOptions {
   keepLineCallbacksAfterTruncation?: boolean | undefined;
   progress?: GitVcsDriver.ExecuteGitProgress | undefined;
   writesSharedConfig?: boolean | undefined;
+  // Runs once more when it failed and printed only this. For a failure that changed nothing.
+  runsAgainAfter?: RegExp | undefined;
 }
 
 function parseBranchAb(value: string): { ahead: number; behind: number } {
@@ -1285,8 +1291,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     args: readonly string[],
     options: ExecuteGitOptions = {},
-  ): Effect.Effect<GitVcsDriver.ExecuteGitResult, GitCommandError> =>
-    execute({
+  ): Effect.Effect<GitVcsDriver.ExecuteGitResult, GitCommandError> => {
+    const run = execute({
       operation,
       cwd,
       args,
@@ -1303,7 +1309,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : {}),
       ...(options.progress ? { progress: options.progress } : {}),
       ...(options.writesSharedConfig ? { writesSharedConfig: true } : {}),
-    }).pipe(
+    });
+    return run.pipe(
+      Effect.filterOrElse(
+        ({ exitCode, stdout, stderr }) =>
+          exitCode === 0 || options.runsAgainAfter?.test(stdout + stderr) !== true,
+        () => Effect.delay(run, "50 millis"),
+      ),
       Effect.flatMap((result) => {
         if (options.allowNonZeroExit || result.exitCode === 0) {
           return Effect.succeed(result);
@@ -1321,6 +1333,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         );
       }),
     );
+  };
 
   const executeGitWithStableDiagnostics = (
     operation: string,
@@ -6206,6 +6219,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ],
       {
         fallbackErrorDetail: "git worktree add failed",
+        runsAgainAfter: STOPPED_AT_UNFINISHED_WORKTREE,
         // Large checkouts and post-checkout hooks can legitimately run for many
         // minutes; a fixed deadline kills them and leaves an orphaned worktree.
         timeoutMs: null,

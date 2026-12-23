@@ -318,12 +318,15 @@ describe("Claude model catalog", () => {
 
     // First-party ids already are what Claude Code runs, even when an alias points elsewhere.
     const firstParty = withClaudeCodeModelRoutes(BUNDLED_CLAUDE_MODEL_CATALOG, [
-      { value: "default", resolvedModel: "claude-opus-5-5" },
-      { value: "opus", resolvedModel: "claude-opus-5-5" },
+      { value: "default", resolvedModel: "claude-opus-5-6" },
+      { value: "opus", resolvedModel: "claude-opus-5-6" },
+      { value: "sonnet", resolvedModel: "claude-sonnet-5-6" },
       { value: "claude-fable-5-1[1m]", resolvedModel: "claude-fable-5-1[1m]" },
       { value: "haiku", resolvedModel: "claude-haiku-4-5-20251001" },
     ]);
     assert.strictEqual(firstParty, BUNDLED_CLAUDE_MODEL_CATALOG);
+    assert.strictEqual(apiModel(BUNDLED_CLAUDE_MODEL_CATALOG, "opus"), "claude-opus-5-6");
+    assert.strictEqual(apiModel(BUNDLED_CLAUDE_MODEL_CATALOG, "sonnet"), "claude-sonnet-5-6");
   });
 
   it("marks effort options that would run above the cap without changing ids or defaults", () => {

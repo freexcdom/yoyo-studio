@@ -39,7 +39,10 @@ const REFERENCE_MODEL_RATES_PER_MILLION: Readonly<Record<string, SessionModelRat
   o3: { input: 2, cacheRead: 0.5, cacheWrite: 2, output: 8 },
   "o4-mini": { input: 1.1, cacheRead: 0.275, cacheWrite: 1.1, output: 4.4 },
   // Anthropic / Claude
+  "claude-opus-5-6": { input: 15, cacheRead: 1.5, cacheWrite: 18.75, output: 75 },
+  "claude-sonnet-5-6": { input: 3, cacheRead: 0.3, cacheWrite: 3.75, output: 15 },
   "claude-opus-5-5": { input: 15, cacheRead: 1.5, cacheWrite: 18.75, output: 75 },
+  "claude-sonnet-5-5": { input: 3, cacheRead: 0.3, cacheWrite: 3.75, output: 15 },
   "claude-opus-4-6": { input: 15, cacheRead: 1.5, cacheWrite: 18.75, output: 75 },
   "claude-opus-4-5": { input: 15, cacheRead: 1.5, cacheWrite: 18.75, output: 75 },
   "claude-opus-4-1": { input: 15, cacheRead: 1.5, cacheWrite: 18.75, output: 75 },

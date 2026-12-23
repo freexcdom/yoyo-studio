@@ -3893,6 +3893,194 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  // regression: #62394 Codex threads start browser MCP servers only when an agent uses them
+  it.effect(
+    "starts browser MCP servers without a thread id and gives each thread its own start limit",
+    () =>
+      Effect.gen(function* () {
+        const scenario = "browser-mcp-lazy-start";
+        const firstThreadId = ThreadId.make(`thread-${scenario}`);
+        const extraThreadIds = [
+          ThreadId.make("b6b85e5f-d5c3-4f34-94c3-0d77bfc71c33"),
+          ThreadId.make("9c72d4d3-9975-4615-bcaa-035b864fac69"),
+        ] as const;
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("environment-codex-browser-mcp"),
+          threadId: firstThreadId,
+          providerSessionId: `provider-session-${scenario}`,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer secret-codex-token",
+          browserToolsAvailable: true,
+          tools: {
+            servers: [
+              {
+                name: "devtools",
+                transport: {
+                  type: "stdio",
+                  command: "C:\\Program Files\\nodejs\\npx.cmd",
+                  args: ["chrome-devtools-mcp@latest"],
+                  env: [],
+                },
+              },
+              {
+                name: "shared",
+                transport: {
+                  type: "stdio",
+                  command: "node",
+                  args: ["shared.js"],
+                  env: [],
+                },
+              },
+            ],
+            disabledSkills: [],
+            fingerprint: "a",
+          },
+        });
+        const mcpServersConfig = {
+          envprobe: { command: "python3", env: { FOO: "bar" } },
+          playwright: {
+            command: "npx",
+            args: ["-y", "@playwright/mcp@latest"],
+            startup_timeout_sec: 60,
+          },
+          playwrightMs: {
+            command: "bunx",
+            args: ["--bun", "@playwright/mcp"],
+            startup_timeout_sec: 0,
+            startup_timeout_ms: 45_000,
+          },
+          playwrightInvalidTimeout: {
+            command: "npx",
+            args: ["-y", "@playwright/mcp"],
+            startup_timeout_sec: -5,
+            startup_timeout_ms: Number.NaN,
+          },
+          playwrightStringTimeout: {
+            command: "npx",
+            args: ["-y", "@playwright/mcp"],
+            startup_timeout_sec: "60",
+          },
+          gateway: {
+            command: "node",
+            args: ["./gateway.mjs", "--package", "@playwright/mcp@latest"],
+          },
+          wrapped: { command: "npx", args: ["-p", "@playwright/mcp", "gateway"] },
+          shared: { command: "node" },
+          remote: { url: "https://example.com/mcp" },
+        };
+        const requests: Array<{ readonly config: Record<string, unknown> }> = [];
+        const preamble = codexReplayPreamble({
+          nativeThreadId: "browser-mcp-thread-1",
+          nativeTurnId: "unused",
+          prompt: "unused",
+        });
+        const makeExtraThreadEntries = (nativeThreadId: string, configId: number) => [
+          {
+            type: "expect_outbound" as const,
+            label: `config/read:${nativeThreadId}`,
+            frame: {
+              id: configId,
+              method: "config/read",
+              params: { cwd: "/workspace", includeLayers: false },
+            },
+          },
+          {
+            type: "emit_inbound" as const,
+            label: `config/read:${nativeThreadId}`,
+            frame: {
+              id: configId,
+              result: { config: { mcp_servers: mcpServersConfig }, origins: {} },
+            },
+          },
+          ...codexReplayPreamble({
+            nativeThreadId,
+            nativeTurnId: "unused",
+            prompt: "unused",
+          })
+            .slice(3, 5)
+            .map((entry) => withReplayRequestId(entry, configId + 1)),
+        ];
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario,
+            entries: [
+              ...preamble.slice(0, 3),
+              {
+                type: "expect_outbound",
+                label: "config/read",
+                frame: { id: 2, method: "config/read", params: { includeLayers: false } },
+              },
+              {
+                type: "emit_inbound",
+                label: "config/read",
+                frame: {
+                  id: 2,
+                  result: { config: { mcp_servers: mcpServersConfig }, origins: {} },
+                },
+              },
+              ...preamble.slice(3, 5).map((entry) => withReplayRequestId(entry, 3)),
+              ...makeExtraThreadEntries("browser-mcp-thread-2", 4),
+              ...makeExtraThreadEntries("browser-mcp-thread-3", 6),
+            ],
+          }),
+          () => Effect.void,
+          (method, params) =>
+            Effect.sync(() => {
+              if (method === "thread/start") {
+                requests.push(params as { readonly config: Record<string, unknown> });
+              }
+            }),
+        );
+        for (const id of extraThreadIds) {
+          yield* harness.runtime.ensureThread({
+            threadId: id,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+        }
+        const config = requests[0]?.config ?? {};
+        for (const name of ["envprobe", "gateway", "wrapped"]) {
+          assert.equal(config[`mcp_servers.${name}.env.T3CODE_THREAD_ID`], firstThreadId);
+        }
+        assert.notProperty(config, "mcp_servers.playwright.env.T3CODE_THREAD_ID");
+        assert.notProperty(config, "mcp_servers.shared.env.T3CODE_THREAD_ID");
+        assert.notProperty(config, "mcp_servers.remote.env.T3CODE_THREAD_ID");
+        const playwrightLimit = Number(config["mcp_servers.playwright.startup_timeout_sec"]);
+        assert.isTrue(playwrightLimit > 60 && playwrightLimit < 61);
+        const playwrightMsLimit = Number(config["mcp_servers.playwrightMs.startup_timeout_sec"]);
+        assert.isTrue(playwrightMsLimit > 45 && playwrightMsLimit < 46);
+        const playwrightInvalidLimit = Number(
+          config["mcp_servers.playwrightInvalidTimeout.startup_timeout_sec"],
+        );
+        assert.isTrue(playwrightInvalidLimit > 30 && playwrightInvalidLimit < 31);
+        const playwrightStringLimit = Number(
+          config["mcp_servers.playwrightStringTimeout.startup_timeout_sec"],
+        );
+        assert.isTrue(playwrightStringLimit > 30 && playwrightStringLimit < 31);
+        const devtools = config["mcp_servers.devtools"] as {
+          readonly env: Record<string, unknown>;
+          readonly startup_timeout_sec: number;
+        };
+        assert.deepEqual(devtools.env, {});
+        assert.isTrue(devtools.startup_timeout_sec > 30 && devtools.startup_timeout_sec < 31);
+        const limits = requests.map(
+          (request) => request.config["mcp_servers.playwright.startup_timeout_sec"],
+        );
+        assert.equal(new Set(limits).size, 3);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   // regression: #36520 MCP servers can tell a delegate_task child from a user thread
   it.effect("starts delegate_task children with the subagent thread source", () =>
     Effect.gen(function* () {

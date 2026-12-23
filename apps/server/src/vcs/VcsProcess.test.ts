@@ -594,4 +594,22 @@ describe("VcsProcess.run", () => {
       expect(Buffer.concat(chunks).toString()).toBe("x".repeat(131072) + "\0S final\0");
     }).pipe(provideLive),
   );
+
+  it("appends server Git config including fetch.hideRefs=worktrees", () => {
+    expect(
+      VcsProcess.serverGitConfigEnv({ GIT_CONFIG_COUNT: "1", Git_Config_Count: "1" }, "win32"),
+    ).toEqual({
+      GIT_CONFIG_COUNT: "5",
+      Git_Config_Count: "5",
+      GIT_CONFIG_KEY_1: "safe.bareRepository",
+      GIT_CONFIG_VALUE_1: "explicit",
+      GIT_CONFIG_KEY_2: "maintenance.auto",
+      GIT_CONFIG_VALUE_2: "false",
+      GIT_CONFIG_KEY_3: "gc.auto",
+      GIT_CONFIG_VALUE_3: "0",
+      GIT_CONFIG_KEY_4: "fetch.hideRefs",
+      GIT_CONFIG_VALUE_4: "worktrees",
+    });
+    expect(VcsProcess.serverGitConfigEnv({ GIT_CONFIG_COUNT: "x" }, "linux")).toEqual({});
+  });
 });
