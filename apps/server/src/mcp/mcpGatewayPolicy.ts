@@ -4,6 +4,7 @@ import * as Option from "effect/Option";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import type { McpGatewayUpstream } from "./McpGateway.ts";
+import type { StdioServer } from "./StdioMcp.ts";
 import { resolveEnvironmentReferences } from "./mcpEnvironmentReferences.ts";
 import { resolveAgentTools } from "./resolveAgentTools.ts";
 
@@ -34,17 +35,20 @@ export const gatewayStillAllows = Effect.fn("McpGatewayPolicy.gatewayStillAllows
     readonly projectId: ProjectId | null;
     readonly toolOverrides?: ThreadToolOverrides | undefined;
   } | null,
-  upstream: McpGatewayUpstream,
+  upstream: McpGatewayUpstream | StdioServer,
   spawner: Option.Option<ChildProcessSpawner.ChildProcessSpawner["Service"]> = Option.none(),
 ) {
   if (!settings.mcpGatewayEnabled || thread === null) return false;
+  // User-configured Claude servers live in ~/.claude.json (outside T3 settings) and remain
+  // active until the gateway switch is turned off or the Claude session restarts.
+  if ("fromClaude" in upstream && upstream.fromClaude) return true;
   const resolved = resolveAgentTools(settings, thread.projectId, thread.toolOverrides).servers.find(
     (candidate) => candidate.name === upstream.name,
   );
-  if (resolved?.transport.type !== "http") return false;
+  if (!resolved || resolved.transport.type !== upstream.transport.type) return false;
   const expanded = yield* resolveEnvironmentReferences([resolved], spawner);
   const server = expanded.servers[0];
-  if (server?.transport.type !== "http") return false;
+  if (!server || server.transport.type !== upstream.transport.type) return false;
   // The whole effective configuration, secrets included: a rotated or removed header or client
   // secret ends the route just as a new address does, so a route never outlives its credentials.
   return canonical(server.transport) === canonical(upstream.transport);

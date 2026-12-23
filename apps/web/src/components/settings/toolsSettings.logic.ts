@@ -1,10 +1,13 @@
 import {
+  isManagedSettingPath,
   suggestMcpServerName,
   type AgentMcpServer,
   type AgentMcpServerSource,
+  type ManagedPolicySummary,
   type McpGatewayServer,
   type McpServerConfig,
   type McpServerTransport,
+  type ServerSettings,
 } from "@t3tools/contracts";
 import { fileDisplayName } from "@t3tools/shared/path";
 
@@ -212,6 +215,30 @@ export function isAgentMcpServerInT3(
       sameAddress(transport, config.transport) &&
       sameVariables(transport, config.transport),
   );
+}
+
+export function mcpServerStartup(
+  settings: ServerSettings | null,
+  policy: ManagedPolicySummary | undefined,
+  name: string,
+  server: McpServerConfig | AgentMcpServer | undefined,
+): { readonly value: boolean; readonly disabled: boolean } | null {
+  if (!settings?.mcpGatewayEnabled || server?.transport?.type !== "stdio") return null;
+  const agent = "sources" in server;
+  if (
+    agent &&
+    !server.sources.some(
+      (source) => source.driver === "claudeAgent" && source.project === undefined,
+    )
+  ) {
+    return null;
+  }
+  return {
+    value: settings.eagerMcpServers?.includes(name) ?? false,
+    disabled:
+      isManagedSettingPath(policy, "eagerMcpServers") ||
+      (!agent && isManagedSettingPath(policy, `mcpServers.${name}`)),
+  };
 }
 
 export function sortAgentMcpServers(

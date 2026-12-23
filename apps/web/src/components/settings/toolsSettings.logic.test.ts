@@ -1,6 +1,8 @@
 import {
+  DEFAULT_SERVER_SETTINGS,
   ProviderDriverKind,
   type AgentMcpServer,
+  type ManagedPolicySummary,
   type McpGatewayServer,
   type McpServerConfig,
 } from "@t3tools/contracts";
@@ -14,6 +16,7 @@ import {
   groupMcpServers,
   isAgentMcpServerInT3,
   mcpServerNote,
+  mcpServerStartup,
   sortAgentMcpServers,
 } from "./toolsSettings.logic";
 
@@ -135,5 +138,70 @@ describe("toolsSettings.logic", () => {
     expect(formatAgentSourcesDetail(agentServer.sources)).toBe(
       "Cursor · ~/work/app (~/.cursor/mcp.json)\nClaude (~/.claude.json)",
     );
+  });
+
+  it("exposes eager startup toggle only for stdio servers when the MCP gateway is enabled", () => {
+    const stdioConfig: McpServerConfig = {
+      enabled: true,
+      transport: { type: "stdio", command: "files-mcp", args: [], env: [] },
+    };
+    const httpConfig: McpServerConfig = {
+      enabled: true,
+      transport: { type: "http", url: "https://api.example/mcp", headers: [] },
+    };
+    const claudeGlobalAgent: AgentMcpServer = {
+      name: "files",
+      transport: stdioConfig.transport,
+      valuesToEnter: [],
+      dropped: [],
+      sources: [
+        {
+          agent: "Claude",
+          driver: ProviderDriverKind.make("claudeAgent"),
+          file: "~/.claude.json",
+        },
+      ],
+    };
+    const claudeProjectAgent: AgentMcpServer = {
+      ...claudeGlobalAgent,
+      sources: [
+        {
+          agent: "Claude",
+          driver: ProviderDriverKind.make("claudeAgent"),
+          file: "~/.claude.json",
+          project: "~/work/app",
+        },
+      ],
+    };
+    const offSettings = { ...DEFAULT_SERVER_SETTINGS, mcpGatewayEnabled: false };
+    const onSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpGatewayEnabled: true,
+      eagerMcpServers: ["files"],
+    };
+    const lockedPolicy: ManagedPolicySummary = {
+      organization: "Acme",
+      lockedSettings: ["eagerMcpServers"],
+    };
+
+    expect(mcpServerStartup(offSettings, undefined, "files", stdioConfig)).toBeNull();
+    expect(mcpServerStartup(onSettings, undefined, "api", httpConfig)).toBeNull();
+    expect(mcpServerStartup(onSettings, undefined, "files", stdioConfig)).toEqual({
+      value: true,
+      disabled: false,
+    });
+    expect(mcpServerStartup(onSettings, undefined, "other", stdioConfig)).toEqual({
+      value: false,
+      disabled: false,
+    });
+    expect(mcpServerStartup(onSettings, lockedPolicy, "files", stdioConfig)).toEqual({
+      value: true,
+      disabled: true,
+    });
+    expect(mcpServerStartup(onSettings, undefined, "files", claudeGlobalAgent)).toEqual({
+      value: true,
+      disabled: false,
+    });
+    expect(mcpServerStartup(onSettings, undefined, "files", claudeProjectAgent)).toBeNull();
   });
 });

@@ -27,7 +27,8 @@ type ToWorker =
   | { readonly type: "end"; readonly id: number; readonly fd: number }
   | { readonly type: "flow"; readonly id: number; readonly fd: number; readonly paused: boolean }
   | { readonly type: "destroy"; readonly id: number; readonly fd: number }
-  | { readonly type: "kill"; readonly id: number; readonly signal: NodeJS.Signals | number };
+  | { readonly type: "kill"; readonly id: number; readonly signal: NodeJS.Signals | number }
+  | { readonly type: "killTree"; readonly id: number };
 
 interface SerializedError {
   readonly message: string;
@@ -157,6 +158,32 @@ parentPort.on("message", (request) => {
         child.kill(request.signal);
       } catch {}
       return;
+    case "killTree":
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        if (process.platform === "win32" && child.pid !== undefined) {
+          let settled = false;
+          const fallback = () => {
+            if (settled) return;
+            settled = true;
+            try {
+              if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+            } catch {}
+          };
+          const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+          killer.on("error", fallback);
+          killer.on("exit", (code) => {
+            if (code !== 0) fallback();
+            else settled = true;
+          });
+        } else {
+          child.kill("SIGKILL");
+        }
+      } catch {}
+      return;
   }
 });
 `;
@@ -181,6 +208,7 @@ class WorkerChild
   killed = false;
   spawned = false;
   exited = false;
+  readonly killsTree = true;
   readonly #writes = new Map<number, Array<(error?: Error | null) => void>>();
   readonly #finals = new Map<number, (error?: Error | null) => void>();
   readonly #paused = new Set<number>();
@@ -269,6 +297,14 @@ class WorkerChild
     if (this.exited) return false;
     this.killed = true;
     this.worker.post({ type: "kill", id: this.id, signal });
+    return true;
+  }
+
+  /** Kills this child and its Windows process tree only if still live in the owning worker. */
+  killTree(): boolean {
+    if (this.exited) return false;
+    this.killed = true;
+    this.worker.post({ type: "killTree", id: this.id });
     return true;
   }
 

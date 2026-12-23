@@ -1348,4 +1348,20 @@ describe("codexBoostMode patch normalization", () => {
       review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "max" },
     });
   });
+
+  it("toggles eagerMcpServers membership cleanly via setMcpServerEager", () => {
+    const added = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      setMcpServerEager: { name: "files", eager: true },
+    });
+    expect(added.eagerMcpServers).toEqual(["files"]);
+    // Re-adding is a no-op without duplicating.
+    const dup = applyServerSettingsPatch(added, {
+      setMcpServerEager: { name: "files", eager: true },
+    });
+    expect(dup.eagerMcpServers).toEqual(["files"]);
+    const removed = applyServerSettingsPatch(dup, {
+      setMcpServerEager: { name: "files", eager: false },
+    });
+    expect(removed.eagerMcpServers).toEqual([]);
+  });
 });

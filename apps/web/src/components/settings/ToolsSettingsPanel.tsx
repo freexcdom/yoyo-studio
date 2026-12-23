@@ -39,6 +39,7 @@ import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Spinner } from "../ui/spinner";
+import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import { useMcpServerDialog } from "./McpServerDialog";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
@@ -52,6 +53,7 @@ import {
   groupMcpServers,
   isAgentMcpServerInT3,
   mcpServerNote,
+  mcpServerStartup,
   sortAgentMcpServers,
   type McpServerGroup,
   type McpServerNote,
@@ -165,6 +167,40 @@ function ToolsSections({ environmentId }: { readonly environmentId: EnvironmentI
       ) : null}
       {servers.dialog}
     </SettingsPageContainer>
+  );
+}
+
+function ServerStartup({
+  server,
+  environmentId,
+  name,
+  disabled,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly name: string;
+  readonly disabled: boolean;
+  readonly server: McpServerConfig | AgentMcpServer | undefined;
+}) {
+  const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
+  const update = useAtomCommand(serverEnvironment.updateSettings);
+  const policy = useManagedPolicy(environmentId);
+  const startup = mcpServerStartup(settings, policy, name, server);
+  if (!startup) return null;
+  return (
+    <label className="mt-1 flex w-fit items-center gap-2 text-xs text-muted-foreground">
+      <Switch
+        size="sm"
+        disabled={disabled || startup.disabled}
+        checked={startup.value}
+        onCheckedChange={(eager) =>
+          void update({
+            environmentId,
+            input: { patch: { setMcpServerEager: { name, eager } } },
+          })
+        }
+      />
+      <T>Start with every Claude session</T>
+    </label>
   );
 }
 
@@ -589,6 +625,14 @@ function McpGatewayServerRow({
           )}
         >
           <ServerAddressText summary={server.summary} />
+          {canManage ? (
+            <ServerStartup
+              server={config}
+              environmentId={environmentId}
+              name={server.name}
+              disabled={!canEdit || lockedReason !== undefined}
+            />
+          ) : null}
         </div>
 
         {note === null ? null : (
@@ -715,7 +759,7 @@ function mcpServerNoteCopy(
     case "local":
       return {
         label: gt("Local", { $context: "MCP server runs locally as a command" }),
-        detail: gt("Runs on this machine; agents start it themselves."),
+        detail: gt("Runs on this machine."),
       };
     case "insecure":
       return {
@@ -951,6 +995,14 @@ function AgentMcpServerRows({
                   <span className="block truncate text-xs leading-5 text-muted-foreground">
                     <T>SSE transport</T>
                   </span>
+                ) : null}
+                {!added ? (
+                  <ServerStartup
+                    server={server}
+                    environmentId={environmentId}
+                    name={server.name}
+                    disabled={!canAdd}
+                  />
                 ) : null}
               </div>
 

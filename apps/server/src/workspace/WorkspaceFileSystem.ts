@@ -631,7 +631,7 @@ export const make = Effect.gen(function* () {
       const accepted = [...input.ifRevisions, fileContentRevision(input.contents)];
       const expected = yield* readTarget(
         { ...input, allowMissing: true },
-        { ...target, outsideRoot: false },
+        target,
         SAVE_COMPARE_MAX_BYTES,
       ).pipe(
         Effect.map(

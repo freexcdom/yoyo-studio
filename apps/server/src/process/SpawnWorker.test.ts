@@ -201,4 +201,50 @@ describe("SpawnWorker", () => {
       expect(yield* Effect.promise(() => exited)).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
+
+  it.live("killTree ends a live WorkerChild and its descendant process", () =>
+    Effect.gen(function* () {
+      const child = SpawnWorker.spawnPiped(
+        process.execPath,
+        [
+          "-e",
+          `const { spawn } = require("node:child_process");
+           const grand = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore" });
+           process.stdout.write(String(grand.pid) + "\\n");
+           setInterval(() => {}, 60000);`,
+        ],
+        { windowsHide: true },
+      );
+      const grandPid = yield* Effect.promise(
+        () =>
+          new Promise<number>((resolve, reject) => {
+            let buf = "";
+            child.once("error", reject);
+            child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+              buf += chunk;
+              const nl = buf.indexOf("\n");
+              if (nl !== -1) resolve(Number(buf.slice(0, nl).trim()));
+            });
+          }),
+      );
+      expect(Number.isInteger(grandPid) && grandPid > 0).toBe(true);
+      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      expect(child.killTree()).toBe(true);
+      yield* Effect.promise(() => exited).pipe(Effect.timeout("5 seconds"));
+      expect(child.exited).toBe(true);
+      // On Windows, taskkill /T /F kills the grandchild tree too.
+      if ((yield* HostProcess.Platform) === "win32") {
+        const alive = yield* Effect.try({
+          try: () => process.kill(grandPid, 0),
+          catch: () => "dead" as const,
+        }).pipe(Effect.isSuccess);
+        expect(alive).toBe(false);
+      } else {
+        yield* Effect.try({
+          try: () => process.kill(grandPid, "SIGKILL"),
+          catch: () => "dead" as const,
+        }).pipe(Effect.ignore);
+      }
+    }),
+  );
 });
