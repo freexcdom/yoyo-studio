@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 const sameThreadShell = Schema.toEquivalence(OrchestrationV2ThreadShell);
@@ -111,9 +112,38 @@ export function mergeShellSnapshotProjects(
       }
       return project;
     });
-    return projects.every((project, index) => project === previous.projects[index])
+    let nextThreads = previous.threads;
+    if (next.threads.length > 0) {
+      const stalledByThreadId = new Map(
+        next.threads.map((thread) => [thread.id, thread.stalledSince] as const),
+      );
+      let threadsChanged = false;
+      const updatedThreads = previous.threads.map((thread) => {
+        if (!stalledByThreadId.has(thread.id)) return thread;
+        const nextStalledSince = stalledByThreadId.get(thread.id);
+        const prevMs =
+          thread.stalledSince == null ? null : DateTime.toEpochMillis(thread.stalledSince);
+        const nextMs = nextStalledSince == null ? null : DateTime.toEpochMillis(nextStalledSince);
+        if (prevMs === nextMs) return thread;
+        threadsChanged = true;
+        if (nextStalledSince == null) {
+          const { stalledSince: _, ...rest } = thread;
+          return rest;
+        }
+        return { ...thread, stalledSince: nextStalledSince };
+      });
+      if (threadsChanged) nextThreads = updatedThreads;
+    }
+    const projectsUnchanged = projects.every(
+      (project, index) => project === previous.projects[index],
+    );
+    return projectsUnchanged && nextThreads === previous.threads
       ? previous
-      : { ...previous, projects };
+      : {
+          ...previous,
+          projects: projectsUnchanged ? previous.projects : projects,
+          threads: nextThreads,
+        };
   }
 
   const previousById = new Map(previous.projects.map((project) => [project.id, project] as const));

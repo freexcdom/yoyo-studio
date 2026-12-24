@@ -13,6 +13,7 @@ import {
   isProviderNativeSubagentThread,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 
@@ -33,6 +34,7 @@ const EMPTY_THREADS: ReadonlyArray<OrchestrationV2ThreadShell> = Object.freeze([
 const EMPTY_SCOPED_THREAD_REFS: ReadonlyArray<ScopedThreadRef> = Object.freeze([]);
 const EMPTY_THREAD_INDEX: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell> = new Map();
 const EMPTY_SUBAGENT_REQUESTS: ReadonlyMap<ThreadId, never> = new Map<ThreadId, never>();
+const EMPTY_STALLED_SUBAGENTS: ReadonlyMap<ThreadId, string> = new Map();
 const EMPTY_SIDE_CHATS_BY_PARENT: ReadonlyMap<
   ThreadId,
   ReadonlyArray<OrchestrationV2ThreadShell>
@@ -202,6 +204,62 @@ const sameRequests = (
   left.size === right.size &&
   [...right].every(([threadId, request]) => left.get(threadId) === request);
 
+function subagentStalledSince(thread: OrchestrationV2ThreadShell): string | null {
+  if (
+    thread.stalledSince == null ||
+    thread.archivedAt !== null ||
+    thread.deletedAt !== null ||
+    (thread.lineage.relationshipToParent !== "subagent" && thread.delegatedFrom === undefined) ||
+    !isChildRunLive(thread)
+  ) {
+    return null;
+  }
+  return DateTime.formatIso(thread.stalledSince);
+}
+
+function earlierIso(left: string | undefined, right: string): string {
+  if (left === undefined) return right;
+  return Date.parse(right) < Date.parse(left) ? right : left;
+}
+
+/** Rolls up the earliest live stalled subagent timestamp to each ancestor thread. */
+function stalledSubagentSinceByThread(
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+  delegated: ReadonlyArray<{
+    readonly parentThreadId: ThreadId;
+    readonly stalledSince: string;
+  }> = [],
+): ReadonlyMap<ThreadId, string> {
+  const stalled = new Map<ThreadId, string>();
+  let byId: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell> | undefined;
+  const flag = (firstParentId: ThreadId | null, since: string, seen: Set<ThreadId>) => {
+    byId ??= new Map(threads.map((thread) => [thread.id, thread] as const));
+    let parentId = firstParentId;
+    while (parentId !== null && !seen.has(parentId)) {
+      seen.add(parentId);
+      stalled.set(parentId, earlierIso(stalled.get(parentId), since));
+      const parent = byId.get(parentId);
+      parentId =
+        parent?.lineage.relationshipToParent === "subagent" || parent?.lineage.sideChat === true
+          ? parent.lineage.parentThreadId
+          : null;
+    }
+  };
+  for (const child of threads) {
+    if (child.lineage.relationshipToParent !== "subagent") continue;
+    const since = subagentStalledSince(child);
+    if (since !== null) flag(child.lineage.parentThreadId, since, new Set([child.id]));
+  }
+  for (const task of delegated) flag(task.parentThreadId, task.stalledSince, new Set());
+  return stalled.size === 0 ? EMPTY_STALLED_SUBAGENTS : stalled;
+}
+
+const sameStalledSubagents = (
+  left: ReadonlyMap<ThreadId, string>,
+  right: ReadonlyMap<ThreadId, string>,
+) =>
+  left.size === right.size && [...right].every(([threadId, since]) => left.get(threadId) === since);
+
 export function childThreadInputsTitle(
   children: ReadonlyArray<Pick<EnvironmentThreadShell, "hasPendingApprovals" | "lineage">>,
   resolve: MFunctionType = mFallback,
@@ -242,6 +300,7 @@ function sameApartFromStreaming(
   if (
     previous.environmentId !== next.environmentId ||
     previous.pendingSubagentRequest !== next.pendingSubagentRequest ||
+    previous.stalledSubagentSince !== next.stalledSubagentSince ||
     !threadRuntimeIsActive(next.runtime)
   ) {
     return false;
@@ -284,6 +343,7 @@ export function createEnvironmentThreadShellAtoms(input: {
     environmentId: EnvironmentId,
     thread: OrchestrationV2ThreadShell,
     subagentRequests: ReadonlyMap<ThreadId, PendingSubagentRequest>,
+    stalledSubagents: ReadonlyMap<ThreadId, string>,
   ) => {
     let byEnvironment = scopedThreads.get(thread);
     if (byEnvironment === undefined) {
@@ -291,10 +351,14 @@ export function createEnvironmentThreadShellAtoms(input: {
       scopedThreads.set(thread, byEnvironment);
     }
     const request = subagentRequests.get(thread.id) ?? null;
-    const key = request === null ? environmentId : `${environmentId}:${request}`;
+    const stalledSince = stalledSubagents.get(thread.id) ?? null;
+    const key =
+      request === null && stalledSince === null
+        ? environmentId
+        : `${environmentId}:${request ?? ""}:${stalledSince ?? ""}`;
     let value = byEnvironment.get(key);
     if (value === undefined) {
-      value = presentThreadShell(environmentId, thread, request);
+      value = presentThreadShell(environmentId, thread, request, stalledSince);
       byEnvironment.set(key, value);
     }
     return value;
@@ -412,6 +476,74 @@ export function createEnvironmentThreadShellAtoms(input: {
     }).pipe(Atom.withLabel(`environment-pending-subagent-requests:${environmentId}`));
   });
 
+  const localStalledSubagentsAtom = Atom.family((environmentId: EnvironmentId) => {
+    let previous: ReadonlyMap<ThreadId, string> = EMPTY_STALLED_SUBAGENTS;
+    return Atom.make((get) => {
+      const next = stalledSubagentSinceByThread(get(environmentThreadsAtom(environmentId)));
+      if (sameStalledSubagents(previous, next)) return previous;
+      previous = next;
+      return next;
+    }).pipe(Atom.withLabel(`environment-local-stalled-subagents:${environmentId}`));
+  });
+
+  const delegatedStalledSubagentsAtom = Atom.make((get) => {
+    const tasksByDelegator = new Map<
+      EnvironmentId,
+      Array<{
+        readonly runsIn: EnvironmentId;
+        readonly thread: OrchestrationV2ThreadShell;
+        readonly parentThreadId: ThreadId;
+      }>
+    >();
+    for (const runsIn of enabledEnvironmentIds(get(input.catalogValueAtom))) {
+      for (const thread of get(environmentThreadsAtom(runsIn))) {
+        const from = thread.delegatedFrom;
+        if (from === undefined || from.environmentId === runsIn) continue;
+        const task = { runsIn, thread, parentThreadId: from.threadId };
+        const tasks = tasksByDelegator.get(from.environmentId);
+        if (tasks === undefined) tasksByDelegator.set(from.environmentId, [task]);
+        else tasks.push(task);
+      }
+    }
+    let flags = new Map<EnvironmentId, ReadonlyMap<ThreadId, string>>();
+    const stalledOf = (environmentId: EnvironmentId) =>
+      flags.get(environmentId) ?? get(localStalledSubagentsAtom(environmentId));
+    for (let changed = tasksByDelegator.size > 0; changed;) {
+      changed = false;
+      const next = new Map(flags);
+      for (const [environmentId, tasks] of tasksByDelegator) {
+        const delegated = tasks.flatMap(({ runsIn, thread, parentThreadId }) => {
+          const own = subagentStalledSince(thread);
+          const nested = stalledOf(runsIn).get(thread.id) ?? null;
+          const since = own === null ? nested : nested === null ? own : earlierIso(own, nested);
+          return since === null ? [] : [{ parentThreadId, stalledSince: since }];
+        });
+        if (delegated.length === 0) continue;
+        const stalled = stalledSubagentSinceByThread(
+          get(environmentThreadsAtom(environmentId)),
+          delegated,
+        );
+        if (sameStalledSubagents(stalledOf(environmentId), stalled)) continue;
+        next.set(environmentId, stalled);
+        changed = true;
+      }
+      flags = next;
+    }
+    return flags;
+  }).pipe(Atom.withLabel("environment-delegated-stalled-subagents"));
+
+  const stalledSubagentsAtom = Atom.family((environmentId: EnvironmentId) => {
+    let previous: ReadonlyMap<ThreadId, string> = EMPTY_STALLED_SUBAGENTS;
+    return Atom.make((get) => {
+      const next =
+        get(delegatedStalledSubagentsAtom).get(environmentId) ??
+        get(localStalledSubagentsAtom(environmentId));
+      if (sameStalledSubagents(previous, next)) return previous;
+      previous = next;
+      return next;
+    }).pipe(Atom.withLabel(`environment-stalled-subagents:${environmentId}`));
+  });
+
   const environmentThreadRefsAtom = Atom.family((environmentId: EnvironmentId) => {
     let previous: ReadonlyArray<ScopedThreadRef> = [];
     return Atom.make((get) => {
@@ -480,6 +612,7 @@ export function createEnvironmentThreadShellAtoms(input: {
             ref.environmentId,
             source,
             get(pendingSubagentRequestsAtom(ref.environmentId)),
+            get(stalledSubagentsAtom(ref.environmentId)),
           );
     }).pipe(Atom.withLabel(`environment-thread-shell:${key}`));
   });
@@ -553,7 +686,12 @@ export function createEnvironmentThreadShellAtoms(input: {
           pending.push(childKey);
           if (asksParent(thread)) {
             next.push(
-              scopedThread(environmentId, thread, get(pendingSubagentRequestsAtom(environmentId))),
+              scopedThread(
+                environmentId,
+                thread,
+                get(pendingSubagentRequestsAtom(environmentId)),
+                get(stalledSubagentsAtom(environmentId)),
+              ),
             );
           }
         }
@@ -589,8 +727,9 @@ export function createEnvironmentThreadShellAtoms(input: {
         return previous;
       }
       const subagentRequests = get(pendingSubagentRequestsAtom(ref.environmentId));
+      const stalledSubagents = get(stalledSubagentsAtom(ref.environmentId));
       const next = sideChats.map((thread) =>
-        scopedThread(ref.environmentId, thread, subagentRequests),
+        scopedThread(ref.environmentId, thread, subagentRequests, stalledSubagents),
       );
       if (
         previous.length === next.length &&
@@ -624,6 +763,7 @@ export function createEnvironmentThreadShellAtoms(input: {
         if (refs.length === 0) continue;
         const threads = get(environmentThreadIndexAtom(projectRef.environmentId));
         const subagentRequests = get(pendingSubagentRequestsAtom(projectRef.environmentId));
+        const stalledSubagents = get(stalledSubagentsAtom(projectRef.environmentId));
         for (const ref of refs) {
           const key = threadKey(ref);
           if (seen.has(key)) {
@@ -632,7 +772,7 @@ export function createEnvironmentThreadShellAtoms(input: {
           seen.add(key);
           const thread = threads.get(ref.threadId);
           if (thread !== undefined) {
-            next.push(scopedThread(ref.environmentId, thread, subagentRequests));
+            next.push(scopedThread(ref.environmentId, thread, subagentRequests, stalledSubagents));
           }
         }
       }
@@ -662,8 +802,9 @@ export function createEnvironmentThreadShellAtoms(input: {
     const next: EnvironmentThreadShell[] = [];
     for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
       const subagentRequests = get(pendingSubagentRequestsAtom(environmentId));
+      const stalledSubagents = get(stalledSubagentsAtom(environmentId));
       for (const thread of get(environmentThreadsAtom(environmentId))) {
-        next.push(scopedThread(environmentId, thread, subagentRequests));
+        next.push(scopedThread(environmentId, thread, subagentRequests, stalledSubagents));
       }
     }
     if (arrayElementsEqual(previousThreadShells, next)) {
@@ -777,6 +918,7 @@ export function createEnvironmentThreadShellAtoms(input: {
     const hidden = get(hiddenThreadKeysAtom);
     for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
       const subagentRequests = get(pendingSubagentRequestsAtom(environmentId));
+      const stalledSubagents = get(stalledSubagentsAtom(environmentId));
       for (const thread of get(environmentThreadsAtom(environmentId))) {
         if (
           thread.archivedAt !== null ||
@@ -785,7 +927,7 @@ export function createEnvironmentThreadShellAtoms(input: {
         ) {
           continue;
         }
-        next.push(scopedThread(environmentId, thread, subagentRequests));
+        next.push(scopedThread(environmentId, thread, subagentRequests, stalledSubagents));
       }
     }
     if (arrayElementsEqual(previousNavigationShells, next)) return previousNavigationShells;

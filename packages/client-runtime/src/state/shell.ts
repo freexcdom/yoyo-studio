@@ -198,9 +198,19 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     ),
   );
   const cachedOrigin = Option.isSome(cached) ? cached.value.origin : undefined;
-  const cachedSnapshot = Option.map(cached, ({ origin: _origin, ...rows }) =>
-    withoutDeferredPullRequests(rows),
-  );
+  const cachedSnapshot = Option.map(cached, ({ origin: _origin, ...rows }) => {
+    const cleaned = withoutDeferredPullRequests(rows);
+    const hasStalled = cleaned.threads.some((thread) => thread.stalledSince !== undefined);
+    if (!hasStalled) return cleaned;
+    return {
+      ...cleaned,
+      threads: cleaned.threads.map((thread) => {
+        if (thread.stalledSince === undefined) return thread;
+        const { stalledSince: _, ...rest } = thread;
+        return rest;
+      }),
+    };
+  });
   const state = yield* SubscriptionRef.make<EnvironmentShellState>({
     ...EMPTY_SHELL_STATE,
     snapshot: cachedSnapshot,
@@ -325,10 +335,12 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     let next = initial;
     let receivedAuthoritativeSnapshot = false;
     let snapshotRequired = false;
+    let persistableSnapshotChange = false;
     let deltas: Array<ShellStreamEvent> = [];
     const receivedAtMs = yield* Clock.currentTimeMillis;
     const flushDeltas = () => {
       if (deltas.length > 0 && Option.isSome(next.snapshot)) {
+        persistableSnapshotChange = true;
         let sequence = next.snapshot.value.snapshotSequence;
         let removedAt: Map<ThreadId, number> | undefined;
         for (const delta of deltas) {
@@ -391,6 +403,8 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         continue;
       }
       const authoritative = item.resolvedRepositoryIdentityRoots === undefined;
+      const isEphemeralStallOnlyRefresh =
+        !authoritative && item.snapshot.projects.length === 0 && item.snapshot.threads.length > 0;
       const nextSnapshot = mergeShellSnapshotProjects(
         Option.getOrNull(next.snapshot),
         item.snapshot,
@@ -399,6 +413,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           : { resolvedRepositoryIdentityRoots: item.resolvedRepositoryIdentityRoots },
       );
       if (authoritative) receivedAuthoritativeSnapshot = true;
+      if (!isEphemeralStallOnlyRefresh && nextSnapshot !== Option.getOrNull(next.snapshot)) {
+        persistableSnapshotChange = true;
+      }
       next = {
         snapshot: Option.some(nextSnapshot),
         status:
@@ -435,7 +452,11 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       );
     }
     yield* SubscriptionRef.set(state, next);
-    if (next.snapshot !== initial.snapshot && Option.isSome(next.snapshot)) {
+    if (
+      persistableSnapshotChange &&
+      next.snapshot !== initial.snapshot &&
+      Option.isSome(next.snapshot)
+    ) {
       yield* Queue.offer(persistence, next.snapshot.value);
     }
   });

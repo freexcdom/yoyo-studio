@@ -40,6 +40,7 @@ import type { TimestampFormat } from "@t3tools/contracts/settings";
 import {
   AlarmClockIcon,
   AlarmClockOffIcon,
+  AlertTriangleIcon,
   ArrowRightLeftIcon,
   BotIcon,
   CheckCheckIcon,
@@ -646,6 +647,7 @@ const dropVerbBadge: Record<SidebarDropVerb, ReactNode> = {
 const TOP_STATUS_ICONS = {
   working: CircleDashedIcon,
   waiting: CircleDotDashedIcon,
+  stalled: AlertTriangleIcon,
   input: MessageCircleQuestionIcon,
   request: UserRoundIcon,
   approval: ShieldQuestionIcon,
@@ -677,8 +679,25 @@ export function resolveSidebarThreadStatus(
     wokeAtDate !== null &&
     (lastVisitedDate === null || lastVisitedDate < wokeAtDate) &&
     thread.settledOverride !== "settled";
-  const topStatus =
-    status === "preparing" || status === "working"
+  const ownStalledSince =
+    status === "preparing" || status === "working" ? (thread.runtime?.stalledSince ?? null) : null;
+  const subagentStalledSince =
+    thread.settledOverride !== "settled" &&
+    (status === "preparing" || status === "working" || status === "waiting" || status === "ready")
+      ? (thread.stalledSubagentSince ?? null)
+      : null;
+  const stalledSince = ownStalledSince ?? subagentStalledSince;
+  const isStalled = stalledSince !== null;
+  const isSubagentStalled = ownStalledSince === null && subagentStalledSince !== null;
+  const topStatus = isStalled
+    ? {
+        label: isSubagentStalled
+          ? gt("Subagent stalled", { $context: "thread status: subagent silent past threshold" })
+          : gt("Stalled", { $context: "thread status: active run silent past threshold" }),
+        icon: "stalled" as const,
+        className: "text-warning-foreground",
+      }
+    : status === "preparing" || status === "working"
       ? {
           label:
             status === "preparing"
@@ -738,21 +757,30 @@ export function resolveSidebarThreadStatus(
                           className: "text-success-foreground",
                         }
                       : null;
-  return { isUnread, status, isWoke, topStatus };
+  return { isUnread, status, isWoke, isStalled, stalledSince, topStatus };
 }
 
 export function ThreadTopStatusLabel(props: {
   topStatus: NonNullable<ReturnType<typeof resolveSidebarThreadStatus>["topStatus"]>;
   status: ReturnType<typeof resolveSidebarRowStatus>;
-  thread: Pick<SidebarThreadSummary, "environmentId" | "latestRun" | "runtime">;
+  thread: Pick<
+    SidebarThreadSummary,
+    "environmentId" | "latestRun" | "runtime" | "stalledSubagentSince"
+  >;
 }) {
   const { topStatus, status, thread } = props;
+  const stalledSince =
+    topStatus.icon === "stalled"
+      ? (thread.runtime?.stalledSince ?? thread.stalledSubagentSince ?? null)
+      : null;
   const durationStart =
-    status === "preparing" || status === "working"
-      ? resolveWorkingStartedAt(thread)
-      : status === "waiting"
-        ? (thread.latestRun?.completedAt ?? null)
-        : null;
+    stalledSince !== null
+      ? stalledSince
+      : status === "preparing" || status === "working"
+        ? resolveWorkingStartedAt(thread)
+        : status === "waiting"
+          ? (thread.latestRun?.completedAt ?? null)
+          : null;
   return (
     <span className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}>
       <TopStatusIcon icon={topStatus.icon} className="size-4" />
@@ -1018,7 +1046,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     isOptimisticallyRead && resolvedStatus.status === "failed"
       ? ("ready" as const)
       : resolvedStatus.status;
-  const { isWoke } = resolvedStatus;
+  const { isWoke, isStalled, stalledSince } = resolvedStatus;
   const isUnreadCompletion = isUnread && status === "ready";
   const isUnreadFailed = isUnread && status === "failed";
   const dingedAt = useThreadDingedAt(threadKey);
@@ -1048,13 +1076,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             className: "text-success-foreground",
           }
         : resolvedStatus.topStatus;
-  const shouldRecede = shouldRecedeSidebarThread({
-    status,
-    isUnread,
-    isWoke,
-    isActive: props.isActive,
-    isSelected,
-  });
+  const shouldRecede =
+    !isStalled &&
+    shouldRecedeSidebarThread({
+      status,
+      isUnread,
+      isWoke,
+      isActive: props.isActive,
+      isSelected,
+    });
   const isWokeStatus = topStatus?.icon === "woke";
   const canQuickMarkRead =
     isUnread &&
@@ -1256,17 +1286,19 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         ? "bg-sidebar-row-selected text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
         : hasUnsentDraft
           ? cn(draftSurfaceClassName, "text-sidebar-foreground")
-          : isRecentlyDingedFailed
-            ? "bg-destructive/10 text-sidebar-foreground ring-1 ring-inset ring-destructive/35 hover:bg-destructive/15"
-            : isUnreadFailed
-              ? "bg-destructive/8 text-sidebar-foreground ring-1 ring-inset ring-destructive/25 hover:bg-destructive/12"
-              : isRecentlyDingedCompletion
-                ? "bg-success/10 text-sidebar-foreground ring-1 ring-inset ring-success/35 hover:bg-success/15"
-                : isUnreadCompletion
-                  ? "bg-primary/8 text-sidebar-foreground ring-1 ring-inset ring-primary/25 hover:bg-primary/12"
-                  : shouldRecede
-                    ? "text-sidebar-muted-foreground/70 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
-                    : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover",
+          : isStalled
+            ? "bg-warning/10 text-sidebar-foreground ring-1 ring-inset ring-warning/35 hover:bg-warning/15"
+            : isRecentlyDingedFailed
+              ? "bg-destructive/10 text-sidebar-foreground ring-1 ring-inset ring-destructive/35 hover:bg-destructive/15"
+              : isUnreadFailed
+                ? "bg-destructive/8 text-sidebar-foreground ring-1 ring-inset ring-destructive/25 hover:bg-destructive/12"
+                : isRecentlyDingedCompletion
+                  ? "bg-success/10 text-sidebar-foreground ring-1 ring-inset ring-success/35 hover:bg-success/15"
+                  : isUnreadCompletion
+                    ? "bg-primary/8 text-sidebar-foreground ring-1 ring-inset ring-primary/25 hover:bg-primary/12"
+                    : shouldRecede
+                      ? "text-sidebar-muted-foreground/70 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+                      : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover",
     shouldRecede &&
       (status === "preparing" || status === "working") &&
       "opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
@@ -1712,7 +1744,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             BackgroundThreadAnnouncer and the open thread's
             timeline speak status changes instead. */}
         {topStatus.label}
-        {status === "preparing" || status === "working" ? (
+        {isStalled && stalledSince !== null ? (
+          <span aria-hidden>
+            <WorkingDuration environmentId={thread.environmentId} startedAt={stalledSince} />
+          </span>
+        ) : status === "preparing" || status === "working" ? (
           <span aria-hidden>
             <WorkingDuration
               environmentId={thread.environmentId}
@@ -1933,6 +1969,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               data-sidebar-parent={props.navigationParent}
               data-thread-unread={isUnread ? "true" : "false"}
               data-thread-just-dinged={isRecentlyDinged ? "true" : "false"}
+              data-thread-stalled={isStalled ? "true" : "false"}
               aria-label={accessibility.label}
               aria-current={accessibility.current}
               data-testid={inFolder ? "sidebar-row-folder" : "sidebar-row-slim"}
@@ -2027,7 +2064,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       <AlarmClockIcon aria-hidden className="size-3" />
                       {props.snoozeWakeLabelText}
                     </span>
-                  ) : (inFolder ? isWokeStatus : isWoke) ? (
+                  ) : (inFolder ? isWokeStatus : isWoke && !isStalled) ? (
                     <SharedTooltipTrigger
                       render={
                         <button
@@ -2060,6 +2097,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         topStatus.className,
                       )}
                     >
+                      <TopStatusIcon icon={topStatus.icon} className="size-3" />
+                      {topStatus.label}
+                    </span>
+                  ) : !inFolder && isStalled && topStatus ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-warning-surface px-1.5 py-px text-2xs font-medium text-warning-foreground">
                       <TopStatusIcon icon={topStatus.icon} className="size-3" />
                       {topStatus.label}
                     </span>
@@ -2238,6 +2280,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             data-sidebar-parent={props.navigationParent}
             data-thread-unread={isUnread ? "true" : "false"}
             data-thread-just-dinged={isRecentlyDinged ? "true" : "false"}
+            data-thread-stalled={isStalled ? "true" : "false"}
             aria-label={accessibility.label}
             aria-current={accessibility.current}
             data-testid="sidebar-row-card"

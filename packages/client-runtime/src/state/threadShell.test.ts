@@ -727,6 +727,64 @@ describe("v2 thread shell lists", () => {
       harness.registry.dispose();
     }
   });
+
+  it("rolls up a live stalled subagent to its parent and wakes the parent's quiet shell", () => {
+    const harness = makeHarness();
+    const parentId = v2ThreadShell.id;
+    const childId = ThreadId.make("thread-stalled-child");
+    const childRunId = RunId.make("run-stalled-child");
+    const stalledAt = DateTime.makeUnsafe("2026-12-24T09:50:00.000Z");
+    const parentShell: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      status: "completed",
+      activeRunId: null,
+      latestRunId: RunId.make("run-parent"),
+    };
+    const childShell: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      id: childId,
+      title: "Review Child",
+      lineage: {
+        parentThreadId: parentId,
+        relationshipToParent: "subagent",
+        rootThreadId: parentId,
+      },
+      latestRunId: childRunId,
+      activeRunId: childRunId,
+      activityRunStatus: "running",
+      status: "running",
+    };
+
+    const setThreads = (threads: ReadonlyArray<OrchestrationV2ThreadShell>, sequence: number) =>
+      harness.registry.set(harness.snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        snapshotSequence: sequence,
+        threads,
+      });
+
+    setThreads([parentShell, childShell], 1);
+    const parentQuietAtom = harness.threads.quietThreadShellAtom({
+      environmentId,
+      threadId: parentId,
+    });
+    const dispose = harness.registry.mount(parentQuietAtom);
+    try {
+      const initial = harness.registry.get(parentQuietAtom);
+      expect(initial?.stalledSubagentSince).toBeNull();
+
+      setThreads([parentShell, { ...childShell, stalledSince: stalledAt }], 2);
+      const stalled = harness.registry.get(parentQuietAtom);
+      expect(stalled).not.toBe(initial);
+      expect(stalled?.stalledSubagentSince).toBe(DateTime.formatIso(stalledAt));
+
+      setThreads([parentShell, childShell], 3);
+      const recovered = harness.registry.get(parentQuietAtom);
+      expect(recovered?.stalledSubagentSince).toBeNull();
+    } finally {
+      dispose();
+      harness.registry.dispose();
+    }
+  });
 });
 
 describe("resolveListedAncestorThreadRef", () => {

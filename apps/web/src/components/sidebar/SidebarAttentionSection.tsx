@@ -6,6 +6,7 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import {
   AlertCircleIcon,
+  AlertTriangleIcon,
   CheckCheckIcon,
   CheckCircle2Icon,
   CheckIcon,
@@ -61,22 +62,26 @@ const tagClassName = "shrink-0 rounded-sm px-1 text-3xs font-medium leading-4";
 function RunningTaskElapsed({
   environmentId,
   startedAt,
+  tone = "info",
 }: {
   readonly environmentId: EnvironmentId;
   readonly startedAt: string | null;
+  readonly tone?: "info" | "warning";
 }) {
   const startedMs = startedAt === null ? Number.NaN : Date.parse(startedAt);
   if (Number.isNaN(startedMs)) return null;
-  return <RunningTaskElapsedTick environmentId={environmentId} startedMs={startedMs} />;
+  return <RunningTaskElapsedTick environmentId={environmentId} startedMs={startedMs} tone={tone} />;
 }
 
 // Self-ticking leaf so only visible running rows re-render each second, and only while expanded.
 function RunningTaskElapsedTick({
   environmentId,
   startedMs,
+  tone,
 }: {
   readonly environmentId: EnvironmentId;
   readonly startedMs: number;
+  readonly tone: "info" | "warning";
 }) {
   const [nowMs, observe] = useVisibleSecond();
   const messages = useMessages();
@@ -86,7 +91,13 @@ function RunningTaskElapsedTick({
   );
   if (!label) return null;
   return (
-    <span ref={observe} className="shrink-0 font-mono text-3xs text-info tabular-nums">
+    <span
+      ref={observe}
+      className={cn(
+        "shrink-0 font-mono text-3xs tabular-nums",
+        tone === "warning" ? "text-warning-foreground" : "text-info",
+      )}
+    >
       {label}
     </span>
   );
@@ -364,7 +375,12 @@ function AttentionPanel({
                       key={item.key}
                       title={item.title}
                       indicator={
-                        item.waiting ? (
+                        item.stalledSince != null ? (
+                          <AlertTriangleIcon
+                            aria-hidden
+                            className="size-3.5 shrink-0 text-warning"
+                          />
+                        ) : item.waiting ? (
                           <span
                             aria-hidden
                             className="size-1.5 shrink-0 rounded-full border border-sidebar-muted-foreground/80"
@@ -375,7 +391,29 @@ function AttentionPanel({
                       }
                       onClick={() => openThread(item.threadRef)}
                     >
-                      {item.waiting ? (
+                      {item.stalledSince != null ? (
+                        <span
+                          className={cn(
+                            tagClassName,
+                            "inline-flex items-center gap-1 bg-warning-surface text-warning-foreground",
+                          )}
+                        >
+                          <span>
+                            {item.subagentStalled
+                              ? gt("Subagent stalled", {
+                                  $context: "thread status: subagent silent past threshold",
+                                })
+                              : gt("Stalled", {
+                                  $context: "thread status: active run silent past threshold",
+                                })}
+                          </span>
+                          <RunningTaskElapsed
+                            environmentId={item.threadRef.environmentId}
+                            startedAt={item.stalledSince}
+                            tone="warning"
+                          />
+                        </span>
+                      ) : item.waiting ? (
                         <span
                           className={cn(
                             tagClassName,
@@ -469,7 +507,8 @@ export function SidebarAttentionSection() {
     );
   };
 
-  const { attentionItems, runningCount, completedUnreadCount } = summary;
+  const { attentionItems, runningCount, stalledCount, completedUnreadCount } = summary;
+  const activeRunningCount = Math.max(0, runningCount - stalledCount);
   if (attentionItems.length + runningCount + unreadRoomsCount + completedUnreadCount === 0) {
     return null;
   }
@@ -514,10 +553,18 @@ export function SidebarAttentionSection() {
                 className="bg-info/15 text-info-foreground"
               />
             ) : null}
-            {runningCount > 0 ? (
+            {stalledCount > 0 ? (
               <ActivityCounter
-                count={runningCount}
-                label={gt("{count} running", { count: runningCount })}
+                count={stalledCount}
+                label={gt("{count} suspected stuck", { count: stalledCount })}
+                icon={<AlertTriangleIcon aria-hidden className="size-3" />}
+                className="bg-warning-surface text-warning-foreground"
+              />
+            ) : null}
+            {activeRunningCount > 0 ? (
+              <ActivityCounter
+                count={activeRunningCount}
+                label={gt("{count} running", { count: activeRunningCount })}
                 icon={<span aria-hidden className="size-1.5 rounded-full bg-info" />}
                 className="bg-info/15 text-info"
               />

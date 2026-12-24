@@ -982,10 +982,13 @@ type SidebarThreadStatusInput = Pick<
   | "hasPendingApprovals"
   | "hasPendingUserInput"
   | "pendingSubagentRequest"
+  | "stalledSubagentSince"
   | "pendingGuestMessageCount"
   | "runtime"
   | "blockedOnThreadWait"
->;
+> & {
+  readonly settledOverride?: SidebarThreadSummary["settledOverride"];
+};
 
 export function resolveSidebarThreadStatus(thread: SidebarThreadStatusInput): SidebarThreadStatus {
   if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
@@ -1060,11 +1063,29 @@ export function resolveSidebarFolderDot(
   options?: UnseenCompletionOptions,
 ): "attention" | "failed" | "unread" | "working" | null {
   const statuses = new Set(threads.map(resolveSidebarRowStatus));
+  const hasStalled = threads.some((thread) => {
+    const rowStatus = resolveSidebarRowStatus(thread);
+    if (
+      (rowStatus === "working" || rowStatus === "preparing") &&
+      thread.runtime?.stalledSince != null
+    ) {
+      return true;
+    }
+    return (
+      thread.settledOverride !== "settled" &&
+      thread.stalledSubagentSince != null &&
+      (rowStatus === "working" ||
+        rowStatus === "preparing" ||
+        rowStatus === "waiting" ||
+        rowStatus === "ready")
+    );
+  });
   if (
     statuses.has("input") ||
     statuses.has("approval") ||
     statuses.has("request") ||
-    statuses.has("limited")
+    statuses.has("limited") ||
+    hasStalled
   ) {
     return "attention";
   }

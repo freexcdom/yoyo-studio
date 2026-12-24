@@ -44,7 +44,11 @@ import { resolveCodexBoostAutoDisable } from "../usage/CodexBoostControls";
 
 const environmentId = EnvironmentId.make("env");
 
-function runtime(status: NonNullable<AgentIslandThread["runtime"]>["status"], startedAt?: string) {
+function runtime(
+  status: NonNullable<AgentIslandThread["runtime"]>["status"],
+  startedAt?: string,
+  stalledSince?: string | null,
+) {
   return {
     status,
     activeRunId: RunId.make("run"),
@@ -52,6 +56,7 @@ function runtime(status: NonNullable<AgentIslandThread["runtime"]>["status"], st
     providerInstanceId: "codex",
     providerName: null,
     lastError: null,
+    ...(stalledSince !== undefined ? { stalledSince } : {}),
     updatedAt: "2026-11-01T00:00:00.000Z",
   } as AgentIslandThread["runtime"];
 }
@@ -236,8 +241,36 @@ describe("deriveAgentIslandSummary", () => {
     expect(deriveAgentIslandSummary([])).toMatchObject({
       attentionItems: [],
       runningCount: 0,
+      stalledCount: 0,
       shouldShowIsland: false,
     });
+  });
+
+  it("sorts stalled runs and stalled-subagent parents first and reports stalledCount", () => {
+    const stalledAt = "2026-11-01T00:01:00.000Z";
+    const subagentStalledAt = "2026-11-01T00:02:00.000Z";
+    const summary = deriveAgentIslandSummary([
+      thread("healthy-running", {
+        runtime: runtime("running", "2026-11-01T00:10:00.000Z"),
+      }),
+      thread("stalled-running", {
+        runtime: runtime("running", "2026-11-01T00:00:00.000Z", stalledAt),
+      }),
+      thread("waiting-with-stalled-child", {
+        runtime: runtime("idle", "2026-11-01T00:00:00.000Z"),
+        stalledSubagentSince: subagentStalledAt,
+      }),
+    ]);
+
+    expect(summary.runningCount).toBe(3);
+    expect(summary.stalledCount).toBe(2);
+    expect(
+      summary.runningItems.map((item) => [item.title, item.stalledSince, item.subagentStalled]),
+    ).toEqual([
+      ["stalled-running", stalledAt, undefined],
+      ["waiting-with-stalled-child", subagentStalledAt, true],
+      ["healthy-running", undefined, undefined],
+    ]);
   });
 });
 

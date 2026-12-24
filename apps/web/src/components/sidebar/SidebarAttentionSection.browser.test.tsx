@@ -505,3 +505,56 @@ it("includes waiting threads alongside running threads in Active tasks", async (
     .element(product.getByRole("button", { name: "Coordinator waiting on subagents Waiting" }))
     .toBeVisible();
 });
+
+it("highlights stalled running tasks and stalled-subagent parents in Active tasks", async () => {
+  const stalledAt = start;
+  setup({
+    shells: [
+      makeThreadFixture({
+        id: ThreadId.make("stalled-self"),
+        projectId,
+        environmentId,
+        title: "Build script hung",
+        runtime: {
+          status: "running",
+          activeRunId: RunId.make("run-stalled-1"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerName: null,
+          lastError: null,
+          stalledSince: stalledAt,
+          updatedAt: stalledAt,
+        },
+      }),
+      makeThreadFixture({
+        id: ThreadId.make("stalled-parent"),
+        projectId,
+        environmentId,
+        title: "Review coordinator",
+        runtime: {
+          status: "waiting",
+          activeRunId: null,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerName: null,
+          lastError: null,
+          updatedAt: stalledAt,
+        },
+        stalledSubagentSince: stalledAt,
+      }),
+    ],
+    projects: [project(projectId, "Product")],
+  });
+
+  const router = hudRouter("/");
+  await using screen = await render(<RouterProvider router={router} />, { router: false });
+
+  await expect
+    .element(screen.getByTestId("sidebar-attention-toggle").getByText("2 suspected stuck"))
+    .toBeInTheDocument();
+
+  await userEvent.click(screen.getByTestId("sidebar-attention-toggle"));
+  const product = screen.getByRole("list", { name: "Product" });
+  await expect.element(product.getByText("Build script hung")).toBeVisible();
+  await expect.element(product.getByText("Stalled", { exact: true })).toBeVisible();
+  await expect.element(product.getByText("Review coordinator")).toBeVisible();
+  await expect.element(product.getByText("Subagent stalled", { exact: true })).toBeVisible();
+});

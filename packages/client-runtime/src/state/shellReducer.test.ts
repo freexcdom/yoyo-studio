@@ -1,4 +1,5 @@
 import { ProjectId, ThreadId, type ThreadPullRequestLink } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import { v2Project, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
@@ -255,6 +256,45 @@ describe("applyShellStreamEvent", () => {
 
     expect(next.snapshotSequence).toBe(5);
     expect(next.projects[0]?.repositoryIdentity).toEqual(liveIdentity);
+  });
+
+  it("merges ephemeral stalledSince updates on enrichment without altering sequence or overwriting other thread fields", () => {
+    const stalledAt = DateTime.makeUnsafe("2026-12-24T10:00:00.000Z");
+    const previous = {
+      ...v2ShellSnapshot,
+      snapshotSequence: 9,
+      threads: [{ ...v2ThreadShell, title: "Live Title" }],
+    };
+
+    const marked = mergeShellSnapshotProjects(
+      previous,
+      {
+        ...v2ShellSnapshot,
+        snapshotSequence: 9,
+        projects: [],
+        threads: [{ ...v2ThreadShell, title: "Stale Title", stalledSince: stalledAt }],
+      },
+      { resolvedRepositoryIdentityRoots: [] },
+    );
+
+    expect(marked.snapshotSequence).toBe(9);
+    expect(marked.threads[0]?.title).toBe("Live Title");
+    expect(marked.threads[0]?.stalledSince).toEqual(stalledAt);
+
+    const cleared = mergeShellSnapshotProjects(
+      marked,
+      {
+        ...v2ShellSnapshot,
+        snapshotSequence: 9,
+        projects: [],
+        threads: [{ ...v2ThreadShell, title: "Stale Title" }],
+      },
+      { resolvedRepositoryIdentityRoots: [] },
+    );
+
+    expect(cleared.snapshotSequence).toBe(9);
+    expect(cleared.threads[0]?.title).toBe("Live Title");
+    expect(cleared.threads[0]?.stalledSince).toBeUndefined();
   });
 
   it("keeps archive deltas out of the normal shell cache", () => {

@@ -1777,6 +1777,16 @@ describe("resolveSidebarFolderDot", () => {
     expect(resolveSidebarFolderDot([idle, working])).toBe("working");
     expect(resolveSidebarFolderDot([working, unread])).toBe("unread");
     expect(resolveSidebarFolderDot([unread, limited])).toBe("attention");
+    expect(
+      resolveSidebarFolderDot([
+        { ...idle, settledOverride: null, stalledSubagentSince: "2026-03-09T10:00:00.000Z" },
+      ]),
+    ).toBe("attention");
+    expect(
+      resolveSidebarFolderDot([
+        { ...idle, settledOverride: "settled", stalledSubagentSince: "2026-03-09T10:00:00.000Z" },
+      ]),
+    ).toBeNull();
   });
 });
 

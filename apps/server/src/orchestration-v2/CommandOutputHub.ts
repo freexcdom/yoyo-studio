@@ -4,6 +4,7 @@ import {
   type OrchestrationV2CommandOutputFrame,
   type OrchestrationV2SubscribeCommandOutputInput,
   type OrchestrationV2TurnItem,
+  type ThreadId,
 } from "@t3tools/contracts";
 import {
   appendTerminalOutput,
@@ -36,6 +37,10 @@ const COMMAND_OUTPUT_MAX_APPEND_CHARS = 16 * 1024;
 const MAX_LIVE_COMMANDS = 64;
 /** Retain finished tails for settlements that omit output. */
 const MAX_FINISHED_COMMANDS = 16;
+/** Bound per-thread last-output timestamps kept for silence detection. */
+const MAX_TRACKED_ACTIVITY_THREADS = 256;
+/** Coalesce activity notifications under high-throughput command streams. */
+const COMMAND_OUTPUT_ACTIVITY_COALESCE_MS = 1_000;
 
 interface Subscriber {
   pendingAppend: string;
@@ -47,6 +52,11 @@ interface Subscriber {
 
 export type CommandOutputTarget = OrchestrationV2SubscribeCommandOutputInput;
 
+export type CommandOutputActivityListener = (
+  threadId: ThreadId,
+  atMs: number,
+) => Effect.Effect<void>;
+
 export interface CommandOutputHubShape {
   readonly append: (input: CommandOutputTarget & { readonly chunk: string }) => Effect.Effect<void>;
   /** Retains the tail briefly for settlements without output; otherwise rows use persisted output. */
@@ -54,6 +64,10 @@ export interface CommandOutputHubShape {
   readonly subscribe: (
     input: CommandOutputTarget,
   ) => Stream.Stream<OrchestrationV2CommandOutputFrame, OrchestrationV2CommandOutputError>;
+  /** Last epoch millis when a non-empty command output chunk arrived for `threadId`, or `null`. */
+  readonly lastOutputAt: (threadId: ThreadId) => Effect.Effect<number | null>;
+  /** Registers a throttled listener fired when non-empty command output arrives; returns unsubscribe. */
+  readonly onActivity: (listener: CommandOutputActivityListener) => Effect.Effect<() => void>;
 }
 
 export class CommandOutputHub extends Context.Service<CommandOutputHub, CommandOutputHubShape>()(
@@ -66,12 +80,12 @@ function commandKey(target: CommandOutputTarget): string {
   return `${target.threadId}\u0000${target.itemId}`;
 }
 
-function setBounded<V>(
-  map: Map<string, V>,
-  key: string,
+function setBounded<K, V>(
+  map: Map<K, V>,
+  key: K,
   value: V,
   max: number,
-  onEvict?: (key: string) => void,
+  onEvict?: (key: K) => void,
 ): void {
   map.delete(key);
   map.set(key, value);
@@ -87,6 +101,9 @@ export const make = Effect.gen(function* () {
   const tails = new Map<string, TerminalOutputState>();
   const finished = new Map<string, TerminalOutputState>();
   const subscribers = new Map<string, Set<Subscriber>>();
+  const lastOutputAtByThreadId = new Map<ThreadId, number>();
+  const lastNotifiedAtByThreadId = new Map<ThreadId, number>();
+  const activityListeners = new Set<CommandOutputActivityListener>();
 
   const wakeAll = (key: string, chunk: string) =>
     Effect.forEach(
@@ -105,19 +122,47 @@ export const make = Effect.gen(function* () {
       { discard: true },
     );
 
-  const append: CommandOutputHubShape["append"] = ({ chunk, ...target }) =>
-    Effect.suspend(() => {
-      if (chunk.length === 0) return Effect.void;
-      const key = commandKey(target);
-      const tail = appendTerminalOutput(tails.get(key) ?? EMPTY_TERMINAL_OUTPUT, chunk);
-      setBounded(tails, key, tail, MAX_LIVE_COMMANDS, (oldest) => {
-        // Eviction invalidates viewers' state; resync on their next frame.
-        for (const subscriber of subscribers.get(oldest) ?? []) {
-          subscriber.needsReplace = true;
-          subscriber.pendingAppend = "";
-        }
-      });
-      return wakeAll(key, chunk);
+  const append: CommandOutputHubShape["append"] = Effect.fn("CommandOutputHub.append")(function* ({
+    chunk,
+    ...target
+  }: CommandOutputTarget & { readonly chunk: string }) {
+    if (chunk.length === 0) return;
+    const now = yield* Clock.currentTimeMillis;
+    setBounded(lastOutputAtByThreadId, target.threadId, now, MAX_TRACKED_ACTIVITY_THREADS);
+    const key = commandKey(target);
+    const tail = appendTerminalOutput(tails.get(key) ?? EMPTY_TERMINAL_OUTPUT, chunk);
+    setBounded(tails, key, tail, MAX_LIVE_COMMANDS, (oldest) => {
+      // Eviction invalidates viewers' state; resync on their next frame.
+      for (const subscriber of subscribers.get(oldest) ?? []) {
+        subscriber.needsReplace = true;
+        subscriber.pendingAppend = "";
+      }
+    });
+    yield* wakeAll(key, chunk);
+    if (activityListeners.size === 0) return;
+    const lastNotified = lastNotifiedAtByThreadId.get(target.threadId);
+    if (
+      lastNotified !== undefined &&
+      now >= lastNotified &&
+      now - lastNotified < COMMAND_OUTPUT_ACTIVITY_COALESCE_MS
+    ) {
+      return;
+    }
+    setBounded(lastNotifiedAtByThreadId, target.threadId, now, MAX_TRACKED_ACTIVITY_THREADS);
+    for (const listener of activityListeners) {
+      yield* listener(target.threadId, now).pipe(Effect.ignoreCause);
+    }
+  });
+
+  const lastOutputAt: CommandOutputHubShape["lastOutputAt"] = (threadId) =>
+    Effect.sync(() => lastOutputAtByThreadId.get(threadId) ?? null);
+
+  const onActivity: CommandOutputHubShape["onActivity"] = (listener) =>
+    Effect.sync(() => {
+      activityListeners.add(listener);
+      return () => {
+        activityListeners.delete(listener);
+      };
     });
 
   const finish: CommandOutputHubShape["finish"] = (target) =>
@@ -286,7 +331,7 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  return CommandOutputHub.of({ append, finish, subscribe });
+  return CommandOutputHub.of({ append, finish, subscribe, lastOutputAt, onActivity });
 });
 
 export const layer: Layer.Layer<

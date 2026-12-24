@@ -375,4 +375,57 @@ layer("CommandOutputHub", (it) => {
       assert.equal(yield* Queue.take(frames), "ended");
     }),
   );
+
+  it.effect("tracks lastOutputAt on non-empty chunks and coalesces onActivity callbacks", () =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-12-24T12:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+      const hub = yield* CommandOutputHub.CommandOutputHub;
+      const threadId = yield* seedThread;
+      const seen: Array<{ readonly threadId: ThreadId; readonly atMs: number }> = [];
+      const unsubscribe = yield* hub.onActivity((id, atMs) =>
+        Effect.sync(() => {
+          seen.push({ threadId: id, atMs });
+        }),
+      );
+
+      assert.isNull(yield* hub.lastOutputAt(threadId));
+      yield* hub.append({ threadId, itemId: ITEM_ID, chunk: "" });
+      assert.isNull(yield* hub.lastOutputAt(threadId));
+      assert.lengthOf(seen, 0);
+
+      yield* hub.append({ threadId, itemId: ITEM_ID, chunk: "line 1\n" });
+      assert.equal(yield* hub.lastOutputAt(threadId), startMs);
+      assert.deepEqual(seen, [{ threadId, atMs: startMs }]);
+
+      // Rapid chunks within 1s update lastOutputAt without spamming listeners.
+      yield* TestClock.adjust("200 millis");
+      yield* hub.append({ threadId, itemId: ITEM_ID, chunk: "line 2\n" });
+      assert.equal(yield* hub.lastOutputAt(threadId), startMs + 200);
+      assert.lengthOf(seen, 1);
+
+      // Once the coalesce window elapses, the next chunk fires the listener again.
+      yield* TestClock.adjust("1 second");
+      yield* hub.append({ threadId, itemId: ITEM_ID, chunk: "line 3\n" });
+      assert.equal(yield* hub.lastOutputAt(threadId), startMs + 1_200);
+      assert.deepEqual(seen, [
+        { threadId, atMs: startMs },
+        { threadId, atMs: startMs + 1_200 },
+      ]);
+
+      // A backward clock step must not suppress activity notifications.
+      yield* TestClock.setTime(startMs + 500);
+      yield* hub.append({ threadId, itemId: ITEM_ID, chunk: "line 3b\n" });
+      assert.deepEqual(seen, [
+        { threadId, atMs: startMs },
+        { threadId, atMs: startMs + 1_200 },
+        { threadId, atMs: startMs + 500 },
+      ]);
+
+      unsubscribe();
+      yield* TestClock.adjust("2 seconds");
+      yield* hub.append({ threadId, itemId: ITEM_ID, chunk: "line 4\n" });
+      assert.lengthOf(seen, 3);
+    }),
+  );
 });

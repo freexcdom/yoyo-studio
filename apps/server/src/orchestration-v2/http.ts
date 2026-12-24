@@ -4,6 +4,7 @@ import {
   type OrchestrationProjectShell,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -33,6 +34,7 @@ import {
 } from "./threadHistoryPaging.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import * as RunSilenceWatchdog from "./RunSilenceWatchdog.ts";
 import {
   loadShellUnlessResumable,
   loadSubscriberShellSnapshot,
@@ -66,6 +68,9 @@ export const layer = HttpApiBuilder.group(
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+    const silenceWatchdog = Option.getOrNull(
+      yield* Effect.serviceOption(RunSilenceWatchdog.RunSilenceWatchdog),
+    );
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
       (projects: ReadonlyArray<OrchestrationProjectShell>) =>
@@ -101,7 +106,19 @@ export const layer = HttpApiBuilder.group(
           options,
         });
         const projects = yield* enrichProjectShells(snapshot.projects);
-        return { ...snapshot, projects, projectIdentities: projectIdentitiesDigest(projects) };
+        const threads =
+          silenceWatchdog === null
+            ? snapshot.threads
+            : RunSilenceWatchdog.annotateThreadShellsWithStall(
+                snapshot.threads,
+                yield* silenceWatchdog.stalledSnapshot(),
+              );
+        return {
+          ...snapshot,
+          projects,
+          threads,
+          projectIdentities: projectIdentitiesDigest(projects),
+        };
       },
     );
 

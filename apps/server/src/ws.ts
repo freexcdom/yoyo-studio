@@ -82,6 +82,7 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadStreamItem,
   type ApplicationStoredEvent,
   type ProjectEntriesFailure,
@@ -135,6 +136,7 @@ import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
 import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
+import * as RunSilenceWatchdog from "./orchestration-v2/RunSilenceWatchdog.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
 import * as McpSignIn from "./mcpApps/McpSignIn.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
@@ -1321,6 +1323,30 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       shouldPublishShellApplicationEvent(stored, subagentThreadIds);
 
     const enrichmentChanges = yield* projectEnrichment.subscribeChanges;
+    const silenceWatchdog = Option.getOrNull(
+      yield* Effect.serviceOption(RunSilenceWatchdog.RunSilenceWatchdog),
+    );
+    const stallChanges = silenceWatchdog === null ? null : yield* silenceWatchdog.subscribeChanges;
+    const annotateShell = (shell: OrchestrationV2ThreadShell | null) =>
+      shell === null || silenceWatchdog === null
+        ? Effect.succeed(shell)
+        : silenceWatchdog
+            .stalledSince(shell.id)
+            .pipe(
+              Effect.map((stalled) =>
+                RunSilenceWatchdog.annotateThreadShellWithStall(shell, stalled),
+              ),
+            );
+    const annotateThreads = (threads: ReadonlyArray<OrchestrationV2ThreadShell>) =>
+      silenceWatchdog === null
+        ? Effect.succeed(threads)
+        : silenceWatchdog
+            .stalledSnapshot()
+            .pipe(
+              Effect.map((stalledByThreadId) =>
+                RunSilenceWatchdog.annotateThreadShellsWithStall(threads, stalledByThreadId),
+              ),
+            );
     const loadProjectMetadataSnapshot = Effect.fn("ws.orchestrationV2.loadProjectMetadataSnapshot")(
       function* (snapshotSequence: number) {
         const enriched = yield* enrichProjectShells(yield* projects.listShells());
@@ -1354,10 +1380,12 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       });
       subagentThreadIds = forSubscriber.subagentThreadIds;
       const enriched = yield* enrichProjectShells(forSubscriber.snapshot.projects);
+      const annotatedThreads = yield* annotateThreads(forSubscriber.snapshot.threads);
       return {
         snapshot: {
           ...forSubscriber.snapshot,
           projects: enriched.projects,
+          threads: annotatedThreads,
         } as OrchestrationV2ShellSnapshot,
         resolvedRepositoryIdentityRoots: enriched.resolvedRepositoryIdentityRoots,
       };
@@ -1417,10 +1445,11 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
               return yield* projectItem(stored);
             }
             const threadId = stored.event.threadId;
-            const shell =
+            const rawShell =
               batchedShells === null
                 ? yield* threadManagement.getThreadShell(threadId)
                 : (batchedShells.get(threadId) ?? null);
+            const shell = yield* annotateShell(rawShell);
             return shellStreamItemFromThreadShell({ stored, shell });
           }),
         { concurrency: 8 },
@@ -1477,6 +1506,71 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       ),
     );
 
+    const projectStallRefreshItem = Effect.fn("ws.orchestrationV2.projectStallRefreshItem")(
+      function* (threadIds: ReadonlyArray<ThreadId>) {
+        if (silenceWatchdog === null || threadIds.length === 0) return null;
+        const uniqueIds = [...new Set(threadIds)];
+        const snapshotSequence = yield* applicationEvents.latestApplicationSequence;
+        const batch =
+          uniqueIds.length > 1
+            ? yield* threadManagement
+                .getShellSnapshot({ threadIds: uniqueIds })
+                .pipe(Effect.orElseSucceed(() => null))
+            : null;
+        const batchedShells =
+          batch === null
+            ? null
+            : new Map(
+                [...batch.threads, ...batch.archivedThreads].map(
+                  (shell) => [shell.id, shell] as const,
+                ),
+              );
+        const shells = yield* Effect.forEach(
+          uniqueIds,
+          (threadId) =>
+            Effect.gen(function* () {
+              const shell =
+                batchedShells !== null
+                  ? (batchedShells.get(threadId) ?? null)
+                  : yield* threadManagement
+                      .getThreadShell(threadId)
+                      .pipe(Effect.orElseSucceed(() => null));
+              if (shell === null || shell.archivedAt !== null || shell.deletedAt !== null) {
+                return null;
+              }
+              return yield* annotateShell(shell);
+            }),
+          { concurrency: 8 },
+        );
+        const threads = shells.filter(
+          (shell): shell is OrchestrationV2ThreadShell => shell !== null,
+        );
+        if (threads.length === 0) return null;
+        return {
+          kind: "snapshot" as const,
+          snapshot: {
+            schemaVersion: ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
+            snapshotSequence,
+            projects: [],
+            threads,
+            archivedThreads: [],
+          } as OrchestrationV2ShellSnapshot,
+          resolvedRepositoryIdentityRoots: [],
+        } satisfies OrchestrationV2ShellStreamItem;
+      },
+    );
+
+    const stallRefreshes =
+      stallChanges === null
+        ? Stream.empty
+        : Stream.fromSubscription(stallChanges).pipe(
+            Stream.groupedWithin(64, Duration.millis(25)),
+            Stream.mapEffect((threadIds) => projectStallRefreshItem(Array.from(threadIds))),
+            Stream.filter((item): item is NonNullable<typeof item> => item !== null),
+          );
+
+    const liveRefreshes = Stream.merge(enrichmentRefreshes, stallRefreshes);
+
     // Subscribe before loading for racing enrichments; initial refresh covers pre-subscription completions and cold HTTP snapshots.
     const completionMarker =
       input.requestCompletionMarker === true
@@ -1512,7 +1606,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         return composeShellStreamWithEnrichment({
           initial: initialSnapshotItems(loaded),
           tail: completionThenLive(loaded.snapshot.snapshotSequence),
-          enrichment: enrichmentRefreshes,
+          enrichment: liveRefreshes,
         });
       }
 
@@ -1527,7 +1621,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
               return composeShellStreamWithEnrichment({
                 initial: initialSnapshotItems(loaded),
                 tail: completionThenLive(loaded.snapshot.snapshotSequence),
-                enrichment: enrichmentRefreshes,
+                enrichment: liveRefreshes,
               });
             });
       const highWater = yield* applicationEvents.latestApplicationSequence;
@@ -1557,17 +1651,32 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         return yield* fromSnapshot;
       }
       const replay = toShellStream(Stream.fromIterable(replayed));
+      // Sync current in-memory stall flags on resume so reconnects reflect stall transitions that wrote no events.
+      const resumeStallSyncItem =
+        silenceWatchdog === null
+          ? null
+          : yield* Effect.gen(function* () {
+              const trackedIds = yield* silenceWatchdog.trackedThreadIds();
+              const stalledIds = [...(yield* silenceWatchdog.stalledSnapshot()).keys()];
+              const syncIds = [...new Set([...trackedIds, ...stalledIds])];
+              return yield* projectStallRefreshItem(syncIds);
+            });
+      const resumeStallSync =
+        resumeStallSyncItem === null ? Stream.empty : Stream.make(resumeStallSyncItem);
       return composeShellStreamWithEnrichment({
-        initial: initialEnrichmentItems({
-          snapshot: loaded.snapshot,
-          resolvedRepositoryIdentityRoots: resumeIdentityRoots({
-            projects: loaded.snapshot.projects,
-            resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
-            knownProjectIdentities: input.knownProjectIdentities,
+        initial: Stream.concat(
+          initialEnrichmentItems({
+            snapshot: loaded.snapshot,
+            resolvedRepositoryIdentityRoots: resumeIdentityRoots({
+              projects: loaded.snapshot.projects,
+              resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
+              knownProjectIdentities: input.knownProjectIdentities,
+            }),
           }),
-        }),
+          resumeStallSync,
+        ),
         tail: Stream.concat(Stream.concat(replay, completionMarker), liveFrom(highWater)),
-        enrichment: enrichmentRefreshes,
+        enrichment: liveRefreshes,
       });
     }).pipe(
       Effect.mapError(
@@ -2288,6 +2397,9 @@ export const layerWsRpc = (
       );
 
       // Rows the shell can omit, read with the same snapshot sequence the shell uses.
+      const silenceWatchdog = Option.getOrNull(
+        yield* Effect.serviceOption(RunSilenceWatchdog.RunSilenceWatchdog),
+      );
       const readOmittableShellRows = Effect.fn("ws.orchestrationV2.readOmittableShellRows")(
         function* (
           options:
@@ -2305,7 +2417,14 @@ export const layerWsRpc = (
               (cause) => new OrchestrationV2GetShellSnapshotError({ message, cause }),
             ),
           );
-          return { snapshotSequence, threads: [...threads.threads, ...threads.archivedThreads] };
+          const activeThreads =
+            silenceWatchdog === null
+              ? threads.threads
+              : RunSilenceWatchdog.annotateThreadShellsWithStall(
+                  threads.threads,
+                  yield* silenceWatchdog.stalledSnapshot(),
+                );
+          return { snapshotSequence, threads: [...activeThreads, ...threads.archivedThreads] };
         },
       );
 

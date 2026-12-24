@@ -29,6 +29,7 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
 import {
   AlertCircleIcon,
+  AlertTriangleIcon,
   ArrowRightLeftIcon,
   ArrowUpRightIcon,
   BellIcon,
@@ -1050,10 +1051,21 @@ export function AgentIsland({
                 data-agent-island-pill="true"
                 aria-expanded={expanded}
                 aria-controls={expanded ? cardId : undefined}
-                aria-label={gt("Agent Island: {attention} need you, {running} running", {
-                  attention: attentionCount,
-                  running: summary.runningCount,
-                })}
+                aria-label={
+                  summary.stalledCount > 0
+                    ? gt(
+                        "Agent Island: {attention} need you, {stalled} suspected stuck, {running} running",
+                        {
+                          attention: attentionCount,
+                          stalled: summary.stalledCount,
+                          running: summary.runningCount,
+                        },
+                      )
+                    : gt("Agent Island: {attention} need you, {running} running", {
+                        attention: attentionCount,
+                        running: summary.runningCount,
+                      })
+                }
                 onMouseEnter={handlePillMouseEnter}
                 onClick={() => {
                   if (pinnedOpen) closeIsland();
@@ -1735,9 +1747,11 @@ function AgentIslandPillContent({
   unreadRoomsCount: number;
   computeMode: ComputeMode | null;
 }) {
+  const gt = useGT();
   const computeModeMeta = useComputeModeMeta(computeMode ?? "mixed");
   const showNonDefaultComputeMode = computeMode !== null && computeMode !== "mixed";
   const attentionCount = summary.attentionItems.length;
+  const activeRunningCount = Math.max(0, summary.runningCount - summary.stalledCount);
   const isIdle =
     attentionCount === 0 &&
     summary.runningCount === 0 &&
@@ -1758,10 +1772,19 @@ function AgentIslandPillContent({
           </span>
         </span>
       ) : null}
-      {summary.runningCount > 0 ? (
+      {summary.stalledCount > 0 ? (
+        <span className="flex items-center gap-1 text-warning-foreground">
+          <AlertTriangleIcon aria-hidden className="size-3 shrink-0 text-warning" />
+          <span className="font-mono font-semibold tabular-nums">{summary.stalledCount}</span>
+          <span>
+            {gt("Stalled", { $context: "thread status: active run silent past threshold" })}
+          </span>
+        </span>
+      ) : null}
+      {activeRunningCount > 0 ? (
         <span className="flex items-center gap-1.5">
           <span data-agent-island-dot="info" className="size-1.5 shrink-0 rounded-full bg-info" />
-          <span className="font-mono font-semibold tabular-nums">{summary.runningCount}</span>
+          <span className="font-mono font-semibold tabular-nums">{activeRunningCount}</span>
           <span className="text-muted-foreground">
             <T>Running</T>
           </span>
@@ -2171,12 +2194,35 @@ function AgentIslandActivitySection(props: {
               onClick={() => props.onJumpThread(item.threadRef)}
               className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
-              <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-info" />
+              {item.stalledSince != null ? (
+                <AlertTriangleIcon aria-hidden className="size-3.5 shrink-0 text-warning" />
+              ) : (
+                <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-info" />
+              )}
               <span className="min-w-0 flex-1 truncate text-xs">{item.title}</span>
-              <WorkingDuration
-                environmentId={item.threadRef.environmentId}
-                startedAt={item.startedAt}
-              />
+              {item.stalledSince != null ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-warning-surface px-1.5 py-0.5 text-3xs font-medium text-warning-foreground">
+                  <span>
+                    {item.subagentStalled
+                      ? gt("Subagent stalled", {
+                          $context: "thread status: subagent silent past threshold",
+                        })
+                      : gt("Stalled", {
+                          $context: "thread status: active run silent past threshold",
+                        })}
+                  </span>
+                  <WorkingDuration
+                    environmentId={item.threadRef.environmentId}
+                    startedAt={item.stalledSince}
+                    tone="warning"
+                  />
+                </span>
+              ) : (
+                <WorkingDuration
+                  environmentId={item.threadRef.environmentId}
+                  startedAt={item.startedAt}
+                />
+              )}
             </button>
           </li>
         ))}
@@ -2559,10 +2605,20 @@ function AgentIslandKeyHints(props: {
   );
 }
 
-function WorkingDuration(props: { environmentId: EnvironmentId; startedAt: string | null }) {
+function WorkingDuration(props: {
+  environmentId: EnvironmentId;
+  startedAt: string | null;
+  tone?: "info" | "warning";
+}) {
   const startedMs = props.startedAt === null ? Number.NaN : Date.parse(props.startedAt);
   if (Number.isNaN(startedMs)) return null;
-  return <WorkingDurationLabel environmentId={props.environmentId} startedMs={startedMs} />;
+  return (
+    <WorkingDurationLabel
+      environmentId={props.environmentId}
+      startedMs={startedMs}
+      tone={props.tone ?? "info"}
+    />
+  );
 }
 
 // Self-ticking so only the label re-renders each second, and only while the card is open.
@@ -2570,11 +2626,18 @@ function WorkingDurationLabel(props: {
   environmentId: EnvironmentId;
   startedAt?: never;
   startedMs: number;
+  tone: "info" | "warning";
 }) {
   const [nowMs, observe] = useVisibleSecond();
   const messages = useMessages();
   return (
-    <span ref={observe} className="shrink-0 font-mono text-2xs text-info tabular-nums">
+    <span
+      ref={observe}
+      className={cn(
+        "shrink-0 font-mono text-2xs tabular-nums",
+        props.tone === "warning" ? "text-warning-foreground" : "text-info",
+      )}
+    >
       {formatWorkingDurationLabel(
         toServerClock(props.environmentId, nowMs) - props.startedMs,
         messages,

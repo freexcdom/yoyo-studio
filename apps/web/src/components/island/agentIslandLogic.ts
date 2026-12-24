@@ -51,6 +51,7 @@ export type AgentIslandThread = Pick<
   readonly hasActionableProposedPlan?: boolean | undefined;
   readonly blockedOnThreadWait?: boolean | undefined;
   readonly pendingBackgroundTasks?: EnvironmentThreadShell["pendingBackgroundTasks"] | undefined;
+  readonly stalledSubagentSince?: string | null | undefined;
 };
 
 export type AgentIslandAttentionKind = "approval" | "input";
@@ -71,6 +72,8 @@ export interface AgentIslandRunningItem {
   readonly title: string;
   readonly startedAt: string | null;
   readonly waiting?: boolean | undefined;
+  readonly stalledSince?: string | null | undefined;
+  readonly subagentStalled?: boolean | undefined;
 }
 
 export interface AgentIslandCompletedItem {
@@ -389,6 +392,7 @@ export interface AgentIslandSummary {
   readonly runningItems: ReadonlyArray<AgentIslandRunningItem>;
   readonly completedUnreadItems: ReadonlyArray<AgentIslandCompletedItem>;
   readonly runningCount: number;
+  readonly stalledCount: number;
   readonly completedUnreadCount: number;
   readonly shouldShowIsland: boolean;
 }
@@ -511,14 +515,25 @@ export function deriveAgentIslandSummary(
     // Subagents run under a parent that already counts as working.
     const running = isRunning(thread);
     const waiting = !running && isWaiting(thread);
-    if ((running || waiting) && thread.lineage.relationshipToParent !== "subagent") {
+    const subagentStalledSince =
+      thread.settledOverride === "settled" ? null : (thread.stalledSubagentSince ?? null);
+    if (
+      (running || waiting || subagentStalledSince !== null) &&
+      thread.lineage.relationshipToParent !== "subagent"
+    ) {
+      const ownStalledSince = running ? (thread.runtime?.stalledSince ?? null) : null;
+      const stalledSince = ownStalledSince ?? subagentStalledSince;
+      const subagentStalled = ownStalledSince === null && subagentStalledSince !== null;
+      const effectiveWaiting = !running;
       runningItems.push({
         key,
         threadRef,
         projectId: thread.projectId,
         title: thread.title,
-        startedAt: waiting ? null : resolveThreadWorkingStartedAt(thread),
-        ...(waiting ? { waiting: true } : {}),
+        startedAt: effectiveWaiting ? null : resolveThreadWorkingStartedAt(thread),
+        ...(effectiveWaiting ? { waiting: true } : {}),
+        ...(stalledSince !== null ? { stalledSince } : {}),
+        ...(subagentStalled ? { subagentStalled: true } : {}),
       });
       continue;
     }
@@ -555,6 +570,7 @@ export function deriveAgentIslandSummary(
   );
   runningItems.sort(
     (left, right) =>
+      Number(left.stalledSince == null) - Number(right.stalledSince == null) ||
       Number(left.waiting === true) - Number(right.waiting === true) ||
       timestampMs(right.startedAt) - timestampMs(left.startedAt) ||
       left.key.localeCompare(right.key),
@@ -564,11 +580,13 @@ export function deriveAgentIslandSummary(
       timestampMs(right.completedAt) - timestampMs(left.completedAt) ||
       left.key.localeCompare(right.key),
   );
+  const stalledCount = runningItems.filter((item) => item.stalledSince != null).length;
   return {
     attentionItems,
     runningItems,
     completedUnreadItems,
     runningCount: runningItems.length,
+    stalledCount,
     completedUnreadCount: completedUnreadItems.length,
     shouldShowIsland: attentionItems.length > 0 || runningItems.length > 0,
   };

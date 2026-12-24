@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 
 import { fakeTimers, render } from "../../../test/render";
 import { I18nProvider } from "../../i18n/I18nProvider";
@@ -460,5 +460,126 @@ describe("SidebarStatusFilterBar & SidebarThreadRow unread visual contract", () 
     expect(
       settledScreen.container.querySelector(`[data-sidebar-row="${failedKey}"]`)?.textContent,
     ).toContain("Failed");
+  });
+
+  it("renders static stalled warning indicator across all four SidebarThreadRow variants", async () => {
+    const stalledAt = "2026-12-23T09:50:00.000Z";
+    const stalledSelf = makeRowThread("t-stalled-self", {
+      runtime: {
+        status: "running",
+        activeRunId: RunId.make("run-stalled"),
+        activityStartedAt: stalledAt,
+        stalledSince: stalledAt,
+      } as never,
+    });
+    const stalledSubagentParent = makeRowThread("t-stalled-parent", {
+      runtime: {
+        status: "idle",
+        activeRunId: null,
+        activityStartedAt: null,
+      } as never,
+      stalledSubagentSince: stalledAt,
+    });
+    const stalledReadyParent = makeRowThread("t-stalled-ready-parent", {
+      runtime: null,
+      settledOverride: null,
+      stalledSubagentSince: stalledAt,
+    });
+
+    const baseProps = {
+      layout: DEFAULT_SIDEBAR_ROW_LAYOUT,
+      variantAction: "settle" as const,
+      settlementSupported: true,
+      snoozeSupported: true,
+      pinningSupported: true,
+      isPinned: false,
+      dropVerb: null,
+      dragOverPinned: false,
+      sweepAction: null,
+      snoozeWakeLabelText: null,
+      wokeAt: null,
+      isActive: false,
+      isRouteThread: false,
+      readOpensPullRequestsInRightPanel: () => false,
+      jumpLabel: null,
+      environmentLabel: null,
+      environmentMachine: "desktop" as const,
+      project: null,
+      projectDisplayName: "Yoyo Studio",
+      providerEntryByInstanceId: new Map(),
+      timestampFormat: "24-hour" as const,
+      onThreadClick: vi.fn(),
+      onThreadActivate: vi.fn(),
+      onStartRename: vi.fn(),
+      onRenameTitleChange: vi.fn(),
+      onCommitRename: vi.fn(),
+      onCancelRename: vi.fn(),
+      isRenaming: false,
+      renamingTitle: "",
+      onContextMenu: vi.fn(),
+      onSettle: vi.fn(),
+      onActionSweepStart: vi.fn(),
+      onUnsettle: vi.fn(),
+      onSnooze: vi.fn(),
+      onUnsnooze: vi.fn(),
+      onUnpin: vi.fn(),
+      onAcknowledgeWoke: vi.fn(),
+      preview: true,
+    };
+
+    for (const variant of ["card", "slim", "folder", "folder-multiline"] as const) {
+      await using screen = await render(
+        <I18nProvider>
+          <TooltipProvider>
+            <SharedTooltipProvider>
+              <ul>
+                <SidebarThreadRow {...baseProps} variant={variant} thread={stalledSelf} />
+                <SidebarThreadRow {...baseProps} variant={variant} thread={stalledSubagentParent} />
+                <SidebarThreadRow {...baseProps} variant={variant} thread={stalledReadyParent} />
+              </ul>
+            </SharedTooltipProvider>
+          </TooltipProvider>
+        </I18nProvider>,
+      );
+
+      const selfRow = screen.container.querySelector(`[data-sidebar-row="${ENV}:t-stalled-self"]`);
+      const parentRow = screen.container.querySelector(
+        `[data-sidebar-row="${ENV}:t-stalled-parent"]`,
+      );
+      const readyParentRow = screen.container.querySelector(
+        `[data-sidebar-row="${ENV}:t-stalled-ready-parent"]`,
+      );
+      expect(selfRow?.getAttribute("data-thread-stalled")).toBe("true");
+      expect(selfRow?.textContent).toContain("Stalled");
+      expect(parentRow?.getAttribute("data-thread-stalled")).toBe("true");
+      expect(parentRow?.textContent).toContain("Subagent stalled");
+      expect(readyParentRow?.getAttribute("data-thread-stalled")).toBe("true");
+      expect(readyParentRow?.textContent).toContain("Subagent stalled");
+    }
+
+    // Slim variant still surfaces Stalled even when active or when woken from snooze.
+    await using slimEdgeScreen = await render(
+      <I18nProvider>
+        <TooltipProvider>
+          <SharedTooltipProvider>
+            <ul>
+              <SidebarThreadRow
+                {...baseProps}
+                variant="slim"
+                isActive
+                wokeAt="2026-12-23T09:45:00.000Z"
+                thread={stalledSelf}
+              />
+            </ul>
+          </SharedTooltipProvider>
+        </TooltipProvider>
+      </I18nProvider>,
+    );
+    const activeSlimRow = slimEdgeScreen.container.querySelector(
+      `[data-sidebar-row="${ENV}:t-stalled-self"]`,
+    );
+    expect(activeSlimRow?.getAttribute("data-thread-stalled")).toBe("true");
+    expect(activeSlimRow?.textContent).toContain("Stalled");
+    expect(activeSlimRow?.textContent).not.toContain("Woke");
   });
 });
