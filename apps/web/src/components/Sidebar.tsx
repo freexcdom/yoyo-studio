@@ -313,6 +313,7 @@ import { ProjectFavicon } from "./ProjectFavicon";
 import { deriveProviderEntriesByEnvironment } from "../providerInstances";
 import { useStableCallback } from "../hooks/useStableCallback";
 import {
+  resolveCrossProjectJumpScopeKeys,
   resolveSidebarRouteReveal,
   type SidebarRouteReveal,
   useActiveRowReveal,
@@ -1921,7 +1922,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     delegatedUnderParent,
     findThread: (key) => threads.find((candidate) => threadShellKey(candidate) === key),
   });
-  const projectScopeKeys = revealWidensScope ? [] : chosenProjectScopeKeys;
+  const revealTargetThread =
+    revealWidensScope && routeRowThreadKey !== null
+      ? threads.find((candidate) => threadShellKey(candidate) === routeRowThreadKey)
+      : undefined;
+  const revealNextScopeKeys = revealWidensScope
+    ? (resolveCrossProjectJumpScopeKeys({
+        scopedProjectKeys: chosenScopeProjectKeys,
+        targetScopedProjectKey:
+          revealTargetThread === undefined
+            ? null
+            : `${revealTargetThread.environmentId}:${revealTargetThread.projectId}`,
+        scopeGroups,
+      }) ?? [])
+    : null;
+  const revealTargetProjectGroup =
+    revealNextScopeKeys !== null && revealNextScopeKeys.length === 1
+      ? (scopeGroups.find((project) => project.projectKey === revealNextScopeKeys[0]) ?? null)
+      : null;
+  const revealNextScopeKey = revealNextScopeKeys === null ? null : revealNextScopeKeys.join("\n");
+  const projectScopeKeys = revealNextScopeKeys ?? chosenProjectScopeKeys;
   const projectScopeKey = projectScopeKeys.length === 0 ? null : projectScopeKeys.join("\n");
   const singleScopedProjectKey =
     projectScopeKeys.length === 1 ? (projectScopeKeys[0] ?? null) : null;
@@ -1934,16 +1954,20 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         ? projectScopeKeys.filter((candidate) => candidate !== key)
         : [...projectScopeKeys, key],
     );
-  // The widened scope outlives the reveal, so it is written back to the persisted
+  // The switched scope outlives the reveal, so it is written back to the persisted
   // scope. Route changes arrive from history, links and the palette, and only this
-  // component holds the project groups that decide a widening, so no single
+  // component holds the project groups that decide the target scope, so no single
   // navigation handler can make the write.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- writes a route reveal's widened project scope back to the persisted sidebar scope and clears selection
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- writes a route reveal's switched project scope back to the persisted sidebar scope and clears selection
   useEffect(() => {
-    if (!revealWidensScope) return;
+    if (revealNextScopeKey === null) return;
+    const nextKeys = revealNextScopeKey.length === 0 ? [] : revealNextScopeKey.split("\n");
     clearSelection();
-    setPersistedProjectScopeKeys([]);
-  }, [clearSelection, revealWidensScope, setPersistedProjectScopeKeys]);
+    setPersistedProjectScopeKeys(nextKeys);
+    if (nextKeys.length === 1 && nextKeys[0]) {
+      sidebarDepartmentFilterStore.getState().clearProjectFilter(nextKeys[0]);
+    }
+  }, [clearSelection, revealNextScopeKey, setPersistedProjectScopeKeys]);
   const revealActiveRow = useActiveRowReveal(
     routeReveal,
     routeRowThreadKey,
@@ -2007,9 +2031,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     matches: (item, query) =>
       projectScopeFilter.contains(item, query, (candidate) => candidate.label),
   });
-  const scopedProjectGroups = revealWidensScope ? [] : chosenProjectGroups;
+  const scopedProjectGroups =
+    revealNextScopeKeys !== null
+      ? revealTargetProjectGroup !== null
+        ? [revealTargetProjectGroup]
+        : []
+      : chosenProjectGroups;
   const scopedProjectRefs = scopedProjectGroups.flatMap((project) => project.memberProjectRefs);
-  const scopedProjectKeys = revealWidensScope ? null : chosenScopeProjectKeys;
+  const scopedProjectKeys =
+    revealNextScopeKeys !== null
+      ? revealTargetProjectGroup !== null
+        ? new Set(
+            revealTargetProjectGroup.memberProjectRefs.map(
+              (projectRef) => `${projectRef.environmentId}:${projectRef.projectId}`,
+            ),
+          )
+        : null
+      : chosenScopeProjectKeys;
   const threadSearch = useThreadSearch(
     connectedEnvironmentIds,
     threadSearchQuery,
@@ -2610,11 +2648,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
   const handleJumpToLatestDing = useStableCallback((target: SidebarJumpTarget) => {
     clearThreadDing(target.key);
-    const targetProjectKey = `${target.threadRef.environmentId}:${target.projectId}`;
-    if (scopedProjectKeys !== null && !scopedProjectKeys.has(targetProjectKey)) {
-      setProjectScopeKeys([]);
-    }
-    if (departmentFilterModel.activeFilter.kind !== "all") {
+    const nextScopeKeys = resolveCrossProjectJumpScopeKeys({
+      scopedProjectKeys,
+      targetScopedProjectKey: `${target.threadRef.environmentId}:${target.projectId}`,
+      scopeGroups,
+    });
+    if (nextScopeKeys !== null) {
+      setProjectScopeKeys(nextScopeKeys);
+      if (nextScopeKeys.length === 1 && nextScopeKeys[0]) {
+        sidebarDepartmentFilterStore.getState().clearProjectFilter(nextScopeKeys[0]);
+      }
+    } else if (departmentFilterModel.activeFilter.kind !== "all") {
       setDepartmentFilter(SIDEBAR_DEPARTMENT_FILTER_ALL);
     }
     if (statusFilter !== "all") {

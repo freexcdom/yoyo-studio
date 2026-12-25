@@ -132,3 +132,26 @@ export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
     filterSidebarV2VisibleThreads([thread], null, delegatedUnderParent).length === 1;
   return { pendingKey, widensScope };
 }
+
+/** Switches a narrowed project scope directly to the jumped thread's project, or falls back to All Projects when unpickable. */
+export function resolveCrossProjectJumpScopeKeys(input: {
+  readonly scopedProjectKeys: ReadonlySet<string> | null;
+  readonly targetScopedProjectKey: string | null;
+  readonly scopeGroups: ReadonlyArray<{
+    readonly projectKey: string;
+    readonly memberProjectRefs: ReadonlyArray<{
+      readonly environmentId: string;
+      readonly projectId: string;
+    }>;
+  }>;
+}): readonly string[] | null {
+  const { scopedProjectKeys, targetScopedProjectKey, scopeGroups } = input;
+  if (scopedProjectKeys === null || targetScopedProjectKey === null) return null;
+  if (scopedProjectKeys.has(targetScopedProjectKey)) return null;
+  const targetGroup = scopeGroups.find((group) =>
+    group.memberProjectRefs.some(
+      (ref) => `${ref.environmentId}:${ref.projectId}` === targetScopedProjectKey,
+    ),
+  );
+  return targetGroup ? [targetGroup.projectKey] : [];
+}

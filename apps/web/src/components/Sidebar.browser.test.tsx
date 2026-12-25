@@ -78,6 +78,7 @@ import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
 import { SidebarProvider } from "./ui/sidebar";
 import { toastManager } from "./ui/toast";
 import { appendPendingKeys, clearPendingKeysWhere, usePendingKeys } from "./chat/pendingKeys";
+import { clearAllThreadDings, recordThreadDing } from "../state/threadDingStore";
 
 vi.mock(import("../state/olderSettledShelf"), async (original) => {
   const actual = await original();
@@ -2872,4 +2873,154 @@ describe("sidebar thread card layout", () => {
       ).not.toBe("");
     },
   );
+});
+
+describe("cross-project ding jump scope preservation", () => {
+  it("switches directly to the target project instead of All Projects when scoped to another project, and keeps All Projects when already unfiltered", async () => {
+    await using _viewport = await useDesktopViewport();
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: false,
+    });
+    const ui = useUiStateStore.getState();
+    const previousScope = ui.sidebarProjectScopeKeys;
+    stack.defer(() => ui.setSidebarProjectScopeKeys(previousScope));
+    stack.defer(() => clearAllThreadDings());
+
+    const alpha = project("alpha");
+    const beta = project("beta");
+    const groups = buildSidebarProjectSnapshots({
+      projects: [alpha, beta],
+      settings: {
+        sidebarProjectGroupingMode: DEFAULT_CLIENT_SETTINGS.sidebarProjectGroupingMode,
+        sidebarProjectGroupingOverrides: DEFAULT_CLIENT_SETTINGS.sidebarProjectGroupingOverrides,
+      },
+      primaryEnvironmentId: alpha.environmentId,
+      resolveEnvironmentLabel: () => null,
+    });
+    const alphaScopeKey = groups.find((group) =>
+      group.memberProjectRefs.some((ref) => ref.projectId === alpha.id),
+    )!.projectKey;
+    const betaScopeKey = groups.find((group) =>
+      group.memberProjectRefs.some((ref) => ref.projectId === beta.id),
+    )!.projectKey;
+
+    const alphaThread = makeThreadFixture({
+      environmentId: alpha.environmentId,
+      projectId: alpha.id,
+      id: ThreadId.make("thread-alpha"),
+      title: "Alpha Main Thread",
+      lastVisitedAt: "2026-12-25T10:00:00.000Z",
+      runtime: null,
+    });
+    const betaDingedThread = makeThreadFixture({
+      environmentId: beta.environmentId,
+      projectId: beta.id,
+      id: ThreadId.make("thread-beta-ding"),
+      title: "Beta Finished Task",
+      lastVisitedAt: "2026-12-25T09:00:00.000Z",
+      runtime: null,
+      latestRun: {
+        runId: "run:beta-1" as never,
+        status: "completed",
+        requestedAt: "2026-12-25T09:50:00.000Z",
+        startedAt: "2026-12-25T09:50:00.000Z",
+        completedAt: "2026-12-25T10:05:00.000Z",
+        assistantMessageId: null,
+      },
+    });
+    const alphaRef = scopeThreadRef(alphaThread.environmentId, alphaThread.id);
+    const serverConfig = {
+      scratchWorkspaceRoot: null,
+      shellThreadFamilies: false,
+      environment: {
+        capabilities: { projectOrganization: true },
+      },
+    } as unknown as EnvironmentServerConfig;
+
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      {
+        environmentId: alpha.environmentId,
+        label: "yoyo",
+      },
+    ] as unknown as ReturnType<typeof useEnvironmentIdentities>);
+    vi.mocked(useServerConfigs).mockReturnValue(new Map([[alpha.environmentId, serverConfig]]));
+    vi.mocked(useProjects).mockReturnValue([alpha, beta]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([alphaThread, betaDingedThread]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: alphaRef,
+    });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: {
+        environmentId: alpha.environmentId,
+        projectId: alpha.id,
+      },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: alphaRef,
+    });
+
+    // Case 1: Scoped to Alpha -> clicking Beta's ding jump switches directly to Beta (not All Projects).
+    ui.setSidebarProjectScopeKeys([alphaScopeKey]);
+    recordThreadDing(
+      scopedThreadKey(scopeThreadRef(betaDingedThread.environmentId, betaDingedThread.id)),
+    );
+
+    await using scopedScreen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+      { router: "/local/thread-alpha" },
+    );
+
+    const jumpBtn = scopedScreen.getByTestId("sidebar-jump-latest-ding");
+    await expect.element(jumpBtn).toBeVisible();
+    await userEvent.click(jumpBtn);
+
+    expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual([betaScopeKey]);
+
+    // Case 2: Already in All Projects -> clicking Beta's ding jump stays in All Projects ([]).
+    ui.setSidebarProjectScopeKeys([]);
+    recordThreadDing(
+      scopedThreadKey(scopeThreadRef(betaDingedThread.environmentId, betaDingedThread.id)),
+    );
+
+    await using allScreen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+      { router: "/local/thread-alpha" },
+    );
+
+    const allJumpBtn = allScreen.getByTestId("sidebar-jump-latest-ding");
+    await expect.element(allJumpBtn).toBeVisible();
+    await userEvent.click(allJumpBtn);
+
+    expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual([]);
+
+    // Case 3: Unsuppressed route reveal while scoped to Alpha -> switches directly to Beta (not All Projects).
+    const betaRef = scopeThreadRef(betaDingedThread.environmentId, betaDingedThread.id);
+    ui.setSidebarProjectScopeKeys([alphaScopeKey]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: betaRef,
+    });
+    await using revealScreen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: scopedThreadKey(alphaRef), pendingKey: null }} />
+      </SidebarProvider>,
+      { router: "/local/thread-beta-ding" },
+    );
+    await expect.element(revealScreen.getByText("Beta Finished Task")).toBeVisible();
+    await vi.waitFor(() => {
+      expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual([betaScopeKey]);
+    });
+  });
 });

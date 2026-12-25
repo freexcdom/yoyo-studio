@@ -60,6 +60,7 @@ import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures
 import {
   completeSidebarRouteReveal,
   pendingSidebarRouteReveal,
+  resolveCrossProjectJumpScopeKeys,
   resolveSidebarRouteReveal,
 } from "./sidebar/routeReveal";
 
@@ -1670,6 +1671,59 @@ describe("resolveSidebarRouteReveal", () => {
         findThread,
       }),
     ).toEqual({ pendingKey: hiddenKey, widensScope: false });
+  });
+});
+
+describe("resolveCrossProjectJumpScopeKeys", () => {
+  const scopeGroups = [
+    {
+      projectKey: "logical:alpha",
+      memberProjectRefs: [{ environmentId: "env-1", projectId: "proj-alpha" }],
+    },
+    {
+      projectKey: "logical:beta",
+      memberProjectRefs: [{ environmentId: "env-1", projectId: "proj-beta" }],
+    },
+  ];
+
+  it("switches directly to the target project instead of All Projects when scoped to another project", () => {
+    expect(
+      resolveCrossProjectJumpScopeKeys({
+        scopedProjectKeys: new Set(["env-1:proj-alpha"]),
+        targetScopedProjectKey: "env-1:proj-beta",
+        scopeGroups,
+      }),
+    ).toEqual(["logical:beta"]);
+  });
+
+  it("keeps All Projects unchanged when already viewing All Projects", () => {
+    expect(
+      resolveCrossProjectJumpScopeKeys({
+        scopedProjectKeys: null,
+        targetScopedProjectKey: "env-1:proj-beta",
+        scopeGroups,
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps the current project scope unchanged when target is already inside it", () => {
+    expect(
+      resolveCrossProjectJumpScopeKeys({
+        scopedProjectKeys: new Set(["env-1:proj-beta"]),
+        targetScopedProjectKey: "env-1:proj-beta",
+        scopeGroups,
+      }),
+    ).toBeNull();
+  });
+
+  it("falls back to All Projects when target belongs to an archived or unpickable project", () => {
+    expect(
+      resolveCrossProjectJumpScopeKeys({
+        scopedProjectKeys: new Set(["env-1:proj-alpha"]),
+        targetScopedProjectKey: "env-1:proj-archived",
+        scopeGroups,
+      }),
+    ).toEqual([]);
   });
 });
 
