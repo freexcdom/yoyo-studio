@@ -14,7 +14,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { parseRateTable, priceUsage } from "../../usage/usagePricing.ts";
 
-import { makeAntigravityUsageCache, readAntigravityUsage } from "./antigravityUsageReader.ts";
+import {
+  antigravityRateModel,
+  makeAntigravityUsageCache,
+  readAntigravityUsage,
+} from "./antigravityUsageReader.ts";
 
 const openDatabase = Effect.fn("openDatabase")(function* (filename: string) {
   const context = yield* Layer.build(NodeSqliteClient.layer({ filename }));
@@ -883,5 +887,55 @@ describe("readAntigravityUsage", () => {
       assert.deepStrictEqual(records(third), records(first));
       assert.strictEqual(mainStatCalls, 1);
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "maps Gemini -s/-b/-h/-xhigh and stacked routing suffixes to base model without touching non-Gemini -h",
+    () =>
+      Effect.gen(function* () {
+        assert.strictEqual(antigravityRateModel("gemini-4-neon-s"), "gemini-4-neon");
+        assert.strictEqual(antigravityRateModel("Gemini-4-Neon-S"), "gemini-4-neon");
+        assert.strictEqual(antigravityRateModel("gemini-4-neon-b"), "gemini-4-neon");
+        assert.strictEqual(antigravityRateModel("gemini-4-neon-h"), "gemini-4-neon");
+        assert.strictEqual(antigravityRateModel("gemini-4-neon-xhigh"), "gemini-4-neon");
+        assert.strictEqual(antigravityRateModel("gemini-4-neon-s-high"), "gemini-4-neon");
+        assert.strictEqual(
+          antigravityRateModel("gemini-4-hydrogen-tiered-high"),
+          "gemini-4-hydrogen",
+        );
+        assert.strictEqual(antigravityRateModel("gemini-3-flash-agent-high"), "gemini-3.5-flash");
+        assert.strictEqual(antigravityRateModel("glm-4.7-h"), "glm-4.7-h");
+        assert.strictEqual(antigravityRateModel("command-r"), "command-r");
+        assert.strictEqual(antigravityRateModel("foo-trial"), "foo-trial");
+        assert.strictEqual(antigravityRateModel("bar-n"), "bar-n");
+
+        const path = yield* Path.Path;
+        const dir = yield* tempDir;
+        yield* seedDatabase(path.join(dir, "neon-variants.db"), (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              new Uint8Array(protoBytes(1, protoText(19, "gemini-4-neon-s"))),
+            ]);
+            yield* db.run("INSERT INTO steps VALUES (?, ?)", [
+              0,
+              new Uint8Array(protoBytes(9, protoNumber(2, 100))),
+            ]);
+            yield* db.run("INSERT INTO steps VALUES (?, ?)", [
+              1,
+              new Uint8Array(protoBytes(9, [...protoNumber(1, 1533), ...protoNumber(2, 200)])),
+            ]);
+          }),
+        );
+        const result = yield* readAntigravityUsage(dir, 0);
+        assert.deepStrictEqual(
+          records(result).map(({ model, rateModel }) => [model, rateModel]),
+          [
+            ["gemini-4-neon-s", "gemini-4-neon"],
+            ["gemini-4-neon", undefined],
+          ],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

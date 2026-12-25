@@ -551,4 +551,108 @@ describe("sessionStats", () => {
     expect(overridden.estimatedCostUsd).toBeCloseTo(0.441, 6);
     expect(overridden.estimatedCacheSavingsUsd).toBeCloseTo(0.309, 6);
   });
+
+  it("prefers live server rates over reference fallbacks, prices Antigravity variants, and extracts run efforts", () => {
+    expect(lookupSessionModelRate("gemini-4-neon-s")).toEqual({
+      input: 3,
+      cacheRead: 0.15,
+      cacheWrite: 3,
+      output: 15,
+    });
+    expect(lookupSessionModelRate("gemini-4-helium")).toEqual({
+      input: 1.5,
+      cacheRead: 0.075,
+      cacheWrite: 1.5,
+      output: 7.5,
+    });
+
+    const liveRates = {
+      "brand-new-model": { input: 4, cacheRead: 0.4, cacheWrite: 5, output: 20 },
+    };
+    const pt = ProviderThreadId.make("pt-live");
+    const stats = deriveThreadSessionStats({
+      runs: [
+        {
+          id: RunId.make("run-live-1"),
+          status: "completed",
+          startedAt: dt("2026-12-25T10:00:00.000Z"),
+          completedAt: dt("2026-12-25T10:00:10.000Z"),
+          providerThreadId: pt,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "brand-new-model",
+            options: [{ id: "effort", value: "xhigh" }],
+          },
+        },
+      ],
+      providerTurns: [
+        {
+          id: ProviderTurnId.make("turn-live-1"),
+          providerThreadId: pt,
+          status: "completed",
+          startedAt: dt("2026-12-25T10:00:00.000Z"),
+          completedAt: dt("2026-12-25T10:00:10.000Z"),
+          model: "brand-new-model",
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 100_000,
+            cachedInputTokens: 50_000,
+            cacheCreationTokens: 0,
+            outputTokens: 10_000,
+          },
+        },
+      ],
+      liveRates,
+    });
+    expect(stats.pricingStatus).toBe("complete");
+    // (50k*4 + 50k*0.4 + 10k*20)/1M = 0.2 + 0.02 + 0.2 = $0.42
+    expect(stats.estimatedCostUsd).toBeCloseTo(0.42, 6);
+    expect(stats.models[0]?.efforts).toEqual(["xhigh"]);
+
+    // Non-Gemini models ending in -r / -n / -trial must never be stripped to unrelated models.
+    expect(
+      lookupSessionModelRate("command-r", {
+        command: { inputCostPerMillionTokens: 99, outputCostPerMillionTokens: 99 },
+      }),
+    ).toBeNull();
+
+    // Snapshot turn model IDs still inherit effort from the normalized run model selection.
+    const ptSnapshot = ProviderThreadId.make("pt-snap");
+    const snapshotStats = deriveThreadSessionStats({
+      runs: [
+        {
+          id: RunId.make("run-snap-1"),
+          status: "completed",
+          startedAt: dt("2026-12-25T10:00:00.000Z"),
+          completedAt: dt("2026-12-25T10:00:05.000Z"),
+          providerThreadId: ptSnapshot,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-sonnet-4-6",
+            options: [{ id: "effort", value: "high" }],
+          },
+        },
+      ],
+      providerTurns: [
+        {
+          id: ProviderTurnId.make("turn-snap-1"),
+          providerThreadId: ptSnapshot,
+          status: "completed",
+          startedAt: dt("2026-12-25T10:00:00.000Z"),
+          completedAt: dt("2026-12-25T10:00:05.000Z"),
+          model: "claude-sonnet-4-6-20260217",
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 10_000,
+            outputTokens: 1_000,
+          },
+        },
+      ],
+    });
+    expect(snapshotStats.models[0]?.efforts).toEqual(["high"]);
+  });
 });

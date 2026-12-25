@@ -5,6 +5,7 @@ import type { UsageSpeed } from "@t3tools/provider-core/server/usage";
 import {
   cacheSavingsUsd,
   createOverrideRateTable,
+  lookupModelRatePerMillion,
   lookupRate,
   parseRateTable,
   priceUsage,
@@ -426,5 +427,109 @@ describe("usage pricing", () => {
     });
 
     expect(lookupRate(table, "example-model")).toBeNull();
+  });
+
+  it("follows LiteLLM alias_of entries (including gemini-4-helium) and survives cycles", () => {
+    const table = parseRateTable({
+      "gemini/gemini-helium": rate(1.5e-6, 7.5e-8),
+      "gemini/gemini-4-helium": { alias_of: "gemini/gemini-helium" },
+      "vertex_ai/gemini-4-helium": { alias_of: "gemini/gemini-4-helium" },
+      "gemini/cycle-a": { alias_of: "gemini/cycle-b" },
+      "gemini/cycle-b": { alias_of: "gemini/cycle-a" },
+      "reseller/aliased-model": rate(9e-6, 9e-7),
+      "openai/real-model": rate(2e-6, 2e-7),
+      "openai/aliased-model": { alias_of: "openai/real-model" },
+    });
+
+    expect(lookupRate(table, "gemini/gemini-4-helium")).toMatchObject({
+      inputCostPerToken: 1.5e-6,
+      outputCostPerToken: 7.5e-6,
+      cacheReadCostPerToken: 7.5e-8,
+    });
+    expect(lookupRate(table, "gemini-4-helium")).toMatchObject({
+      inputCostPerToken: 1.5e-6,
+      outputCostPerToken: 7.5e-6,
+      cacheReadCostPerToken: 7.5e-8,
+    });
+    expect(lookupRate(table, "cycle-a")).toBeNull();
+    // Maker alias_of beats a reseller's price for the bare name.
+    const aliased = lookupRate(table, "aliased-model");
+    expect(aliased?.inputCostPerToken).toBeCloseTo(2e-6, 12);
+    expect(aliased?.outputCostPerToken).toBeCloseTo(10e-6, 12);
+  });
+
+  it("resolves live per-million rates via overrides, aliases, and fallback mappers", () => {
+    const table = parseRateTable({
+      "gemini/gemini-4-neon": rate(3e-6, 1.5e-7),
+      "gemini/gemini-helium": rate(1.5e-6, 7.5e-8),
+      "gemini/gemini-4-helium": { alias_of: "gemini/gemini-helium" },
+    });
+    const overrides = createOverrideRateTable({
+      "custom-override": {
+        inputCostPerMillionTokens: 5,
+        cacheReadCostPerMillionTokens: 0.5,
+        cacheWriteCostPerMillionTokens: 6,
+        outputCostPerMillionTokens: 25,
+      },
+    });
+    const aliases = new Map([["my-helium", "gemini-4-helium"]]);
+
+    expect(lookupModelRatePerMillion(table, "custom-override", { overrides })).toEqual({
+      input: 5,
+      cacheRead: 0.5,
+      cacheWrite: 6,
+      output: 25,
+    });
+    expect(lookupModelRatePerMillion(table, "my-helium", { aliases })).toMatchObject({
+      input: 1.5,
+      cacheRead: 0.075,
+      output: 7.5,
+    });
+    expect(
+      lookupModelRatePerMillion(table, "gemini-4-neon-s", {
+        fallbackRateModels: [(model) => model.replace(/-s$/, "")],
+      }),
+    ).toMatchObject({
+      input: 3,
+      cacheRead: 0.15,
+      output: 15,
+    });
+
+    // Pre-alias and normalized overrides match consistently with chat session stats.
+    const preAliasOverrides = createOverrideRateTable({
+      "my-helium": {
+        inputCostPerMillionTokens: 9,
+        cacheReadCostPerMillionTokens: 0.9,
+        cacheWriteCostPerMillionTokens: 10,
+        outputCostPerMillionTokens: 45,
+      },
+      "gpt-6.3-astra": {
+        inputCostPerMillionTokens: 6,
+        cacheReadCostPerMillionTokens: 0.6,
+        cacheWriteCostPerMillionTokens: 7.5,
+        outputCostPerMillionTokens: 30,
+      },
+    });
+    expect(
+      lookupModelRatePerMillion(table, "my-helium", {
+        overrides: preAliasOverrides,
+        aliases,
+      }),
+    ).toEqual({
+      input: 9,
+      cacheRead: 0.9,
+      cacheWrite: 10,
+      output: 45,
+    });
+    expect(
+      lookupModelRatePerMillion(table, "openai.gpt-6.3-astra", {
+        overrides: preAliasOverrides,
+      }),
+    ).toEqual({
+      input: 6,
+      cacheRead: 0.6,
+      cacheWrite: 7.5,
+      output: 30,
+    });
   });
 });

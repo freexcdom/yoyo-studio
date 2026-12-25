@@ -128,27 +128,53 @@ const MODEL_IDS: Record<number, string> = {
   1417: "gemini-4-argon",
   1418: "gemini-4-argon",
   1419: "gemini-4-argon",
+  1427: "gemini-4-carbon",
+  1437: "gemini-4-carbon",
+  1525: "gemini-4-hydrogen",
+  1526: "gemini-4-hydrogen",
+  1527: "gemini-4-hydrogen",
   1532: "gemini-4-neon",
+  1533: "gemini-4-neon",
   1537: "gemini-pro-orchestrator-neon",
+  1667: "gemini-pro-orchestrator",
+  1669: "gemini-4-hydrogen-orchestrator",
+  1681: "gemini-pro-orchestrator-argon",
 };
 
-// Effort and routing variants share the base model's price.
-export const antigravityRateModel = (model: string) => {
-  const base = model.replace(
-    /(?:-(?:extra-low|low|medium|high|tiered|control|thinking|agent|orchestrator))+$/,
-    "",
-  );
-  return /^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/.test(model)
-    ? "gemini-3.5-flash"
-    : model === "gemini-3.7-flash-safety-le"
-      ? "gemini-3.7-flash"
-      : model === "gemini-pro-orchestrator-neon"
-        ? "gemini-4-neon"
-        : model === "gemini-pro-orchestrator-g1-pro"
-          ? "gemini-4-argon"
-          : base === "gemini-3-flash"
-            ? "gemini-3-flash-preview"
-            : base;
+const ANTIGRAVITY_UNIVERSAL_EFFORT_SUFFIX = /-(?:extra-low|xhigh|low|medium|high|thinking)$/;
+const ANTIGRAVITY_GEMINI_ROUTING_SUFFIX = /-(?:tiered|control|agent|orchestrator|trial|[bhsnr])$/;
+
+function antigravityAliasBase(model: string): string | null {
+  if (/^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/.test(model)) return "gemini-3.5-flash";
+  if (model === "gemini-3.7-flash-safety-le") return "gemini-3.7-flash";
+  if (model === "gemini-pro-orchestrator-neon") return "gemini-4-neon";
+  if (model === "gemini-pro-orchestrator-argon" || model === "gemini-pro-orchestrator-g1-pro") {
+    return "gemini-4-argon";
+  }
+  if (model === "gemini-pro-orchestrator") return "gemini-4-carbon";
+  if (model === "gemini-3-flash") return "gemini-3-flash-preview";
+  return null;
+}
+
+// Effort and routing variants share the base model's price. Routing suffixes
+// (`-b/-h/-s/-n/-r/-trial/-tiered/-control/-agent/-orchestrator`) stay Gemini-only so
+// non-Gemini IDs such as `command-r` or `glm-4.7-h` are never stripped.
+export const antigravityRateModel = (model: string): string => {
+  let current = model.trim().toLowerCase();
+  for (let steps = 0; steps < 16; steps += 1) {
+    const aliased = antigravityAliasBase(current);
+    if (aliased !== null) return aliased;
+    const afterEffort = current.replace(ANTIGRAVITY_UNIVERSAL_EFFORT_SUFFIX, "");
+    const stripped =
+      afterEffort !== current
+        ? afterEffort
+        : current.startsWith("gemini-")
+          ? current.replace(ANTIGRAVITY_GEMINI_ROUTING_SUFFIX, "")
+          : current;
+    if (stripped === current || stripped.length === 0) return current;
+    current = stripped;
+  }
+  return antigravityAliasBase(current) ?? current;
 };
 
 function withRateModel(record: UsageRecord): UsageRecord {

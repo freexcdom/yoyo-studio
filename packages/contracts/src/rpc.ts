@@ -499,7 +499,16 @@ import {
   AntigravityUsageStatus,
   AntigravityUsageStatusInput,
 } from "./antigravityUsage.ts";
-import { UsagePricing, UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
+import {
+  UsageBreakdownInput,
+  UsageBreakdownResult,
+  UsageModelRatesInput,
+  UsageModelRatesResult,
+  UsagePricing,
+  UsageReadError,
+  UsageSummary,
+  UsageSummaryInput,
+} from "./usage.ts";
 import {
   StorageCleanupReport,
   DatabaseReclaimError,
@@ -738,6 +747,8 @@ export const WS_METHODS = {
   serverReportClientActivity: "server.reportClientActivity",
   serverGetUsageSummary: "server.getUsageSummary",
   serverRefreshUsageRates: "server.refreshUsageRates",
+  serverGetUsageModelRates: "server.getUsageModelRates",
+  serverGetUsageBreakdown: "server.getUsageBreakdown",
   serverGetAntigravityUsageStatus: "server.getAntigravityUsageStatus",
   serverCheckAntigravityOfficialQuota: "server.checkAntigravityOfficialQuota",
   serverListAgentRules: "server.listAgentRules",
@@ -1350,6 +1361,18 @@ const WsServerRefreshUsageRatesRpc = Rpc.make(WS_METHODS.serverRefreshUsageRates
   payload: Schema.Struct({}),
   success: UsagePricing,
   error: EnvironmentAuthorizationError,
+});
+
+const WsServerGetUsageModelRatesRpc = Rpc.make(WS_METHODS.serverGetUsageModelRates, {
+  payload: UsageModelRatesInput,
+  success: UsageModelRatesResult,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsServerGetUsageBreakdownRpc = Rpc.make(WS_METHODS.serverGetUsageBreakdown, {
+  payload: UsageBreakdownInput,
+  success: UsageBreakdownResult,
+  error: Schema.Union([EnvironmentAuthorizationError, UsageReadError]),
 });
 
 const WsServerGetAntigravityUsageStatusRpc = Rpc.make(WS_METHODS.serverGetAntigravityUsageStatus, {
@@ -2948,6 +2971,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerPrepareTriageRpc,
   WsServerGetUsageSummaryRpc,
   WsServerRefreshUsageRatesRpc,
+  WsServerGetUsageModelRatesRpc,
+  WsServerGetUsageBreakdownRpc,
   WsServerGetAntigravityUsageStatusRpc,
   WsServerCheckAntigravityOfficialQuotaRpc,
   WsServerListAgentRulesRpc,

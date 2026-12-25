@@ -93,6 +93,7 @@ import {
   type ServerProvider,
   type ScopedThreadRef,
   type ThreadId,
+  type UsageProviderKind,
   ProviderInteractionMode,
   resolveIdleCompaction,
   RuntimeMode,
@@ -369,6 +370,7 @@ import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
 import { accountSwitchBannerItem, modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { SessionStatsPopover } from "./chat/SessionStatsPopover";
+import { useUsageModelRates } from "../state/usage";
 import { deriveThreadSessionStats } from "~/lib/sessionStats";
 import {
   deriveTurnTokenBadgesByRunId,
@@ -1975,6 +1977,61 @@ export default function ChatView(props: ChatViewProps) {
           providerSubagentModels,
           reportedModelSelection,
         );
+  const sessionStatsModels: string[] = [];
+  let sessionStatsProvider: UsageProviderKind | undefined;
+  if (isServerThread && serverProjection !== null) {
+    const driverByInstanceId = new Map(
+      providerInstanceEntries.map((entry) => [entry.instanceId, entry.driverKind]),
+    );
+    const detectedProviders = new Set<UsageProviderKind>();
+    let hasUnresolvedProvider = false;
+    const toUsageProvider = (value: string | null | undefined): UsageProviderKind | undefined => {
+      switch (value) {
+        case "claudeAgent":
+        case "claude":
+          return "claude";
+        case "codex":
+        case "grok":
+        case "cursor":
+        case "opencode":
+        case "antigravity":
+        case "pi":
+        case "muse":
+          return value;
+        default:
+          return undefined;
+      }
+    };
+    const recordProvider = (instanceId: ProviderInstanceId | undefined) => {
+      if (instanceId === undefined) return;
+      const mapped = toUsageProvider(driverByInstanceId.get(instanceId) ?? instanceId);
+      if (mapped !== undefined) detectedProviders.add(mapped);
+      else hasUnresolvedProvider = true;
+    };
+    if (activeThread?.modelSelection?.model) {
+      sessionStatsModels.push(activeThread.modelSelection.model);
+      recordProvider(activeThread.modelSelection.instanceId);
+    }
+    for (const run of serverProjection.runs) {
+      if (run.modelSelection.model) sessionStatsModels.push(run.modelSelection.model);
+      recordProvider(run.providerInstanceId);
+    }
+    for (const turn of serverProjection.providerTurns) {
+      if (turn.model) sessionStatsModels.push(turn.model);
+      const firstModel = turn.turnTokenUsage?.models?.[0];
+      if (firstModel) sessionStatsModels.push(firstModel);
+    }
+    if (!hasUnresolvedProvider && detectedProviders.size === 1) {
+      sessionStatsProvider = [...detectedProviders][0];
+    } else if (detectedProviders.size === 0 && !hasUnresolvedProvider) {
+      sessionStatsProvider = toUsageProvider(selectedProvider);
+    }
+  }
+  const liveSessionModelRates = useUsageModelRates(
+    isServerThread ? serverThread.environmentId : null,
+    sessionStatsModels,
+    sessionStatsProvider,
+  );
   const sessionStats =
     isServerThread && serverProjection !== null
       ? deriveThreadSessionStats({
@@ -1985,6 +2042,7 @@ export default function ChatView(props: ChatViewProps) {
           activeRunStartedAt: activeWorkStartedAt,
           priceOverrides: serverConfig?.settings?.usagePriceOverrides,
           modelAliases: serverConfig?.settings?.usageModelAliases,
+          liveRates: liveSessionModelRates,
         })
       : null;
   const turnTokenUsageByRunId =

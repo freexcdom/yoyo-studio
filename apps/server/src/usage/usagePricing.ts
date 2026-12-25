@@ -159,9 +159,12 @@ const FIRST_PARTY_PROVIDERS = new Set([
   "deepseek",
   "gemini",
   "meta",
+  "minimax",
   "mistral",
+  "moonshot",
   "openai",
   "xai",
+  "zai",
 ]);
 
 /** Drops models missing input or output rates to avoid understating cost. */
@@ -169,26 +172,113 @@ export function parseRateTable(document: unknown): RateTable {
   const table = new Map<string, ModelRate>();
   if (typeof document !== "object" || document === null) return table;
 
+  const aliasTargets = new Map<string, string>();
   for (const [name, raw] of Object.entries(document as Record<string, unknown>)) {
     if (typeof raw !== "object" || raw === null) continue;
     const entry = raw as LiteLlmEntry;
-    const standard = readTokenRates(entry, "");
-    if (standard === null) continue;
-
     const key = normalizeRateKey(name);
     if (key.length === 0) continue;
+    const standard = readTokenRates(entry, "");
+    if (standard === null) {
+      const target = entry["alias_of"];
+      if (typeof target === "string") aliasTargets.set(key, normalizeRateKey(target));
+      continue;
+    }
     table.set(key, {
       ...readSpeedRates(entry, standard),
       contextTiers: readContextTiers(entry, standard),
     });
   }
+  const resellerNames = addBareNames(table);
+  const corrections = correctResellerNames(table, aliasTargets, resellerNames);
+  for (const [name, rate] of corrections) table.set(name, rate);
 
+  // Aliases come after priced entries so they cannot void or replace a bare name a priced entry already supplies.
+  const aliases = new Map<string, ModelRate>();
+  for (const key of aliasTargets.keys()) {
+    if (table.has(key)) continue;
+    const end = aliasChainEnd(table, aliasTargets, key);
+    if (end !== undefined) aliases.set(key, table.get(end)!);
+  }
+  for (const [key, rate] of aliases) table.set(key, rate);
+  addBareNames(table);
+
+  return table;
+}
+
+function isFirstParty(key: string): boolean {
+  const slash = key.indexOf("/");
+  return slash !== -1 && FIRST_PARTY_PROVIDERS.has(key.slice(0, slash));
+}
+
+function aliasChainEnd(
+  table: RateTable,
+  aliasTargets: ReadonlyMap<string, string>,
+  key: string,
+): string | undefined {
+  let next = aliasTargets.get(key);
+  // Bounded so a cyclic alias_of chain cannot loop forever.
+  for (let hops = 0; next !== undefined && hops <= aliasTargets.size; hops++) {
+    if (table.has(next)) return next;
+    next = aliasTargets.get(next);
+  }
+  return undefined;
+}
+
+function correctResellerNames(
+  table: RateTable,
+  aliasTargets: ReadonlyMap<string, string>,
+  resellerNames: ReadonlySet<string>,
+): Map<string, ModelRate> {
+  const makerTargets = new Map<string, Set<string>>();
+  for (const key of aliasTargets.keys()) {
+    const name = bareModelName(key);
+    if (table.has(key) || !isFirstParty(key) || !resellerNames.has(name)) continue;
+    const end = aliasChainEnd(table, aliasTargets, key);
+    if (end === undefined) continue;
+    const held = makerTargets.get(name);
+    if (held === undefined) makerTargets.set(name, new Set([end]));
+    else held.add(end);
+  }
+
+  const reaches = (from: string, to: string, seen: Set<string>): boolean => {
+    for (const target of makerTargets.get(from) ?? []) {
+      if (target === to) return true;
+      if (seen.has(target)) continue;
+      seen.add(target);
+      if (reaches(target, to, seen)) return true;
+    }
+    return false;
+  };
+  const corrections = new Map<string, ModelRate>();
+  for (const name of makerTargets.keys()) {
+    if (reaches(name, name, new Set())) corrections.set(name, table.get(name)!);
+  }
+
+  const correct = (name: string): ModelRate => {
+    const targets = makerTargets.get(name);
+    const settled = targets === undefined ? table.get(name)! : corrections.get(name);
+    if (settled !== undefined) return settled;
+    let merged: ModelRate | null | undefined;
+    for (const target of targets!) {
+      const rate = correct(target);
+      merged = merged === undefined ? rate : merged && mergeAliasRate(merged, rate);
+    }
+    const rate = merged ?? table.get(name)!;
+    corrections.set(name, rate);
+    return rate;
+  };
+  for (const name of makerTargets.keys()) correct(name);
+  return corrections;
+}
+
+function addBareNames(table: Map<string, ModelRate>): Set<string> {
   const aliasCandidates = new Map<string, { rate: ModelRate | null; firstParty: boolean }>();
   for (const [key, rate] of table) {
     const slash = key.indexOf("/");
     const alias = slash === -1 ? bedrockBaseModelName(key) : bareModelName(key);
     if (alias.length === 0 || alias === key || table.has(alias)) continue;
-    const firstParty = slash !== -1 && FIRST_PARTY_PROVIDERS.has(key.slice(0, slash));
+    const firstParty = isFirstParty(key);
     const held = aliasCandidates.get(alias);
     if (held === undefined || (firstParty && !held.firstParty)) {
       aliasCandidates.set(alias, { rate, firstParty });
@@ -196,11 +286,13 @@ export function parseRateTable(document: unknown): RateTable {
       aliasCandidates.set(alias, { rate: mergeAliasRate(held.rate, rate), firstParty });
     }
   }
-  for (const [alias, { rate }] of aliasCandidates) {
-    if (rate !== null) table.set(alias, rate);
+  const resellerNames = new Set<string>();
+  for (const [alias, { rate, firstParty }] of aliasCandidates) {
+    if (rate === null) continue;
+    table.set(alias, rate);
+    if (!firstParty) resellerNames.add(alias);
   }
-
-  return table;
+  return resellerNames;
 }
 
 function sameTokenRates(a: TokenRates | null, b: TokenRates | null): boolean {
@@ -412,4 +504,91 @@ export function cacheSavingsUsd(
   if (rate === null) return 0;
   const rates = ratesAt(rate, record.speed, record.totals);
   return record.totals.cachedInputTokens * (rates.inputCostPerToken - rates.cacheReadCostPerToken);
+}
+
+/** Looks up a custom override by exact key first, then normalized bare/snapshot-stripped key. */
+export function lookupOverrideRate(
+  overrides: RateTable | undefined,
+  ...candidates: ReadonlyArray<string | null | undefined>
+): ModelRate | null {
+  if (overrides === undefined || overrides.size === 0) return null;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const trimmed = candidate.trim();
+    if (trimmed.length === 0) continue;
+    const direct = overrides.get(trimmed);
+    if (direct !== undefined) return direct;
+  }
+  const normalizedCandidates = new Set<string>();
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const bare = bareModelName(stripVariantSuffix(normalizeRateKey(candidate))).replace(
+      /^openai\.(?=.+)/u,
+      "",
+    );
+    if (bare.length > 0) {
+      normalizedCandidates.add(bare);
+      normalizedCandidates.add(bare.replace(/(?:-\d{8}|-\d{4}-\d{2}-\d{2}|-latest)$/u, ""));
+    }
+  }
+  for (const [key, rate] of overrides) {
+    const bareKey = bareModelName(stripVariantSuffix(normalizeRateKey(key))).replace(
+      /^openai\.(?=.+)/u,
+      "",
+    );
+    const strippedKey = bareKey.replace(/(?:-\d{8}|-\d{4}-\d{2}-\d{2}|-latest)$/u, "");
+    if (normalizedCandidates.has(bareKey) || normalizedCandidates.has(strippedKey)) {
+      return rate;
+    }
+  }
+  return null;
+}
+
+/** Resolves USD-per-1M rates from overrides, aliases, and the live LiteLLM rate table. */
+export function lookupModelRatePerMillion(
+  table: RateTable,
+  model: string,
+  options?: {
+    readonly overrides?: RateTable;
+    readonly aliases?: ReadonlyMap<string, string>;
+    readonly fallbackRateModels?: ReadonlyArray<(model: string) => string | undefined>;
+  },
+): {
+  readonly input: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly output: number;
+} | null {
+  const trimmed = model.trim();
+  if (trimmed.length === 0) return null;
+  const aliased = options?.aliases?.get(trimmed) ?? trimmed;
+  const directOverride = lookupOverrideRate(options?.overrides, aliased, trimmed);
+  let resolved: ModelRate | null = directOverride ?? lookupRate(table, aliased);
+  if (resolved === null && aliased !== trimmed) {
+    resolved = lookupRate(table, trimmed);
+  }
+  if (resolved === null) {
+    const bare = bareModelName(stripVariantSuffix(normalizeRateKey(aliased))).replace(
+      /^openai\.(?=.+)/u,
+      "",
+    );
+    const strippedSnapshot = bare.replace(/(?:-\d{8}|-\d{4}-\d{2}-\d{2}|-latest)$/u, "");
+    resolved = lookupRate(table, bare) ?? lookupRate(table, strippedSnapshot);
+  }
+  if (resolved === null && options?.fallbackRateModels) {
+    for (const mapRateModel of options.fallbackRateModels) {
+      const mapped = mapRateModel(aliased);
+      if (mapped && mapped !== aliased) {
+        resolved = lookupRate(table, mapped);
+        if (resolved !== null) break;
+      }
+    }
+  }
+  if (resolved === null) return null;
+  return {
+    input: resolved.inputCostPerToken * 1_000_000,
+    cacheRead: resolved.cacheReadCostPerToken * 1_000_000,
+    cacheWrite: resolved.cacheCreationCostPerToken * 1_000_000,
+    output: resolved.outputCostPerToken * 1_000_000,
+  };
 }

@@ -1,16 +1,22 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
-  AuthProvidersManageScope,
   AuthDiagnosticsReadScope,
+  AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
   USAGE_CONTRACT_VERSION,
   type EnvironmentId,
-  type UsageBucket,
   type UsageAccessRequest,
-  type UsageSummary,
+  type UsageBreakdownInput,
+  type UsageBreakdownResult,
+  type UsageBucket,
+  type UsageModelRatePerMillion,
+  type UsageProjectBreakdown,
   type UsageProviderKind,
+  type UsageSummary,
   type UsageSummaryInput,
 } from "@t3tools/contracts";
 import { refreshUsage, usageSummaryInput } from "@t3tools/client-runtime/state/usage";
+import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 import {
   resolveUsageAccess,
   unansweredUsageAccessRequests,
@@ -257,6 +263,212 @@ export function useUsage(
     isPending,
     shown,
     isPartial: answeredCount > 0 && stillReporting > 0,
+    refresh,
+  };
+}
+
+const modelRatesByKeyAtom = Atom.family((requestKey: string) =>
+  Atom.make((get): Readonly<Record<string, UsageModelRatePerMillion>> | undefined => {
+    const parsed = JSON.parse(requestKey) as {
+      readonly environmentId: EnvironmentId | null;
+      readonly models: readonly string[];
+      readonly provider?: UsageProviderKind;
+    };
+    if (parsed.environmentId === null || parsed.models.length === 0) return undefined;
+    const presentation = get(environmentPresentations.presentationAtom(parsed.environmentId));
+    if (presentation?.connection.phase !== "connected") return undefined;
+    const sessionResult = get(environmentSession.sessionStateAtom(parsed.environmentId));
+    if (!sessionHasScope(sessionResult, AuthOrchestrationReadScope)) return undefined;
+    const result = get(
+      serverEnvironment.usageModelRates({
+        environmentId: parsed.environmentId,
+        input: {
+          models: [...parsed.models],
+          ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
+        },
+      }),
+    );
+    return AsyncResult.getOrElse(result, () => null)?.rates;
+  }).pipe(Atom.withLabel(`web-usage:model-rates:${requestKey}`)),
+);
+
+/** Reads live daily LiteLLM USD-per-1M rates from the server for the active thread's models. */
+export function useUsageModelRates(
+  environmentId: EnvironmentId | null,
+  models: ReadonlyArray<string>,
+  provider?: UsageProviderKind,
+): Readonly<Record<string, UsageModelRatePerMillion>> | undefined {
+  const uniqueSorted: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of models) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    uniqueSorted.push(trimmed);
+    if (uniqueSorted.length >= 64) break;
+  }
+  uniqueSorted.sort();
+  const key = JSON.stringify({
+    environmentId: uniqueSorted.length > 0 ? environmentId : null,
+    models: uniqueSorted,
+    ...(provider !== undefined ? { provider } : {}),
+  });
+  return useAtomValue(modelRatesByKeyAtom(key));
+}
+
+export interface EnvironmentUsageBreakdownStatus {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly isPending: boolean;
+  readonly canReadOrchestration: boolean;
+  readonly error: string | null;
+  readonly result: UsageBreakdownResult | null;
+}
+
+export interface ScopedUsageProjectBreakdown extends UsageProjectBreakdown {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+}
+
+const breakdownByWindowAtom = Atom.family((requestKey: string) =>
+  Atom.make((get): readonly EnvironmentUsageBreakdownStatus[] => {
+    const parsed = JSON.parse(requestKey) as {
+      readonly enabled: boolean;
+      readonly input: UsageBreakdownInput;
+    };
+    if (!parsed.enabled) return [];
+    const presentations = get(environmentPresentations.presentationsAtom);
+    const statuses: EnvironmentUsageBreakdownStatus[] = [];
+    for (const [environmentId, presentation] of presentations) {
+      const sessionResult = get(environmentSession.sessionStateAtom(environmentId));
+      const canReadOrchestration = sessionHasScope(sessionResult, AuthOrchestrationReadScope);
+      if (presentation.connection.phase !== "connected" || !canReadOrchestration) {
+        statuses.push({
+          environmentId,
+          label: presentation.entry.target.label,
+          isPending: presentation.connection.phase === "connecting",
+          canReadOrchestration,
+          error: null,
+          result: null,
+        });
+        continue;
+      }
+      const queryResult = get(
+        serverEnvironment.usageBreakdown({
+          environmentId,
+          input: parsed.input,
+        }),
+      );
+      statuses.push({
+        environmentId,
+        label: presentation.entry.target.label,
+        isPending: queryResult.waiting,
+        canReadOrchestration: true,
+        error:
+          queryResult._tag === "Failure"
+            ? m(msg("Could not load project breakdown for this environment."))
+            : null,
+        result: AsyncResult.getOrElse(queryResult, () => null),
+      });
+    }
+    return statuses;
+  }).pipe(Atom.withLabel(`web-usage:breakdown:${requestKey}`)),
+);
+
+export interface UsageBreakdownView {
+  readonly projects: readonly ScopedUsageProjectBreakdown[];
+  readonly totalTokens: number;
+  readonly totalCostUsd: number;
+  readonly isPending: boolean;
+  readonly errors: readonly { readonly environmentLabel: string; readonly message: string }[];
+  readonly refresh: (nextInput?: UsageBreakdownInput) => Promise<void>;
+}
+
+export function useUsageBreakdown(
+  input: UsageBreakdownInput,
+  selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null,
+  enabled: boolean,
+): UsageBreakdownView {
+  const normalizedInput: UsageBreakdownInput = {
+    sinceDay: input.sinceDay,
+    untilDay: input.untilDay,
+    timeZone: input.timeZone,
+    ...(input.sinceTime !== undefined ? { sinceTime: input.sinceTime } : {}),
+    ...(input.untilTime !== undefined ? { untilTime: input.untilTime } : {}),
+    ...(input.providers !== undefined ? { providers: [...input.providers].toSorted() } : {}),
+  };
+  const requestKey = JSON.stringify({ enabled, input: normalizedInput });
+  const statuses = useAtomValue(breakdownByWindowAtom(requestKey));
+
+  const selected =
+    selectedEnvironmentIds === null
+      ? statuses
+      : statuses.filter((entry) => selectedEnvironmentIds.has(entry.environmentId));
+
+  const projects: ScopedUsageProjectBreakdown[] = [];
+  let totalTokens = 0;
+  let totalCostUsd = 0;
+  const errors: Array<{ readonly environmentLabel: string; readonly message: string }> = [];
+
+  for (const entry of selected) {
+    if (entry.error !== null) {
+      errors.push({ environmentLabel: entry.label, message: entry.error });
+    }
+    if (entry.result === null) continue;
+    totalTokens += entry.result.totalTokens;
+    totalCostUsd += entry.result.totalCostUsd;
+    for (const project of entry.result.projects) {
+      projects.push({
+        ...project,
+        environmentId: entry.environmentId,
+        environmentLabel: entry.label,
+      });
+    }
+  }
+
+  projects.sort(
+    (a, b) =>
+      b.totals.uncachedInputTokens +
+        b.totals.cachedInputTokens +
+        b.totals.cacheCreationTokens +
+        b.totals.outputTokens -
+        (a.totals.uncachedInputTokens +
+          a.totals.cachedInputTokens +
+          a.totals.cacheCreationTokens +
+          a.totals.outputTokens) ||
+      b.costUsd - a.costUsd ||
+      a.projectTitle.localeCompare(b.projectTitle),
+  );
+
+  const answeredCount = selected.filter((entry) => entry.result !== null).length;
+  const waitingCount = selected.filter((entry) => entry.isPending).length;
+
+  const refresh = async (nextInput?: UsageBreakdownInput) => {
+    const targetInput = nextInput ?? normalizedInput;
+    await Promise.all(
+      selected
+        .filter(
+          (entry) =>
+            entry.canReadOrchestration &&
+            readEnvironmentScope(entry.environmentId, AuthOrchestrationReadScope),
+        )
+        .map(async (entry) => {
+          const query = serverEnvironment.usageBreakdown({
+            environmentId: entry.environmentId,
+            input: targetInput,
+          });
+          appAtomRegistry.refresh(query);
+          await executeAtomQuery(appAtomRegistry, query, { reportFailure: false });
+        }),
+    );
+  };
+
+  return {
+    projects,
+    totalTokens,
+    totalCostUsd,
+    isPending: enabled && answeredCount === 0 && waitingCount > 0,
+    errors,
     refresh,
   };
 }

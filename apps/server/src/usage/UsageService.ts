@@ -1,10 +1,13 @@
 import {
+  DEFAULT_SERVER_SETTINGS,
   defaultInstanceIdForDriver,
   ProviderInstanceId,
   resolveProviderInstanceEnabled,
   type UsageAccessRequest,
   USAGE_CONTRACT_VERSION,
   type ServerSettings as ServerSettingsValue,
+  type UsageModelRatesInput,
+  type UsageModelRatesResult,
   type UsageProviderKind,
   type UsageSource,
   type UsagePricing,
@@ -51,6 +54,8 @@ import {
 import {
   createOverrideRateTable,
   isUnlistedModel,
+  lookupModelRatePerMillion,
+  lookupOverrideRate,
   parseRateTable,
   type RateTable,
 } from "./usagePricing.ts";
@@ -169,6 +174,12 @@ export class UsageService extends Context.Service<
   {
     readonly readSummary: (input: UsageSummaryInput) => Effect.Effect<UsageSummary, UsageReadError>;
     readonly refreshRates: Effect.Effect<UsagePricing>;
+    readonly readCurrentRates: (
+      models?: ReadonlySet<string>,
+    ) => Effect.Effect<{ readonly rates: RateTable; readonly pricing: UsagePricing }>;
+    readonly lookupModelRates: (
+      input: UsageModelRatesInput,
+    ) => Effect.Effect<UsageModelRatesResult>;
   }
 >()("t3/usage/UsageService") {}
 
@@ -352,6 +363,86 @@ export const make = Effect.gen(function* () {
     Effect.map(pricing),
     Effect.withSpan("UsageService.refreshRates"),
   );
+
+  const readCurrentRates = Effect.fn("UsageService.readCurrentRates")(function* (
+    models?: ReadonlySet<string>,
+  ) {
+    yield* ensureRates(false);
+    if (models !== undefined && models.size > 0) {
+      yield* refreshForUnlistedModels(models);
+    }
+    return { rates, pricing: pricing() } as const;
+  });
+
+  const antigravityMapper = providerRateModels.get("antigravity");
+
+  const lookupModelRates = Effect.fn("UsageService.lookupModelRates")(function* (
+    input: UsageModelRatesInput,
+  ) {
+    const requested: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of input.models) {
+      const trimmed = raw.trim();
+      if (trimmed.length === 0 || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      requested.push(trimmed);
+      if (requested.length >= 64) break;
+    }
+
+    const settings = yield* settingsService.getSettings.pipe(
+      Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
+    );
+    const overrides = createOverrideRateTable(settings.usagePriceOverrides);
+    const aliases = resolveModelAliases(settings.usageModelAliases);
+
+    const providerMapper =
+      input.provider !== undefined
+        ? providerRateModels.get(input.provider)
+        : (model: string) =>
+            antigravityMapper && model.trim().toLowerCase().startsWith("gemini-")
+              ? antigravityMapper(model)
+              : undefined;
+    const fallbackRateModels = providerMapper ? [providerMapper] : [];
+
+    const lookupCandidates = new Set<string>();
+    for (const model of requested) {
+      const aliased = aliases.get(model) ?? model;
+      if (lookupOverrideRate(overrides, aliased, model) !== null) continue;
+      lookupCandidates.add(aliased);
+      if (providerMapper) {
+        const mapped = providerMapper(aliased);
+        if (mapped && mapped !== aliased) lookupCandidates.add(mapped);
+      }
+    }
+
+    const { rates: currentRates, pricing: currentPricing } =
+      yield* readCurrentRates(lookupCandidates);
+
+    const resolved: Record<
+      string,
+      {
+        readonly input: number;
+        readonly cacheRead: number;
+        readonly cacheWrite: number;
+        readonly output: number;
+      }
+    > = {};
+    for (const model of requested) {
+      const found = lookupModelRatePerMillion(currentRates, model, {
+        overrides,
+        aliases,
+        fallbackRateModels,
+      });
+      if (found !== null) {
+        resolved[model] = found;
+      }
+    }
+
+    return {
+      pricing: currentPricing,
+      rates: resolved,
+    } satisfies UsageModelRatesResult;
+  });
 
   const allowedUsageInstanceIds = (settings: ServerSettingsValue): Set<string> => {
     const allowed = new Set<string>();
@@ -1504,7 +1595,7 @@ export const make = Effect.gen(function* () {
     return (yield* readWindow(input, finalSettings, false, finalAuth.version)).summary;
   });
 
-  return { readSummary, refreshRates, awaitPersisted } as const;
+  return { readSummary, refreshRates, readCurrentRates, lookupModelRates, awaitPersisted } as const;
 });
 
 export const layer = Layer.effect(UsageService, make);

@@ -352,8 +352,18 @@ export function SessionStatsPopover({ stats, onOpenUsage, className }: SessionSt
                       data-session-stats-model={entry.model}
                       className="flex items-center justify-between gap-2 rounded border border-border/50 bg-background/60 px-2 py-1"
                     >
-                      <span className="min-w-0 truncate font-medium text-foreground">
-                        {entry.model}
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span className="min-w-0 truncate font-medium text-foreground">
+                          {entry.model}
+                        </span>
+                        {entry.efforts && entry.efforts.length > 0 ? (
+                          <span
+                            data-session-stats-model-efforts={entry.efforts.join(",")}
+                            className="shrink-0 rounded bg-muted px-1 py-0.5 text-3xs font-medium text-muted-foreground"
+                          >
+                            {entry.efforts.join(" / ")}
+                          </span>
+                        ) : null}
                       </span>
                       <span className="flex shrink-0 items-center gap-2 tabular-nums text-muted-foreground">
                         <span>{formatCompactTokenCount(entry.totalTokens)}</span>

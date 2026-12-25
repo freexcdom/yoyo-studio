@@ -112,6 +112,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverPrepareTriage]: "server",
   [WS_METHODS.serverGetUsageSummary]: "server",
   [WS_METHODS.serverRefreshUsageRates]: "server",
+  [WS_METHODS.serverGetUsageModelRates]: "server",
+  [WS_METHODS.serverGetUsageBreakdown]: "server",
   [WS_METHODS.serverGetAntigravityUsageStatus]: "server",
   [WS_METHODS.serverCheckAntigravityOfficialQuota]: "server",
   [WS_METHODS.serverListAgentRules]: "server",

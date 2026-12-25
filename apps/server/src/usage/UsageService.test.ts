@@ -4773,4 +4773,79 @@ describe("UsageService", () => {
         );
       }),
   );
+
+  it.effect(
+    "scopes lookupModelRates fallback mappers by provider and avoids cross-provider mis-mapping",
+    () =>
+      Effect.gen(function* () {
+        const { home, settings } = yield* setup;
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+
+          const agyRates = yield* service.lookupModelRates({
+            models: ["gemini-4-neon-s", "command-r"],
+            provider: "antigravity",
+          });
+          assert.deepStrictEqual(agyRates.rates["gemini-4-neon-s"], {
+            input: 3,
+            cacheRead: 0.15,
+            cacheWrite: 3,
+            output: 15,
+          });
+          assert.isUndefined(agyRates.rates["command-r"]);
+
+          // Grok provider must not run Cursor's rateModel mapper over grok-4-fast.
+          const grokRates = yield* service.lookupModelRates({
+            models: ["grok-4-fast"],
+            provider: "grok",
+          });
+          assert.isUndefined(grokRates.rates["grok-4-fast"]);
+
+          // Cursor provider applies cursorRateModel cleanly.
+          const cursorRates = yield* service.lookupModelRates({
+            models: ["grok-4-fast"],
+            provider: "cursor",
+          });
+          assert.deepStrictEqual(cursorRates.rates["grok-4-fast"], {
+            input: 2,
+            cacheRead: 0.5,
+            cacheWrite: 2,
+            output: 10,
+          });
+
+          // Omitted provider keeps Gemini-gated Antigravity stripping without cross-provider fan-out.
+          const unscopedRates = yield* service.lookupModelRates({
+            models: ["gemini-4-neon-s", "grok-4-fast", "command-r"],
+          });
+          assert.isDefined(unscopedRates.rates["gemini-4-neon-s"]);
+          assert.isUndefined(unscopedRates.rates["grok-4-fast"]);
+          assert.isUndefined(unscopedRates.rates["command-r"]);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "lookup-rates-scope",
+              home,
+              settings,
+              ratesDocument: {
+                "gemini/gemini-4-neon": {
+                  input_cost_per_token: 3e-6,
+                  cache_read_input_token_cost: 1.5e-7,
+                  output_cost_per_token: 15e-6,
+                },
+                "xai/grok-4": {
+                  input_cost_per_token: 2e-6,
+                  cache_read_input_token_cost: 5e-7,
+                  output_cost_per_token: 10e-6,
+                },
+                command: {
+                  input_cost_per_token: 9e-6,
+                  output_cost_per_token: 45e-6,
+                },
+              },
+            }),
+          ),
+        );
+      }),
+  );
 });

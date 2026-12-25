@@ -25,8 +25,8 @@ export interface SessionModelRatePerMillion {
 const REFERENCE_MODEL_RATES_PER_MILLION: Readonly<Record<string, SessionModelRatePerMillion>> = {
   // OpenAI / Codex
   "gpt-6.3-astra": { input: 8, cacheRead: 0.4, cacheWrite: 10, output: 40 },
-  "gpt-6.2-sol": { input: 2.5, cacheRead: 0.25, cacheWrite: 2.5, output: 15 },
-  "gpt-6.2-astra": { input: 1.25, cacheRead: 0.125, cacheWrite: 1.25, output: 10 },
+  "gpt-6.2-sol": { input: 2, cacheRead: 0.1, cacheWrite: 2.5, output: 10 },
+  "gpt-6.2-astra": { input: 8, cacheRead: 0.4, cacheWrite: 10, output: 40 },
   "gpt-5.4": { input: 2.5, cacheRead: 0.25, cacheWrite: 2.5, output: 15 },
   "gpt-5.3-codex": { input: 1.75, cacheRead: 0.175, cacheWrite: 1.75, output: 14 },
   "gpt-5.2-codex": { input: 1.75, cacheRead: 0.175, cacheWrite: 1.75, output: 14 },
@@ -39,8 +39,8 @@ const REFERENCE_MODEL_RATES_PER_MILLION: Readonly<Record<string, SessionModelRat
   o3: { input: 2, cacheRead: 0.5, cacheWrite: 2, output: 8 },
   "o4-mini": { input: 1.1, cacheRead: 0.275, cacheWrite: 1.1, output: 4.4 },
   // Anthropic / Claude
-  "claude-opus-5-6": { input: 15, cacheRead: 1.5, cacheWrite: 18.75, output: 75 },
-  "claude-sonnet-5-6": { input: 3, cacheRead: 0.3, cacheWrite: 3.75, output: 15 },
+  "claude-opus-5-6": { input: 4, cacheRead: 0.2, cacheWrite: 5, output: 20 },
+  "claude-sonnet-5-6": { input: 2, cacheRead: 0.1, cacheWrite: 2.5, output: 10 },
   "claude-opus-5-5": { input: 15, cacheRead: 1.5, cacheWrite: 18.75, output: 75 },
   "claude-sonnet-5-5": { input: 3, cacheRead: 0.3, cacheWrite: 3.75, output: 15 },
   "claude-opus-4-6": { input: 15, cacheRead: 1.5, cacheWrite: 18.75, output: 75 },
@@ -52,8 +52,12 @@ const REFERENCE_MODEL_RATES_PER_MILLION: Readonly<Record<string, SessionModelRat
   "claude-haiku-4-5": { input: 0.8, cacheRead: 0.08, cacheWrite: 1, output: 4 },
   "claude-3-7-sonnet": { input: 3, cacheRead: 0.3, cacheWrite: 3.75, output: 15 },
   // Google / Gemini / Antigravity
-  "gemini-4-neon": { input: 2, cacheRead: 0.2, cacheWrite: 2, output: 12 },
-  "gemini-4-hydrogen": { input: 0.5, cacheRead: 0.05, cacheWrite: 0.5, output: 3 },
+  "gemini-4-neon": { input: 3, cacheRead: 0.15, cacheWrite: 3, output: 15 },
+  "gemini-4-helium": { input: 1.5, cacheRead: 0.075, cacheWrite: 1.5, output: 7.5 },
+  "gemini-helium": { input: 1.5, cacheRead: 0.075, cacheWrite: 1.5, output: 7.5 },
+  "gemini-4-hydrogen": { input: 1.5, cacheRead: 0.075, cacheWrite: 1.5, output: 7.5 },
+  "gemini-4-carbon": { input: 4, cacheRead: 0.2, cacheWrite: 4, output: 20 },
+  "gemini-4-argon": { input: 4, cacheRead: 0.2, cacheWrite: 4, output: 20 },
   "gemini-3.8-flash": { input: 0.3, cacheRead: 0.03, cacheWrite: 0.3, output: 2.5 },
   "gemini-3.1-pro": { input: 2, cacheRead: 0.2, cacheWrite: 2, output: 12 },
   "gemini-2.5-pro": { input: 1.25, cacheRead: 0.3125, cacheWrite: 1.25, output: 10 },
@@ -69,6 +73,7 @@ export type SessionPricingStatus = "complete" | "partial" | "unavailable" | "emp
 
 export interface SessionModelBreakdown {
   readonly model: string;
+  readonly efforts?: readonly string[];
   readonly turnCount: number;
   readonly uncachedInputTokens: number;
   readonly cacheReadTokens: number;
@@ -145,6 +150,7 @@ export interface DeriveThreadSessionStatsInput {
   readonly activeRunStartedAt?: string | null | undefined;
   readonly priceOverrides?: Readonly<Record<string, UsageModelPriceOverride>> | undefined;
   readonly modelAliases?: Readonly<Record<string, string>> | undefined;
+  readonly liveRates?: Readonly<Record<string, SessionModelRatePerMillion>> | undefined;
 }
 
 function toTimestampMs(value: DateTime.DateTime | string | null | undefined): number | null {
@@ -155,6 +161,34 @@ function toTimestampMs(value: DateTime.DateTime | string | null | undefined): nu
   }
   const epoch = DateTime.toEpochMillis(value);
   return Number.isFinite(epoch) ? epoch : null;
+}
+
+const SESSION_EFFORT_OPTION_IDS = [
+  "reasoningEffort",
+  "effort",
+  "thought_level",
+  "thinkingLevel",
+  "reasoning_effort",
+  "reasoning",
+] as const;
+
+const SESSION_UNIVERSAL_EFFORT_SUFFIX = /-(?:extra-low|xhigh|low|medium|high|thinking)$/u;
+const SESSION_GEMINI_ROUTING_SUFFIX = /-(?:tiered|control|agent|orchestrator|trial|[bhsnr])$/u;
+
+function stripAntigravityVariantSuffixes(model: string): string {
+  let current = model.trim().toLowerCase();
+  for (let steps = 0; steps < 16; steps += 1) {
+    const afterEffort = current.replace(SESSION_UNIVERSAL_EFFORT_SUFFIX, "");
+    const stripped =
+      afterEffort !== current
+        ? afterEffort
+        : current.startsWith("gemini-")
+          ? current.replace(SESSION_GEMINI_ROUTING_SUFFIX, "")
+          : current;
+    if (stripped === current || stripped.length === 0) return current;
+    current = stripped;
+  }
+  return current;
 }
 
 function normalizeModelLookupKey(rawModel: string): string {
@@ -169,10 +203,34 @@ function normalizeModelLookupKey(rawModel: string): string {
   return bare.replace(/(?:-\d{8}|-\d{4}-\d{2}-\d{2}|-latest)$/u, "");
 }
 
+function extractRunSelectionEffort(
+  selection: SessionStatsRunInput["modelSelection"],
+): string | null {
+  const options = selection.options;
+  if (Array.isArray(options)) {
+    for (const optionId of SESSION_EFFORT_OPTION_IDS) {
+      const match = options.find((option) => option.id === optionId);
+      if (match && typeof match.value === "string" && match.value.trim().length > 0) {
+        return match.value.trim().toLowerCase();
+      }
+    }
+    const thinking = options.find(
+      (option) =>
+        (option.id === "thinking" ||
+          option.id === "reasoning" ||
+          option.id === "extendedThinking") &&
+        option.value === true,
+    );
+    if (thinking) return "thinking";
+  }
+  return null;
+}
+
 export function lookupSessionModelRate(
   rawModel: string | null | undefined,
   priceOverrides?: Readonly<Record<string, UsageModelPriceOverride>>,
   modelAliases?: Readonly<Record<string, string>>,
+  liveRates?: Readonly<Record<string, SessionModelRatePerMillion>>,
 ): SessionModelRatePerMillion | null {
   if (!rawModel) return null;
   const trimmed = rawModel.trim();
@@ -190,6 +248,7 @@ export function lookupSessionModelRate(
   }
 
   const normalized = normalizeModelLookupKey(current);
+  const strippedVariant = stripAntigravityVariantSuffixes(normalized);
   if (priceOverrides) {
     const override =
       priceOverrides[current] ??
@@ -207,9 +266,26 @@ export function lookupSessionModelRate(
     }
   }
 
-  // Exact match only (after stripping date/latest snapshots): never apply a base model's rate
-  // to distinct sibling variants such as `gpt-5.4-mini` or `gpt-5.3-codex-spark`.
-  return REFERENCE_MODEL_RATES_PER_MILLION[normalized] ?? null;
+  if (liveRates) {
+    const live =
+      liveRates[current] ??
+      liveRates[trimmed] ??
+      liveRates[normalized] ??
+      liveRates[strippedVariant] ??
+      Object.entries(liveRates).find(([key]) => {
+        const keyNorm = normalizeModelLookupKey(key);
+        return keyNorm === normalized || keyNorm === strippedVariant;
+      })?.[1];
+    if (live !== undefined) return live;
+  }
+
+  // Exact match only (after stripping date/latest and Antigravity effort/routing suffixes): never
+  // apply a base model's rate to distinct sibling tiers such as `gpt-5.4-mini` or `gpt-5.3-codex-spark`.
+  return (
+    REFERENCE_MODEL_RATES_PER_MILLION[normalized] ??
+    REFERENCE_MODEL_RATES_PER_MILLION[strippedVariant] ??
+    null
+  );
 }
 
 interface MutableModelTotals {
@@ -270,11 +346,31 @@ export function deriveThreadSessionStats(input: DeriveThreadSessionStatsInput): 
   );
   const providerThreads = input.providerThreads ?? [];
 
-  // Map each providerThreadId to the latest run modelSelection for fallback attribution.
+  // Map each providerThreadId to the latest run modelSelection for fallback attribution,
+  // and collect distinct reasoning efforts observed per model (exact + normalized + providerThread).
   const modelByProviderThreadId = new Map<string, string>();
+  const effortsByModel = new Map<string, Set<string>>();
+  const effortsByNormalizedModel = new Map<string, Set<string>>();
+  const effortsByProviderThreadId = new Map<string, Set<string>>();
+  const recordEffort = (map: Map<string, Set<string>>, key: string, effort: string) => {
+    const existing = map.get(key);
+    if (existing) existing.add(effort);
+    else map.set(key, new Set([effort]));
+  };
   for (const run of runs) {
-    if (run.providerThreadId !== null && run.modelSelection.model.trim().length > 0) {
-      modelByProviderThreadId.set(run.providerThreadId, run.modelSelection.model.trim());
+    const runModel = run.modelSelection.model.trim();
+    if (run.providerThreadId !== null && runModel.length > 0) {
+      modelByProviderThreadId.set(run.providerThreadId, runModel);
+    }
+    const effort = extractRunSelectionEffort(run.modelSelection);
+    if (effort !== null) {
+      if (runModel.length > 0) {
+        recordEffort(effortsByModel, runModel, effort);
+        recordEffort(effortsByNormalizedModel, normalizeModelLookupKey(runModel), effort);
+      }
+      if (run.providerThreadId !== null) {
+        recordEffort(effortsByProviderThreadId, run.providerThreadId, effort);
+      }
     }
   }
   const latestRunModel = runs.at(-1)?.modelSelection.model.trim() || null;
@@ -510,7 +606,12 @@ export function deriveThreadSessionStats(input: DeriveThreadSessionStatsInput): 
       totals.uncachedInputTokens + totals.cacheReadTokens + totals.cacheWriteTokens;
     const totalTokens = totalInput + totals.outputTokens;
     const modelHitRate = totalInput === 0 ? null : totals.cacheReadTokens / totalInput;
-    const rate = lookupSessionModelRate(model, input.priceOverrides, input.modelAliases);
+    const rate = lookupSessionModelRate(
+      model,
+      input.priceOverrides,
+      input.modelAliases,
+      input.liveRates,
+    );
     const modelProviderThreads = providerThreadIdsByModel.get(model);
 
     let estimatedCostUsd: number | null = null;
@@ -548,8 +649,21 @@ export function deriveThreadSessionStats(input: DeriveThreadSessionStatsInput): 
     outputTokens += totals.outputTokens;
     reasoningTokens += totals.reasoningTokens;
 
+    const resolvedEfforts = new Set<string>(
+      effortsByModel.get(model) ??
+        effortsByNormalizedModel.get(normalizeModelLookupKey(model)) ??
+        [],
+    );
+    if (resolvedEfforts.size === 0 && modelProviderThreads) {
+      for (const ptId of modelProviderThreads) {
+        for (const effort of effortsByProviderThreadId.get(ptId) ?? []) {
+          resolvedEfforts.add(effort);
+        }
+      }
+    }
     models.push({
       model,
+      ...(resolvedEfforts.size > 0 ? { efforts: [...resolvedEfforts] } : {}),
       turnCount: totals.turnCount,
       uncachedInputTokens: totals.uncachedInputTokens,
       cacheReadTokens: totals.cacheReadTokens,

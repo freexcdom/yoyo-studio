@@ -1,6 +1,12 @@
 import * as Schema from "effect/Schema";
 
-import { ForwardCompatibleArray, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  ForwardCompatibleArray,
+  NonNegativeInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
 /** Bump for incompatible UsageSummary changes; skipped unknown array variants need no bump. */
@@ -185,3 +191,85 @@ export class UsageReadError extends Schema.TaggedError<UsageReadError>()("UsageR
     return `Usage read failed (${this.reason}): ${this.detail}`;
   }
 }
+
+export const UsageModelRatePerMillion = Schema.Struct({
+  input: Schema.Number,
+  cacheRead: Schema.Number,
+  cacheWrite: Schema.Number,
+  output: Schema.Number,
+});
+export type UsageModelRatePerMillion = typeof UsageModelRatePerMillion.Type;
+
+export const UsageModelRatesInput = Schema.Struct({
+  models: Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(64)),
+  provider: Schema.optional(UsageProviderKind),
+});
+export type UsageModelRatesInput = typeof UsageModelRatesInput.Type;
+
+export const UsageModelRatesResult = Schema.Struct({
+  pricing: UsagePricing,
+  rates: Schema.Record(Schema.String, UsageModelRatePerMillion),
+});
+export type UsageModelRatesResult = typeof UsageModelRatesResult.Type;
+
+export const UsageBreakdownInput = Schema.Struct({
+  sinceDay: UsageDay,
+  untilDay: UsageDay,
+  timeZone: TrimmedNonEmptyString,
+  sinceTime: Schema.optional(TrimmedNonEmptyString),
+  untilTime: Schema.optional(TrimmedNonEmptyString),
+  providers: Schema.optional(Schema.Array(UsageProviderKind)),
+});
+export type UsageBreakdownInput = typeof UsageBreakdownInput.Type;
+
+export const UsageModelEffortSlice = Schema.Struct({
+  provider: UsageProviderKind,
+  model: TrimmedNonEmptyString,
+  effort: Schema.NullOr(TrimmedNonEmptyString),
+  turns: NonNegativeInt,
+  totals: UsageTokenTotals,
+  costUsd: Schema.Number,
+  costSource: UsageCostSource,
+});
+export type UsageModelEffortSlice = typeof UsageModelEffortSlice.Type;
+
+export const UsageThreadBreakdown = Schema.Struct({
+  threadId: ThreadId,
+  title: Schema.String,
+  archived: Schema.Boolean,
+  lastActivityAt: Schema.String,
+  turns: NonNegativeInt,
+  totals: UsageTokenTotals,
+  costUsd: Schema.Number,
+  costSource: UsageCostSource,
+  slices: Schema.Array(UsageModelEffortSlice),
+});
+export type UsageThreadBreakdown = typeof UsageThreadBreakdown.Type;
+
+export const UsageProjectBreakdown = Schema.Struct({
+  projectId: ProjectId,
+  projectTitle: Schema.String,
+  workspaceRoot: Schema.NullOr(Schema.String),
+  archived: Schema.Boolean,
+  threadCount: NonNegativeInt,
+  turns: NonNegativeInt,
+  totals: UsageTokenTotals,
+  costUsd: Schema.Number,
+  costSource: UsageCostSource,
+  slices: Schema.Array(UsageModelEffortSlice),
+  threads: Schema.Array(UsageThreadBreakdown),
+  omittedThreadCount: NonNegativeInt,
+});
+export type UsageProjectBreakdown = typeof UsageProjectBreakdown.Type;
+
+export const UsageBreakdownResult = Schema.Struct({
+  readAt: Schema.String,
+  sinceDay: UsageDay,
+  untilDay: UsageDay,
+  timeZone: TrimmedNonEmptyString,
+  pricing: UsagePricing,
+  totalTokens: NonNegativeInt,
+  totalCostUsd: Schema.Number,
+  projects: Schema.Array(UsageProjectBreakdown),
+});
+export type UsageBreakdownResult = typeof UsageBreakdownResult.Type;

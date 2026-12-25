@@ -278,6 +278,7 @@ import * as RoleProfileService from "./roles/RoleProfileService.ts";
 import * as WorkflowGraphService from "./workflows/WorkflowGraphService.ts";
 import * as ThreadLightenService from "./orchestration-v2/ThreadLightenService.ts";
 import * as AntigravityQuotaService from "./usage/AntigravityQuotaService.ts";
+import * as UsageBreakdownService from "./usage/UsageBreakdownService.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as TriageService from "./triage/TriageService.ts";
@@ -1795,6 +1796,7 @@ export const layerWsRpc = (
               Effect.orElseSucceed(() => null),
             );
       const usage = yield* UsageService.UsageService;
+      const usageBreakdown = yield* UsageBreakdownService.UsageBreakdownService;
       const antigravityQuota = yield* AntigravityQuotaService.AntigravityQuotaService;
       const agentRules = yield* AgentRulesService.AgentRulesService;
       const agentSkills = yield* AgentSkillsService.AgentSkillsService;
@@ -3380,6 +3382,8 @@ export const layerWsRpc = (
           resourceTelemetry.readHistory(input),
         [WS_METHODS.serverGetUsageSummary]: (input) => usage.readSummary(input),
         [WS_METHODS.serverRefreshUsageRates]: (_input) => usage.refreshRates,
+        [WS_METHODS.serverGetUsageModelRates]: (input) => usage.lookupModelRates(input),
+        [WS_METHODS.serverGetUsageBreakdown]: (input) => usageBreakdown.readBreakdown(input),
         [WS_METHODS.serverGetAntigravityUsageStatus]: (input) => antigravityQuota.getStatus(input),
         [WS_METHODS.serverCheckAntigravityOfficialQuota]: (input) =>
           antigravityQuota.checkOfficialQuota(input),

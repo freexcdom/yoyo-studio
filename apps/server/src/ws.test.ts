@@ -180,6 +180,7 @@ import * as RoleProfileService from "./roles/RoleProfileService.ts";
 import * as WorkflowGraphService from "./workflows/WorkflowGraphService.ts";
 import * as ThreadLightenService from "./orchestration-v2/ThreadLightenService.ts";
 import * as AntigravityQuotaService from "./usage/AntigravityQuotaService.ts";
+import * as UsageBreakdownService from "./usage/UsageBreakdownService.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
@@ -948,6 +949,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(WorkflowGraphService.WorkflowGraphService)({}),
   Layer.mock(ThreadLightenService.ThreadLightenService)({}),
   Layer.mock(UsageService.UsageService)({}),
+  Layer.mock(UsageBreakdownService.UsageBreakdownService)({}),
   Layer.mock(VcsProvisioningService.VcsProvisioningService)({}),
   Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
   Layer.mock(WorkspaceEntries.WorkspaceEntries)({}),

@@ -40,7 +40,12 @@ import { primaryServerKeybindingsAtom, serverEnvironment } from "../../state/ser
 import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { isModelPickerOpen } from "../../modelPickerVisibility";
 import { shortcutLabelForCommand } from "../../keybindings";
-import { useUsage, type EnvironmentUsageStatus } from "../../state/usage";
+import {
+  useUsage,
+  useUsageBreakdown,
+  type EnvironmentUsageStatus,
+  type UsageBreakdownView,
+} from "../../state/usage";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
   enumerateDays,
@@ -85,6 +90,7 @@ import {
   UsageLimitsSection,
 } from "./UsageLimits";
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
+import { UsageProjectBreakdownTable } from "./UsageProjectBreakdown";
 import { UsageProviderChart } from "./UsageProviderChart";
 import { SpeedPremium, UsageModelDialog } from "./UsageModelDialog";
 import { UsageShareBar } from "./UsageShareBar";
@@ -211,9 +217,11 @@ export function UsagePage() {
   const [limitsNow, setLimitsNow] = useState(() => Date.now());
   const refreshingRef = useRef(false);
   const [priceDialog, setPriceDialog] = useState<{ readonly model?: string } | null>(null);
+  const [breakdown, setBreakdown] = useState<"model" | "project" | "time">("model");
   const [selectedEnvironmentIds, setSelectedEnvironmentIds] =
     useState<ReadonlySet<EnvironmentId> | null>(null);
   const hiddenProviders = new Set(preferences.hiddenProviders);
+  const visibleProviders = PROVIDER_ORDER.filter((provider) => !hiddenProviders.has(provider));
   const { days: windowDays, window } = windowSelection;
   const isPast24Hours = windowDays === 1;
   const {
@@ -227,6 +235,19 @@ export function UsagePage() {
   const merged = shown?.merged ?? answeredUsage;
   const shownWindow = shown?.window ?? window;
   const shownHourly = shownWindow.resolution === "hour";
+  const breakdownInput = {
+    sinceDay: shownWindow.sinceDay,
+    untilDay: shownWindow.untilDay,
+    timeZone: shownWindow.timeZone,
+    ...(shownWindow.sinceTime !== undefined ? { sinceTime: shownWindow.sinceTime } : {}),
+    ...(shownWindow.untilTime !== undefined ? { untilTime: shownWindow.untilTime } : {}),
+    ...(hiddenProviders.size > 0 ? { providers: visibleProviders } : {}),
+  };
+  const projectBreakdown = useUsageBreakdown(
+    breakdownInput,
+    selectedEnvironmentIds,
+    !showingLimits && breakdown === "project",
+  );
   const refreshingUsage = isRefreshing && !showingLimits;
   const showingKept = shown !== null && shown.window !== window;
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
@@ -342,20 +363,26 @@ export function UsagePage() {
       return;
     }
     const nextWindow = makeWindow(windowDays, undefined, isPast24Hours ? "hour" : "day");
-    if (
+    const windowChanged =
       nextWindow.sinceDay !== window.sinceDay ||
       nextWindow.untilDay !== window.untilDay ||
       nextWindow.sinceTime !== window.sinceTime ||
-      nextWindow.untilTime !== window.untilTime
-    ) {
+      nextWindow.untilTime !== window.untilTime;
+    if (windowChanged) {
       setWindowSelection({ days: windowDays, window: nextWindow });
     }
     refreshingRef.current = true;
     setIsRefreshing(true);
-    void refresh(nextWindow).finally(() => {
-      refreshingRef.current = false;
-      setIsRefreshing(false);
-    });
+    void refresh(nextWindow)
+      .then(() =>
+        breakdown === "project" && !windowChanged
+          ? projectBreakdown.refresh(breakdownInput)
+          : undefined,
+      )
+      .finally(() => {
+        refreshingRef.current = false;
+        setIsRefreshing(false);
+      });
   };
   const connectedLimitsEnvironments = [...presentations]
     .filter(
@@ -598,6 +625,9 @@ export function UsagePage() {
                 hiddenProviders={hiddenProviders}
                 refreshingUsage={refreshingUsage}
                 showChatGptSharing={showChatGptSharing}
+                breakdown={breakdown}
+                onBreakdownChange={setBreakdown}
+                projectBreakdown={projectBreakdown}
                 onSelectModel={selectUsageModel}
               />
             )}
@@ -646,6 +676,9 @@ function UsageOverview({
   hiddenProviders,
   refreshingUsage,
   showChatGptSharing,
+  breakdown,
+  onBreakdownChange,
+  projectBreakdown,
   onSelectModel,
 }: {
   readonly merged: MergedUsage;
@@ -659,12 +692,14 @@ function UsageOverview({
   readonly hiddenProviders: ReadonlySet<UsageProviderKind>;
   readonly refreshingUsage: boolean;
   readonly showChatGptSharing: boolean;
+  readonly breakdown: "model" | "project" | "time";
+  readonly onBreakdownChange: (next: "model" | "project" | "time") => void;
+  readonly projectBreakdown: UsageBreakdownView;
   readonly onSelectModel: (key: string) => void;
 }) {
   const gt = useGT();
   const locale = useLocale();
   const m = useMessages();
-  const [breakdown, setBreakdown] = useState<"model" | "time">("model");
   const shownHourly = shownWindow.resolution === "hour";
   const loading = usageLoading(showingKept, selectedEnvironments, refreshingUsage, hiddenProviders);
   // Copy the primitive; JSX reads of loading.partial would merge all derivations into one compiler cache
@@ -933,23 +968,38 @@ function UsageOverview({
             value={[breakdown]}
             onValueChange={(next) => {
               const value = next[0];
-              if (value === "model" || value === "time") setBreakdown(value);
+              if (value === "model" || value === "project" || value === "time") {
+                onBreakdownChange(value);
+              }
             }}
           >
             {(
               [
                 { value: "model", label: gt("Model") },
+                { value: "project", label: gt("Project") },
                 { value: "time", label: shownHourly ? gt("Hour") : gt("Day") },
               ] as const
             ).map((option) => (
-              <Toggle key={option.value} value={option.value}>
+              <Toggle
+                key={option.value}
+                value={option.value}
+                data-testid={`usage-breakdown-tab-${option.value}`}
+              >
                 {option.label}
               </Toggle>
             ))}
           </ToggleGroup>
         </div>
 
-        {breakdown === "model" ? (
+        {breakdown === "project" ? (
+          <UsageProjectBreakdownTable
+            breakdown={projectBreakdown}
+            metric={metric}
+            showEnvironmentLabels={selectedEnvironments.length > 1}
+            timeZone={shownWindow.timeZone}
+            hour12={hour12}
+          />
+        ) : breakdown === "model" ? (
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-border text-right text-xs text-muted-foreground">

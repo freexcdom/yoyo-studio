@@ -242,6 +242,7 @@ import * as AgentSkillsService from "./skills/AgentSkillsService.ts";
 import * as RoleProfileService from "./roles/RoleProfileService.ts";
 import * as WorkflowGraphService from "./workflows/WorkflowGraphService.ts";
 import * as AntigravityQuotaService from "./usage/AntigravityQuotaService.ts";
+import * as UsageBreakdownService from "./usage/UsageBreakdownService.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as CodexUsageHistory from "./usage/CodexUsageHistory.ts";
 import * as RuntimeLayer from "./orchestration-v2/runtimeLayer.ts";
@@ -939,6 +940,9 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
 
 const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provideMerge(layerUsage),
+  Layer.provideMerge(
+    UsageBreakdownService.layer.pipe(Layer.provide(layerUsage), Layer.provide(layerServerSettings)),
+  ),
   Layer.provideMerge(layerAntigravityQuota),
   Layer.provideMerge(AgentRulesService.layer.pipe(Layer.provide(ProjectStore.layer))),
   Layer.provideMerge(layerBackground),
