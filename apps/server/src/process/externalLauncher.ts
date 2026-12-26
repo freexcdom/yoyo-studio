@@ -1,3 +1,4 @@
+import * as NodeModule from "node:module";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as NodePath from "@effect/platform-node/NodePath";
 import {
@@ -772,6 +773,237 @@ const tryRevealLinuxItem = Effect.fn("externalLauncher.tryRevealLinuxItem")(
 );
 
 const STOCK_EXPLORER_DELEGATE_EXECUTE = "{11dbb47c-a525-400b-9e80-a54615a090c0}";
+const HKEY_CLASSES_ROOT = -0x80000000;
+const ERROR_SUCCESS = 0;
+const ERROR_FILE_NOT_FOUND = 2;
+const ERROR_MORE_DATA = 234;
+const ERROR_UNSUPPORTED_TYPE = 1630;
+const KEY_READ = 0x20019;
+const RRF_NOEXPAND = 0x10000000;
+const RRF_RT_REG_SZ = 0x2;
+const RRF_RT_STRING = 0x6; // RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ
+const INITIAL_REG_VALUE_BYTES = 4096;
+const MAX_REG_VALUE_BYTES = 64 * 1024;
+
+// A single-executable server resolves packages on disk only through `require`.
+const requireForKoffi = NodeModule.createRequire(import.meta.url);
+
+type KoffiExternalLauncherModule = Pick<typeof import("koffi"), "load" | "out" | "pointer">;
+
+export type WindowsRegistryStringResult =
+  | { readonly _tag: "value"; readonly value: string }
+  | { readonly _tag: "not-found" }
+  | { readonly _tag: "unsupported-type" }
+  | { readonly _tag: "error" };
+
+export interface WindowsNativeProbesService {
+  readonly readClassesRootString: (
+    subKey: string,
+    valueName: string | null,
+    options?: { readonly allowExpandSz?: boolean },
+  ) => Promise<WindowsRegistryStringResult>;
+  readonly hasClassesRootSubkey: (subKey: string) => Promise<"present" | "absent" | "error">;
+}
+
+const decodeUtf16LeRegistryString = (buffer: Buffer, byteLength: number): string => {
+  const clamped = Math.min(byteLength, buffer.length);
+  const raw = buffer.subarray(0, clamped).toString("utf16le");
+  const nulIndex = raw.indexOf("\0");
+  return (nulIndex >= 0 ? raw.slice(0, nulIndex) : raw).trim();
+};
+
+export function makeWindowsNativeProbes(
+  loadKoffi: () => KoffiExternalLauncherModule,
+): WindowsNativeProbesService {
+  let advapi32Fns:
+    | {
+        readonly getValue: {
+          readonly async: (
+            root: number,
+            subKey: string,
+            valueName: string | null,
+            flags: number,
+            typeOut: null,
+            data: Buffer,
+            bytes: Buffer,
+            callback: (error: Error | null, status: number) => void,
+          ) => void;
+        };
+        readonly openKey: {
+          readonly async: (
+            root: number,
+            subKey: string,
+            options: number,
+            access: number,
+            handleOut: [unknown],
+            callback: (error: Error | null, status: number) => void,
+          ) => void;
+        };
+        readonly closeKey: (handle: unknown) => number;
+      }
+    | undefined;
+
+  const getAdvapi32 = () => {
+    if (advapi32Fns !== undefined) return advapi32Fns;
+    const koffi = loadKoffi();
+    const advapi32 = koffi.load("advapi32.dll");
+    advapi32Fns = {
+      getValue: advapi32.func("__stdcall", "RegGetValueW", "int32", [
+        "intptr_t",
+        "str16",
+        "str16",
+        "uint32",
+        "void *",
+        "void *",
+        "void *",
+      ]) as unknown as NonNullable<typeof advapi32Fns>["getValue"],
+      openKey: advapi32.func("__stdcall", "RegOpenKeyExW", "int32", [
+        "intptr_t",
+        "str16",
+        "uint32",
+        "uint32",
+        koffi.out(koffi.pointer("void *")),
+      ]) as unknown as NonNullable<typeof advapi32Fns>["openKey"],
+      closeKey: advapi32.func("__stdcall", "RegCloseKey", "int32", ["void *"]) as unknown as (
+        handle: unknown,
+      ) => number,
+    };
+    return advapi32Fns;
+  };
+
+  const readValue = (
+    regGetValueW: NonNullable<typeof advapi32Fns>["getValue"],
+    subKey: string,
+    valueName: string | null,
+    typeFlags: number,
+    bufferSize: number,
+  ) =>
+    new Promise<{ readonly status: number; readonly data: Buffer; readonly bytes: number }>(
+      (resolve, reject) => {
+        const data = Buffer.alloc(bufferSize);
+        const bytes = Buffer.alloc(4);
+        bytes.writeUInt32LE(data.length, 0);
+        regGetValueW.async(
+          HKEY_CLASSES_ROOT,
+          subKey,
+          valueName,
+          RRF_NOEXPAND | typeFlags,
+          null,
+          data,
+          bytes,
+          (error, status) =>
+            error ? reject(error) : resolve({ status, data, bytes: bytes.readUInt32LE(0) }),
+        );
+      },
+    );
+
+  // Timeout cannot cancel an in-flight koffi async call; coalesce identical reads.
+  const pendingStrings = new Map<string, Promise<WindowsRegistryStringResult>>();
+  const pendingSubkeys = new Map<string, Promise<"present" | "absent" | "error">>();
+
+  return {
+    readClassesRootString: (subKey, valueName, options) => {
+      const allowExpandSz = options?.allowExpandSz ?? true;
+      const key = `${subKey}|${valueName ?? ""}|${allowExpandSz ? "1" : "0"}`;
+      const existing = pendingStrings.get(key);
+      if (existing !== undefined) return existing;
+      const promise = (async (): Promise<WindowsRegistryStringResult> => {
+        const { getValue } = getAdvapi32();
+        const typeFlags = allowExpandSz ? RRF_RT_STRING : RRF_RT_REG_SZ;
+        let response = await readValue(
+          getValue,
+          subKey,
+          valueName,
+          typeFlags,
+          INITIAL_REG_VALUE_BYTES,
+        );
+        if (response.status === ERROR_MORE_DATA) {
+          if (response.bytes <= 0 || response.bytes > MAX_REG_VALUE_BYTES) {
+            return { _tag: "error" };
+          }
+          response = await readValue(getValue, subKey, valueName, typeFlags, response.bytes);
+        }
+        if (response.status === ERROR_FILE_NOT_FOUND) {
+          return { _tag: "not-found" };
+        }
+        if (response.status === ERROR_UNSUPPORTED_TYPE) {
+          return { _tag: "unsupported-type" };
+        }
+        if (response.status !== ERROR_SUCCESS) {
+          return { _tag: "error" };
+        }
+        return {
+          _tag: "value",
+          value: decodeUtf16LeRegistryString(response.data, response.bytes),
+        };
+      })().finally(() => {
+        pendingStrings.delete(key);
+      });
+      pendingStrings.set(key, promise);
+      return promise;
+    },
+    hasClassesRootSubkey: (subKey) => {
+      const existing = pendingSubkeys.get(subKey);
+      if (existing !== undefined) return existing;
+      const promise = (async (): Promise<"present" | "absent" | "error"> => {
+        const { openKey, closeKey } = getAdvapi32();
+        const handleOut: [unknown] = [null];
+        const status = await new Promise<number>((resolve, reject) => {
+          openKey.async(HKEY_CLASSES_ROOT, subKey, 0, KEY_READ, handleOut, (error, code) =>
+            error ? reject(error) : resolve(code),
+          );
+        });
+        if (status === ERROR_SUCCESS) {
+          if (handleOut[0] != null) closeKey(handleOut[0]);
+          return "present";
+        }
+        if (status === ERROR_FILE_NOT_FOUND) return "absent";
+        return "error";
+      })().finally(() => {
+        pendingSubkeys.delete(subKey);
+      });
+      pendingSubkeys.set(subKey, promise);
+      return promise;
+    },
+  };
+}
+
+const defaultWindowsNativeProbes = makeWindowsNativeProbes(
+  () => requireForKoffi("koffi") as KoffiExternalLauncherModule,
+);
+
+/** Native Win32 HKCR registry probes via `koffi`; `null` forces reg.exe fallbacks. */
+export const WindowsNativeProbes = Context.Reference<WindowsNativeProbesService | null>(
+  "t3/process/externalLauncher/WindowsNativeProbes",
+  {
+    defaultValue: () => defaultWindowsNativeProbes,
+  },
+);
+
+function isStockExplorerCommandValues(
+  delegateValue: string | undefined,
+  defaultValue: string | undefined,
+  windowsRoot: string,
+  win32Path: Path.Path,
+): boolean {
+  const delegate = delegateValue?.trim();
+  if (delegate && delegate.length > 0) {
+    return delegate.toLowerCase() === STOCK_EXPLORER_DELEGATE_EXECUTE;
+  }
+  if (!defaultValue) return false;
+  const executable = extractCommandExecutableToken(defaultValue);
+  if (executable === null) return false;
+  const normalizedExe = win32Path.normalize(executable.replaceAll("/", "\\")).toLowerCase();
+  const normalizedRoot = win32Path
+    .normalize(windowsRoot.replaceAll("/", "\\"))
+    .replace(/\\+$/u, "")
+    .toLowerCase();
+  return (
+    normalizedExe === "%systemroot%\\explorer.exe" ||
+    normalizedExe === "%windir%\\explorer.exe" ||
+    normalizedExe === `${normalizedRoot}\\explorer.exe`
+  );
+}
 
 function isStockWindowsShellDefaultValue(stdout: string): boolean {
   const match = /^\s*\([^)]+\)\s+REG_SZ(?:\s+(.*))?$/im.exec(stdout);
@@ -801,25 +1033,12 @@ function isStockExplorerCommandOutput(
   win32Path: Path.Path,
 ): boolean {
   const delegateMatch = /^\s*DelegateExecute\s+REG_(?:EXPAND_)?SZ\s+(.+)$/im.exec(stdout);
-  if (delegateMatch?.[1]) {
-    const delegate = delegateMatch[1].trim();
-    if (delegate.length > 0) {
-      return delegate.toLowerCase() === STOCK_EXPLORER_DELEGATE_EXECUTE;
-    }
-  }
   const defaultMatch = /^\s*\([^)]+\)\s+REG_(?:EXPAND_)?SZ\s+(.+)$/im.exec(stdout);
-  if (!defaultMatch?.[1]) return false;
-  const executable = extractCommandExecutableToken(defaultMatch[1]);
-  if (executable === null) return false;
-  const normalizedExe = win32Path.normalize(executable.replaceAll("/", "\\")).toLowerCase();
-  const normalizedRoot = win32Path
-    .normalize(windowsRoot.replaceAll("/", "\\"))
-    .replace(/\\+$/u, "")
-    .toLowerCase();
-  return (
-    normalizedExe === "%systemroot%\\explorer.exe" ||
-    normalizedExe === "%windir%\\explorer.exe" ||
-    normalizedExe === `${normalizedRoot}\\explorer.exe`
+  return isStockExplorerCommandValues(
+    delegateMatch?.[1],
+    defaultMatch?.[1],
+    windowsRoot,
+    win32Path,
   );
 }
 
@@ -844,8 +1063,48 @@ const queryWindowsRegistry = Effect.fn("externalLauncher.queryWindowsRegistry")(
   Effect.orElseSucceed(() => ({ ok: false }) as const),
 );
 
+const tryReadClassesRootStringNative = (
+  native: WindowsNativeProbesService,
+  subKey: string,
+  valueName: string | null,
+  options?: { readonly allowExpandSz?: boolean },
+) =>
+  Effect.tryPromise({
+    try: () => native.readClassesRootString(subKey, valueName, options),
+    catch: () => "RegistryReadFailed" as const,
+  }).pipe(Effect.timeout("2 seconds"), Effect.option);
+
+const tryHasClassesRootSubkeyNative = (native: WindowsNativeProbesService, subKey: string) =>
+  Effect.tryPromise({
+    try: () => native.hasClassesRootSubkey(subKey),
+    catch: () => "RegistryOpenFailed" as const,
+  }).pipe(Effect.timeout("2 seconds"), Effect.option);
+
 const hasStockWindowsShellClass = Effect.fn("externalLauncher.hasStockWindowsShellClass")(
   function* (shellClass: "Directory" | "Folder" | "Drive") {
+    const native = yield* WindowsNativeProbes;
+    if (native !== null) {
+      const nativeResult = yield* tryReadClassesRootStringNative(
+        native,
+        `${shellClass}\\shell`,
+        null,
+        { allowExpandSz: false },
+      );
+      if (Option.isSome(nativeResult) && nativeResult.value._tag !== "error") {
+        if (nativeResult.value._tag === "unsupported-type") {
+          return false;
+        }
+        if (nativeResult.value._tag === "not-found") {
+          const keyExists = yield* tryHasClassesRootSubkeyNative(native, `${shellClass}\\shell`);
+          if (Option.isSome(keyExists) && keyExists.value !== "error") {
+            return keyExists.value === "present";
+          }
+        } else {
+          const value = nativeResult.value.value.trim();
+          return value.length === 0 || value.toLowerCase() === "none";
+        }
+      }
+    }
     const result = yield* queryWindowsRegistry(["query", `HKCR\\${shellClass}\\shell`, "/ve"]);
     return result.ok && isStockWindowsShellDefaultValue(result.stdout);
   },
@@ -853,6 +1112,32 @@ const hasStockWindowsShellClass = Effect.fn("externalLauncher.hasStockWindowsShe
 
 const hasStockWindowsOpenCommand = Effect.fn("externalLauncher.hasStockWindowsOpenCommand")(
   function* (shellClass: "Directory" | "Folder" | "Drive") {
+    const native = yield* WindowsNativeProbes;
+    if (native !== null) {
+      const subKey = `${shellClass}\\shell\\open\\command`;
+      const [delegateResult, defaultResult] = yield* Effect.all(
+        [
+          tryReadClassesRootStringNative(native, subKey, "DelegateExecute"),
+          tryReadClassesRootStringNative(native, subKey, null),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (
+        Option.isSome(delegateResult) &&
+        Option.isSome(defaultResult) &&
+        delegateResult.value._tag !== "error" &&
+        defaultResult.value._tag !== "error"
+      ) {
+        const env = yield* readBrowserLaunchEnv;
+        const win32Path = yield* Path.Path.pipe(Effect.provide(NodePath.layerWin32));
+        return isStockExplorerCommandValues(
+          delegateResult.value._tag === "value" ? delegateResult.value.value : undefined,
+          defaultResult.value._tag === "value" ? defaultResult.value.value : undefined,
+          resolveWindowsRoot(env),
+          win32Path,
+        );
+      }
+    }
     const result = yield* queryWindowsRegistry([
       "query",
       `HKCR\\${shellClass}\\shell\\open\\command`,
@@ -871,6 +1156,16 @@ const hasStockWindowsOpenCommand = Effect.fn("externalLauncher.hasStockWindowsOp
 const checkPrimaryOpenSubkey = Effect.fn("externalLauncher.checkPrimaryOpenSubkey")(function* (
   primaryClass: "Directory" | "Drive",
 ) {
+  const native = yield* WindowsNativeProbes;
+  if (native !== null) {
+    const shellKey = yield* tryHasClassesRootSubkeyNative(native, `${primaryClass}\\shell`);
+    if (Option.isSome(shellKey) && shellKey.value === "present") {
+      const openKey = yield* tryHasClassesRootSubkeyNative(native, `${primaryClass}\\shell\\open`);
+      if (Option.isSome(openKey) && openKey.value !== "error") {
+        return openKey.value;
+      }
+    }
+  }
   const result = yield* queryWindowsRegistry(["query", `HKCR\\${primaryClass}\\shell`]);
   if (!result.ok) {
     return "unknown" as const;
@@ -893,6 +1188,18 @@ const checkPrimaryOpenSubkey = Effect.fn("externalLauncher.checkPrimaryOpenSubke
 // the PowerShell reveal honors. Reading stdout is about 600 ms faster than spawner.string here.
 const hasStockWindowsFolderVerb = Effect.fn("externalLauncher.hasStockWindowsFolderVerb")(
   function* () {
+    const native = yield* WindowsNativeProbes;
+    if (native !== null) {
+      const nativeResult = yield* tryReadClassesRootStringNative(native, "Directory\\shell", null, {
+        allowExpandSz: false,
+      });
+      if (Option.isSome(nativeResult) && nativeResult.value._tag !== "error") {
+        return (
+          nativeResult.value._tag === "value" &&
+          nativeResult.value.value.trim().toLowerCase() === "none"
+        );
+      }
+    }
     const env = yield* readBrowserLaunchEnv;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const handle = yield* spawner.spawn(
@@ -1197,21 +1504,25 @@ export const make = Effect.gen(function* () {
     ),
     EDITOR_DISCOVERY_CACHE_TTL,
   );
+  const nativeProbes = yield* WindowsNativeProbes;
   const cachedStockWindowsFolderVerb = yield* makeStaleWhileRevalidate(
     hasStockWindowsFolderVerb().pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(WindowsNativeProbes, nativeProbes),
     ),
     EDITOR_DISCOVERY_CACHE_TTL,
   );
   const cachedStockWindowsDirectoryOpenVerb = yield* makeStaleWhileRevalidate(
     hasStockWindowsOpenHandler("Directory").pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(WindowsNativeProbes, nativeProbes),
     ),
     EDITOR_DISCOVERY_CACHE_TTL,
   );
   const cachedStockWindowsDriveOpenVerb = yield* makeStaleWhileRevalidate(
     hasStockWindowsOpenHandler("Drive").pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(WindowsNativeProbes, nativeProbes),
     ),
     EDITOR_DISCOVERY_CACHE_TTL,
   );

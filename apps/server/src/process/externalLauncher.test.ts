@@ -67,6 +67,7 @@ const layerTest = (input: {
   readonly spawnResult?: (command: ChildProcess.StandardCommand) => MockSpawnResult | undefined;
   readonly existingPaths?: ReadonlyArray<string>;
   readonly existingDirectories?: ReadonlyArray<string>;
+  readonly nativeProbes?: ExternalLauncher.WindowsNativeProbesService | null;
 }) => {
   const layerSpawner = Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
@@ -94,6 +95,7 @@ const layerTest = (input: {
           NodeServices.layer,
           layerSpawner,
           input.path ? Layer.succeed(Path.Path, input.path) : Layer.empty,
+          Layer.succeed(ExternalLauncher.WindowsNativeProbes, input.nativeProbes ?? null),
           // Reveal fixtures name paths that do not exist on the test host.
           Layer.effect(
             FileSystem.FileSystem,
@@ -1014,6 +1016,211 @@ it.effect.each([
       }
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "probes Windows HKCR folder handlers via koffi without spawning reg.exe and falls back on load error",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const binDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-editors-ffi-" });
+      const folderDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-folder-ffi-" });
+      yield* fileSystem.writeFileString(path.join(binDir, "explorer.EXE"), "");
+
+      const fakeKoffiProbes = (input: {
+        readonly values: Readonly<
+          Record<string, { readonly status: number; readonly value?: string }>
+        >;
+        readonly subkeys: Readonly<Record<string, number>>;
+      }) => {
+        const closedHandles: Array<string> = [];
+        let nextHandle = 1;
+        const probes = ExternalLauncher.makeWindowsNativeProbes(
+          () =>
+            ({
+              out: (type: unknown) => type,
+              pointer: (type: unknown) => type,
+              load: (library: string | null) => {
+                assert.equal(library, "advapi32.dll");
+                return {
+                  func: (_cc: string, name: string) => {
+                    if (name === "RegGetValueW") {
+                      return Object.assign(() => 0, {
+                        async: (
+                          _root: number,
+                          subKey: string,
+                          valueName: string | null,
+                          _flags: number,
+                          _typeOut: null,
+                          data: Buffer,
+                          bytes: Buffer,
+                          callback: (error: Error | null, status: number) => void,
+                        ) => {
+                          const entry = input.values[`${subKey}|${valueName ?? ""}`] ?? {
+                            status: 2,
+                          };
+                          if (entry.status === 0 && entry.value !== undefined) {
+                            const encoded = Buffer.from(`${entry.value}\0`, "utf16le");
+                            const capacity = bytes.readUInt32LE(0);
+                            bytes.writeUInt32LE(encoded.length, 0);
+                            if (encoded.length > capacity) {
+                              callback(null, 234);
+                              return;
+                            }
+                            encoded.copy(data);
+                          }
+                          callback(null, entry.status);
+                        },
+                      });
+                    }
+                    if (name === "RegOpenKeyExW") {
+                      return Object.assign(() => 0, {
+                        async: (
+                          _root: number,
+                          subKey: string,
+                          _options: number,
+                          _access: number,
+                          handleOut: [unknown],
+                          callback: (error: Error | null, status: number) => void,
+                        ) => {
+                          const status = input.subkeys[subKey] ?? 2;
+                          if (status === 0) handleOut[0] = `hkey-${nextHandle++}:${subKey}`;
+                          callback(null, status);
+                        },
+                      });
+                    }
+                    if (name === "RegCloseKey") {
+                      return (handle: string) => {
+                        closedHandles.push(handle);
+                        return 0;
+                      };
+                    }
+                    throw new Error(`Unexpected Win32 call: ${name}`);
+                  },
+                };
+              },
+            }) as unknown as ReturnType<
+              Parameters<typeof ExternalLauncher.makeWindowsNativeProbes>[0]
+            >,
+        );
+        return { probes, closedHandles };
+      };
+
+      // Stock Windows directory open: zero reg.exe spawns, closes every handle, opens Explorer directly.
+      const stockOpen = fakeKoffiProbes({
+        values: {
+          "Directory\\shell|": { status: 0, value: "none" },
+          "Folder\\shell|": { status: 2 },
+          "Folder\\shell\\open\\command|DelegateExecute": {
+            status: 0,
+            value: "{11dbb47c-a525-400b-9e80-a54615a090c0}",
+          },
+          "Folder\\shell\\open\\command|": {
+            status: 0,
+            value: "%SystemRoot%\\Explorer.exe",
+          },
+        },
+        subkeys: {
+          "Folder\\shell": 0,
+          "Directory\\shell": 0,
+        },
+      });
+      const stockSpawned: ChildProcess.StandardCommand[] = [];
+      const stockExit = yield* Effect.gen(function* () {
+        const launcher = yield* ExternalLauncher.ExternalLauncher;
+        return yield* launcher
+          .launchEditor({ editor: "file-manager", cwd: folderDir.replaceAll("\\", "/") })
+          .pipe(Effect.exit);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            platform: "win32",
+            env: { PATH: binDir, PATHEXT: ".COM;.EXE;.BAT;.CMD", SYSTEMROOT: "C:\\Windows" },
+            nativeProbes: stockOpen.probes,
+            onSpawn: (command) => stockSpawned.push(command),
+          }),
+        ),
+      );
+      assert.isTrue(Exit.isSuccess(stockExit));
+      assert.deepEqual(
+        stockSpawned.map((command) => [command.command, command.args]),
+        [["C:\\Windows\\explorer.exe", [folderDir.replaceAll("/", "\\")]]],
+      );
+      assert.lengthOf(stockOpen.closedHandles, 2);
+
+      // Replacement file manager with a long handler (>4096 bytes exercises ERROR_MORE_DATA retry).
+      const longHandler = `"C:\\Tools\\${"a".repeat(2500)}\\files.exe" "%1"`;
+      const replaced = fakeKoffiProbes({
+        values: {
+          "Directory\\shell|": { status: 0, value: "none" },
+          "Folder\\shell|": { status: 2 },
+          "Folder\\shell\\open\\command|": { status: 0, value: longHandler },
+        },
+        subkeys: {
+          "Folder\\shell": 0,
+          "Directory\\shell": 0,
+        },
+      });
+      const replacedSpawned: ChildProcess.StandardCommand[] = [];
+      yield* Effect.gen(function* () {
+        const launcher = yield* ExternalLauncher.ExternalLauncher;
+        return yield* launcher
+          .launchEditor({ editor: "file-manager", cwd: folderDir.replaceAll("\\", "/") })
+          .pipe(Effect.exit);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            platform: "win32",
+            env: { PATH: binDir, PATHEXT: ".COM;.EXE;.BAT;.CMD", SYSTEMROOT: "C:\\Windows" },
+            nativeProbes: replaced.probes,
+            onSpawn: (command) => replacedSpawned.push(command),
+          }),
+        ),
+      );
+      assert.isFalse(replacedSpawned.some((command) => command.command.endsWith("explorer.exe")));
+      assert.isFalse(replacedSpawned.some((command) => command.command.endsWith("reg.exe")));
+
+      // Runtime koffi load failure falls back cleanly to reg.exe.
+      const brokenProbes = ExternalLauncher.makeWindowsNativeProbes(() => {
+        throw new Error("koffi missing");
+      });
+      const fallbackSpawned: ChildProcess.StandardCommand[] = [];
+      const verbatim: Array<readonly [string, ReadonlyArray<string>]> = [];
+      const fallbackExit = yield* Effect.gen(function* () {
+        const launcher = yield* ExternalLauncher.ExternalLauncher;
+        return yield* launcher
+          .launchEditor({
+            editor: "file-manager",
+            cwd: "C:/Users/t3/my project/a,b.ts",
+            reveal: true,
+          })
+          .pipe(Effect.exit);
+      }).pipe(
+        Effect.provideService(WindowsVerbatimSpawn, (command, args) =>
+          Effect.sync(() => verbatim.push([command, args])),
+        ),
+        Effect.provide(
+          layerTest({
+            platform: "win32",
+            env: { PATH: binDir, PATHEXT: ".COM;.EXE;.BAT;.CMD", SYSTEMROOT: "C:\\Windows" },
+            existingPaths: ["C:/Users/t3/my project/a,b.ts"],
+            nativeProbes: brokenProbes,
+            onSpawn: (command) => fallbackSpawned.push(command),
+            spawnResult: (command) =>
+              command.command.endsWith("reg.exe") ? { stdout: STOCK_FOLDER_VERB } : undefined,
+          }),
+        ),
+      );
+      assert.isTrue(Exit.isSuccess(fallbackExit));
+      assert.deepEqual(
+        fallbackSpawned.map((command) => command.command),
+        ["C:\\Windows\\System32\\reg.exe"],
+      );
+      assert.deepEqual(verbatim, [
+        ["C:\\Windows\\explorer.exe", ['/select,"C:\\Users\\t3\\my project\\a,b.ts"']],
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect.each([
