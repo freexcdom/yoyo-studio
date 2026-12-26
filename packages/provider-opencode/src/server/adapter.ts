@@ -63,6 +63,7 @@ import { brokenVersionDetail } from "@t3tools/provider-core/server/compatibility
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import {
   structuralProtocolMethod,
@@ -1146,7 +1147,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         // added servers with every client in the directory, including threads
         // that switched them off, so it gets none, like T3's own. One that fails
         // to register must not stop the session.
-        for (const server of connection.external ? [] : (mcpSession?.tools?.servers ?? [])) {
+        for (const server of connection.external
+          ? []
+          : ((yield* McpProviderSession.withCommandsOnFirstUse(mcpSession, {
+              agent: "opencode",
+              cwd,
+              environment: options.environment,
+            }))?.tools?.servers ?? [])) {
           yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
             client.mcp.add({
               name: server.name,

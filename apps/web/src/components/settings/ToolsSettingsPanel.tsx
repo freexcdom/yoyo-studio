@@ -199,7 +199,7 @@ function ServerStartup({
           })
         }
       />
-      <T>Start with every Claude session</T>
+      <T>Start with every session</T>
     </label>
   );
 }

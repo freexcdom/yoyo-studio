@@ -864,6 +864,8 @@ export interface AcpAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly flavor: AcpAdapterV2Flavor;
   readonly selfInvocation: SelfInvocation;
+  /** What the agent process inherits, for command servers T3 starts in its place. Default: this server's own. */
+  readonly environment?: NodeJS.ProcessEnv;
   readonly clientTerminals?: {
     readonly environment?: NodeJS.ProcessEnv;
     readonly shellCommands?: boolean;
@@ -2230,13 +2232,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
     ).pipe(Effect.map((pairs) => new Map(pairs)));
   const toolExposure =
     flavor.mcpToolExposure ?? (flavor.deferMcpTools === true ? "deferred" : undefined);
-  const readMcpContext = (threadId: ThreadId | null) =>
+  const readMcpContextForCwd = (threadId: ThreadId | null, cwd: string) =>
     threadId === null
       ? Effect.succeed(
           acpMcpContext(undefined, self, flavor.mcpOverHttp, toolExposure, callLauncher),
         )
       : Effect.gen(function* () {
-          const session = yield* mcpSessions.read(threadId);
+          const session = yield* McpProviderSession.withCommandsOnFirstUse(
+            yield* mcpSessions.read(threadId),
+            {
+              agent: "acp",
+              cwd,
+              environment: options.environment ?? hostEnvironment,
+            },
+          );
           const commands = yield* resolveCommands(session);
           return acpMcpContext(
             session,
@@ -2274,6 +2283,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
     openSession: Effect.fn("AcpAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
         const sessionScope = yield* Effect.scope;
+        const sessionCwd = input.runtimePolicy.cwd ?? process.cwd();
+        const readMcpContext = (threadId: ThreadId | null) =>
+          readMcpContextForCwd(threadId, sessionCwd);
         let itemIdentityVersion: 2 | undefined =
           input.initialProviderItemIdentityVersion ??
           (input.initialNativeThreadId === undefined ? 2 : undefined);

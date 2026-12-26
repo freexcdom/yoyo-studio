@@ -1,10 +1,11 @@
 import type {
   EnvironmentId,
+  ProjectId,
   ProviderInstanceId,
   ResolvedMcpServer,
   ThreadId,
 } from "@t3tools/contracts";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 
 /**
  * Selects a small tool catalogue for clients without native tool deferral.
@@ -35,9 +36,18 @@ export const EMPTY_MCP_PROVIDER_SESSION_TOOLS: McpProviderSessionTools = {
   disabledSkills: [],
   fingerprint: "",
 };
+
+/** Where an agent runs and what it would pass to a command server it starts itself. T3 adds the thread. */
+export interface McpCommandHost {
+  readonly agent: string;
+  readonly cwd: string;
+  readonly environment: NodeJS.ProcessEnv;
+}
+
 export interface McpProviderSessionConfig {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly projectId?: ProjectId | null;
   readonly providerSessionId: string;
   readonly providerInstanceId: ProviderInstanceId;
   readonly endpoint: string;
@@ -50,6 +60,11 @@ export interface McpProviderSessionConfig {
   readonly agentDeviceEnvironment?: Readonly<Record<string, string>>;
   /** True while a delegated task this thread started will wake it with its result. */
   readonly hasPendingWake?: Effect.Effect<boolean>;
+  /** Set while T3 can start command servers itself; see `withCommandsOnFirstUse`. */
+  readonly relayCommands?: (
+    session: McpProviderSessionConfig,
+    host: McpCommandHost,
+  ) => Effect.Effect<McpProviderSessionConfig>;
   /** The user's servers and skill switches; absent means none. */
   readonly tools?: McpProviderSessionTools;
   /**
@@ -74,3 +89,13 @@ export function withAgentDeviceEnvironment(
     ...(shimDir ? { PATH: basePath ? `${shimDir}${separator}${basePath}` : shimDir } : {}),
   };
 }
+
+/**
+ * The session to give an agent: its command servers become T3 addresses that start the command on
+ * the first call. Read other things, such as which servers the user added, from the original.
+ */
+export const withCommandsOnFirstUse = (
+  session: McpProviderSessionConfig | undefined,
+  host: McpCommandHost,
+): Effect.Effect<McpProviderSessionConfig | undefined> =>
+  session?.relayCommands?.(session, host) ?? Effect.succeed(session);

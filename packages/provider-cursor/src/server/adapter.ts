@@ -2770,6 +2770,17 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 ),
               );
 
+        const readCursorMcpSession = (threadId: ThreadId, cwd: string) =>
+          mcpSessions.read(threadId).pipe(
+            Effect.flatMap((session) =>
+              McpProviderSession.withCommandsOnFirstUse(session, {
+                agent: "cursor",
+                cwd,
+                environment: { ...adapterOptions.environment },
+              }),
+            ),
+          );
+
         const openAgent = Effect.fnUntraced(function* (openInput: {
           readonly operation: "create" | "resume";
           readonly threadId: ThreadId;
@@ -2808,7 +2819,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             runtimePolicy: openInput.runtimePolicy,
             platform,
             threadId: openInput.threadId,
-            mcpSession: yield* mcpSessions.read(openInput.threadId),
+            mcpSession: yield* readCursorMcpSession(openInput.threadId, cwd),
           });
           if (
             platform === "win32" &&
@@ -2999,7 +3010,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               modelSelection: turnInput.modelSelection,
               runtimePolicy: turnInput.runtimePolicy,
             });
-            const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+            const mcpSession = yield* readCursorMcpSession(
+              turnInput.threadId,
+              turnInput.runtimePolicy.cwd ?? process.cwd(),
+            );
             const mcpServers = cursorMcpServers(mcpSession);
             const hasDeviceTools =
               mcpServers !== undefined && mcpSession?.capabilities?.has("device") === true;

@@ -226,7 +226,13 @@ export function resolveAgentTools(
   });
   const servers: ResolvedMcpServer[] = Object.entries(effective.mcpServers)
     .filter(([, server]) => server.enabled)
-    .map(([name, server]) => ({ name, transport: server.transport }))
+    .map(([name, server]) => ({
+      name,
+      transport: server.transport,
+      ...(server.transport.type === "stdio" && settings.eagerMcpServers.includes(name)
+        ? { eager: true }
+        : {}),
+    }))
     .toSorted((left, right) => left.name.localeCompare(right.name));
   return agentTools(servers, finalDisabledSkills);
 }

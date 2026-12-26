@@ -176,6 +176,7 @@ import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import * as McpGateway from "../../mcp/McpGateway.ts";
 import { snapshotMcpApp } from "../../mcpApps/McpAppSnapshot.ts";
 import { isProcessAlive } from "../../serverRuntimeState.ts";
+import { catalogMaxAgeMs } from "../../mcp/StdioCatalog.ts";
 import { prepareClaudeStdio } from "./ClaudeStdio.ts";
 import {
   claudeProgramReader,
@@ -1638,9 +1639,6 @@ export function withoutClaudeCanUseToolShadowedWarning<A>(run: () => A): A {
     process.emitWarning = emitWarning;
   }
 }
-
-// Claude Code's MCP_DISCOVERY_CACHE_MAX_STALE_S default.
-export const catalogMaxAgeMs = 4 * 60 * 60_000;
 
 // Session settings may outlive the catalog TTL. Another server may share this directory.
 export const liveClaudeSettings = new Set<string>();

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Synchronous fingerprint and session identifiers at the SDK boundary.
+// @effect-diagnostics nodeBuiltinImport:off - Synchronous route identifiers at the SDK boundary.
 import * as NodeCrypto from "node:crypto";
 
 import {
@@ -6,29 +6,25 @@ import {
   type McpServerConfig,
   type Settings,
 } from "@anthropic-ai/claude-agent-sdk";
-import { mcpServerVariableRecord, type McpStdioTransport } from "@t3tools/contracts";
+import { mcpServerVariableRecord } from "@t3tools/contracts";
 import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
-import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
 
-import { Catalog, connectStdio, makeStdioRoute, StdioRoutes } from "../../mcp/StdioMcp.ts";
+import { credentialName, exposesSecret, openCatalogRoute } from "../../mcp/StdioCatalog.ts";
+import { connectStdio, StdioRoutes } from "../../mcp/StdioMcp.ts";
 import { expandEnvironmentReferences, REFERENCE } from "../../mcp/mcpEnvironmentReferences.ts";
 import * as LaunchedChild from "../../process/launchedChild.ts";
 import * as SpawnWorker from "../../process/SpawnWorker.ts";
 import { claudeLocalSettingsDirectory } from "../../provider/Drivers/ClaudeHome.ts";
 import { claudeManagedSettingsPaths } from "../../provider/Drivers/ClaudeSkills.ts";
-import {
-  catalogMaxAgeMs,
-  liveClaudeSettings,
-  type ClaudeAgentSdkQueryOptions,
-} from "./ClaudeAdapterV2.ts";
+import { liveClaudeSettings, type ClaudeAgentSdkQueryOptions } from "./ClaudeAdapterV2.ts";
+
+export { exposesSecret };
 
 const UserServer = Schema.Struct({
   type: Schema.optionalKey(Schema.Literal("stdio")),
@@ -60,34 +56,6 @@ const decodeConfig = Schema.decodeUnknownEffect(
   ),
 );
 const stringify = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
-const decodeCatalog = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(
-    Schema.Struct({
-      time: Schema.Number,
-      revision: Schema.optionalKey(Schema.String),
-      catalog: Catalog,
-    }),
-  ),
-);
-
-// Claude Code's MCP_DISCOVERY_CACHE_TTL_S default.
-const refreshMs = 15 * 60_000;
-const catalogWrites = Semaphore.makeUnsafe(1);
-
-function catalogTtl(catalog: typeof Catalog.Type) {
-  const results = [catalog.handshake, ...Object.values(catalog.pages).map((page) => page.result)];
-  const hints = results.flatMap((result) =>
-    Predicate.isReadonlyObject(result) && typeof result.ttlMs === "number" ? [result.ttlMs] : [],
-  );
-  return hints.length ? Math.max(refreshMs, Math.min(...hints)) : refreshMs;
-}
-
-const credentialUrl = /^[a-z][\w+.-]*:\/\/[^/]*@/i;
-const trivialEnvValue = /^(?:0|1|true|false|trace|debug|info|warn|error|off)$/i;
-const credentialName =
-  /(?:TOKEN|KEY|PASSWORD|SECRET|AUTH|AUTHORIZATION|AUTH_CONFIG|DATABASE_URL|CONNECTION_STRING|DSN)$/i;
-const volatileName =
-  /^(?:PWD|OLDPWD|SHLVL|_|JOURNAL_STREAM|INVOCATION_ID|SYSTEMD_EXEC_PID|T3CODE_(?:THREAD_ID|CLAUDE_CLI)|CLAUDE_PROJECT_DIR|CLAUDE_CODE_(?:SESSION_ID|TASK_LIST_ID|PROMPT_CACHE_TTL|RESUME_REASON|RESUME_INTERRUPTED_TURN)|MCP_CONNECTION_NONBLOCKING)$/i;
 
 const hasPolicy = (s: Record<string, unknown>) =>
   s.allowedMcpServers !== undefined ||
@@ -298,7 +266,6 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
     if (!source) return;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const now = yield* Clock.currentTimeMillis;
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     const platform = yield* HostProcess.Platform;
     const startupMs = timeoutMs(source.environment.MCP_TIMEOUT, 30_000);
@@ -312,8 +279,15 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
     const owned = new StdioRoutes();
     const user = source.servers.filter((s) => !Object.hasOwn(servers, s.name));
     const candidates = [...(session.tools?.servers ?? []), ...user];
-    for (const { name, transport } of candidates) {
-      if (transport.type !== "stdio" || eager.includes(name) || name === "__proto__") continue;
+    for (const candidate of candidates) {
+      const { name, transport } = candidate;
+      if (
+        transport.type !== "stdio" ||
+        eager.includes(name) ||
+        ("eager" in candidate && candidate.eager === true) ||
+        name === "__proto__"
+      )
+        continue;
       const fromClaude = !Object.hasOwn(mcpServers, name);
       if (
         fromClaude &&
@@ -332,34 +306,6 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
         ...mcpServerVariableRecord(transport.env),
         ...(input.cliMarker && { T3CODE_CLAUDE_CLI: input.cliMarker }),
       };
-      // Account, backend and tool selection can depend on arbitrary inherited variables.
-      const variables = Object.keys(environment)
-        .filter((key) => !volatileName.test(key) && environment[key] !== undefined)
-        .sort()
-        .map((key) => [key, environment[key]]);
-      const hash = NodeCrypto.createHash("sha256")
-        .update(stringify([session.providerInstanceId, source.local, variables, name, transport]))
-        .digest("hex");
-      const file = path.join(directory, hash);
-      const stale = file + ".stale";
-      const readMarker = fs.readFileString(stale).pipe(Effect.orElseSucceed(() => undefined));
-      let marker = yield* readMarker;
-      const readCatalog = fs.readFileString(file).pipe(
-        Effect.flatMap(decodeCatalog),
-        Effect.orElseSucceed(() => undefined),
-      );
-      const saved = yield* readCatalog;
-      const age = saved ? now - saved.time : Infinity;
-      const catalog =
-        marker === undefined &&
-        age < catalogMaxAgeMs &&
-        !Object.values(saved?.catalog.pages ?? {}).some(
-          ({ result }) =>
-            Predicate.isReadonlyObject(result) &&
-            (result.nextCursor || (Array.isArray(result.tools) && !result.tools.length)),
-        )
-          ? saved?.catalog
-          : undefined;
       const command = yield* resolveSpawnCommand(transport.command, transport.args, {
         env: environment,
       });
@@ -405,77 +351,23 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
         });
         return connectStdio(child, push);
       };
-      let revision = saved?.revision;
-      // A newer session can save a change and clear its marker before our reply arrives.
-      const current = Effect.fn("ClaudeAdapter.catalogCurrent")(function* (
-        expected: string | undefined,
-      ) {
-        return (yield* readMarker) === expected && (yield* readCatalog)?.revision === revision;
-      });
-      const forget = Effect.gen(function* () {
-        if (yield* current(marker)) {
-          yield* fs.remove(file);
-          revision = undefined;
-        }
-      }).pipe(catalogWrites.withPermits(1), Effect.ignore);
-      const server = { name, transport, fromClaude };
-      let savedTime = saved?.time;
-      const save = Effect.fn("ClaudeAdapter.saveCatalog")(function* (
-        catalog: typeof Catalog.Type,
-        expected: string | undefined,
-        complete: boolean,
-      ) {
-        if (!(yield* current(expected))) return yield* Effect.fail("superseded catalog");
-        const time =
-          complete || savedTime === undefined ? yield* Clock.currentTimeMillis : savedTime;
-        const next = NodeCrypto.randomUUID();
-        const text = stringify({ time, revision: next, catalog });
-        if (exposesSecret(text, transport, environment, session)) {
-          yield* fs.remove(file, { force: true });
-          revision = undefined;
-          return yield* Effect.fail("sensitive catalog");
-        }
-        yield* ensureDirectory;
-        const temp = file + "." + next;
-        yield* fs.writeFileString(temp, text, { mode: 0o600, flag: "wx" });
-        yield* fs
-          .rename(temp, file)
-          .pipe(Effect.onError(() => fs.remove(temp, { force: true }).pipe(Effect.ignore)));
-        savedTime = time;
-        revision = next;
-        if (expected !== undefined && (yield* readMarker) === expected) {
-          yield* fs.remove(stale, { force: true });
-          if (marker === expected) marker = undefined;
-        }
-      }, catalogWrites.withPermits(1));
       const id = "~" + NodeCrypto.randomUUID();
-      const route = yield* makeStdioRoute(
-        server,
-        (push) =>
-          connect((event) => {
-            if (event.method?.endsWith("/list_changed")) {
-              marker = NodeCrypto.randomUUID();
-              runFork(
-                ensureDirectory.pipe(
-                  Effect.andThen(fs.writeFileString(stale, marker, { mode: 0o600 })),
-                  catalogWrites.withPermits(1),
-                  Effect.ignore,
-                ),
-              );
-            }
-            push(event);
-          }),
-        catalog,
-        () => NodeCrypto.randomUUID(),
-        forget,
+      const { hasSavedCatalog, route } = yield* openCatalogRoute({
+        server: { name, transport, fromClaude },
+        session,
+        directory,
+        environment,
+        key: [session.providerInstanceId, source.local],
+        connect,
         startupMs,
-        (value, complete) => save(value, marker, complete),
-        !catalog || age >= catalogTtl(catalog),
-      );
+      });
       owned.set(id, route);
       if (fromClaude) denied.push({ serverCommand: [transport.command, ...transport.args] });
       const target =
-        fromClaude && !catalog && !options.resume && environment.MCP_CONNECTION_NONBLOCKING !== "0"
+        fromClaude &&
+        !hasSavedCatalog &&
+        !options.resume &&
+        environment.MCP_CONNECTION_NONBLOCKING !== "0"
           ? late
           : servers;
       target[name] = {
@@ -525,51 +417,3 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
   },
   Effect.orElseSucceed(() => undefined),
 );
-
-export function exposesSecret(
-  text: string,
-  transport: McpStdioTransport,
-  env: NodeJS.ProcessEnv,
-  session: McpProviderSessionConfig,
-) {
-  const secrets = [
-    ...transport.args.flatMap((arg, i, args) => {
-      const header =
-        arg === "--header" || arg === "-H"
-          ? args[i + 1]
-          : arg.startsWith("--header=")
-            ? arg.slice(9)
-            : arg.startsWith("-H=")
-              ? arg.slice(3)
-              : undefined;
-      if (header) {
-        const value = header.replace(/^[^:]*:\s*/, "");
-        return [value, value.replace(/^Bearer /i, "")];
-      }
-      const value = arg.replace(/^--?[^=]+=/, "");
-      const assignment = /^([A-Za-z_][A-Za-z_0-9]*)=(.+)$/.exec(value);
-      if (assignment && credentialName.test(assignment[1]!)) return [assignment[2]];
-      const flag =
-        /^--?(?:[^=]*(?:key|token|password|secret|auth|authorization|bearer|pat)|k)(?:=(.*))?$/i.exec(
-          arg,
-        );
-      return flag ? [flag[1] ?? args[i + 1]] : credentialUrl.test(value) ? [value] : [];
-    }),
-    session.authorizationHeader.replace(/^Bearer /, ""),
-    env.CLAUDE_CODE_SESSION_ID,
-    ...(session.tools?.servers.flatMap((s) =>
-      s.transport.type === "http"
-        ? s.transport.headers.flatMap(({ value }) => [value, value.replace(/^Bearer /i, "")])
-        : [],
-    ) ?? []),
-    ...transport.env.flatMap(({ value, sensitive }) =>
-      trivialEnvValue.test(value) || (!sensitive && /^[a-z]{1,12}$/i.test(value)) ? [] : [value],
-    ),
-    ...Object.entries(env).flatMap(([key, s]) =>
-      s && !trivialEnvValue.test(s) && (credentialName.test(key) || credentialUrl.test(s))
-        ? [s]
-        : [],
-    ),
-  ];
-  return secrets.some((s) => s && text.includes(JSON.stringify(s).slice(1, -1)));
-}

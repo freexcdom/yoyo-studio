@@ -62,6 +62,7 @@ import {
   type McpProviderSessionTools,
 } from "@t3tools/provider-core/server/mcpSession";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as CommandRelay from "../mcp/CommandRelay.ts";
 import * as McpGateway from "../mcp/McpGateway.ts";
 import { agentTools, resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import {
@@ -581,6 +582,7 @@ export const layerWithOptions = (
             return {
               browser: true,
               device: false,
+              projectId: null,
               tools: EMPTY_MCP_PROVIDER_SESSION_TOOLS,
             };
           return yield* Effect.gen(function* () {
@@ -618,6 +620,7 @@ export const layerWithOptions = (
                     settings.enableDeviceSupport &&
                     !deviceOverridden &&
                     settings.enableAgentDeviceAccess,
+                  projectId: thread.projectId,
                   // Project tool settings are keyed by id, so they apply without the project.
                   tools: yield* resolveTools(skillCwd),
                 };
@@ -625,6 +628,7 @@ export const layerWithOptions = (
               return {
                 browser: effective.enableAgentBrowserAccess,
                 device: settings.enableDeviceSupport && effective.enableAgentDeviceAccess,
+                projectId: thread.projectId,
                 tools: yield* resolveTools(skillCwd),
               };
             }
@@ -645,6 +649,7 @@ export const layerWithOptions = (
             return {
               browser: effective.enableAgentBrowserAccess,
               device: settings.enableDeviceSupport && effective.enableAgentDeviceAccess,
+              projectId: thread.projectId,
               tools: yield* resolveTools(skillCwd),
             };
           }).pipe(
@@ -668,6 +673,7 @@ export const layerWithOptions = (
                 return {
                   browser: false,
                   device: false,
+                  projectId: null,
                   tools: agentTools([], [...lastKnown, ...threadOff]),
                 };
               }),
@@ -742,6 +748,7 @@ export const layerWithOptions = (
       const isMcpCredentialReserved = (threadId: ThreadId, mcpCredentialId: string) =>
         (mcpCredentialReservations.get(mcpReservationKey(threadId, mcpCredentialId)) ?? 0) > 0;
       const mcpGateway = yield* Effect.serviceOption(McpGateway.McpGateway);
+      const commandRelay = yield* Effect.serviceOption(CommandRelay.CommandRelay);
       const mcpGatewayEnabled = Option.isNone(serverSettings)
         ? Effect.succeed(false)
         : serverSettings.value.getSettings.pipe(
@@ -759,10 +766,11 @@ export const layerWithOptions = (
             readonly authorizationHeader: string;
           },
           tools: McpProviderSessionTools,
+          enabled: boolean,
         ) {
           if (Option.isNone(mcpGateway)) return tools;
           return yield* mcpGateway.value.route({
-            enabled: yield* mcpGatewayEnabled,
+            enabled,
             providerInstanceId,
             threadId,
             credentialId: credential.providerSessionId,
@@ -772,13 +780,17 @@ export const layerWithOptions = (
           });
         },
       );
-      const gatewaySignInRequiredFor = (threadId: ThreadId) =>
-        Option.isNone(mcpGateway)
+      const gatewaySignInRequiredFor = (threadId: ThreadId, gatewayOn: boolean) => ({
+        ...(Option.isNone(mcpGateway)
           ? {}
           : {
               gatewaySignInRequired: (server: string) =>
                 mcpGateway.value.signInRequired(threadId, server),
-            };
+            }),
+        ...(gatewayOn && Option.isSome(commandRelay)
+          ? { relayCommands: commandRelay.value.relay }
+          : {}),
+      });
       const mcpPrepareLock = yield* KeyedLock.make<ThreadId>();
       /** Serialize prepares per thread so concurrent rotations cannot revoke each other's credentials. */
       const prepareMcpSession = (
@@ -796,8 +808,10 @@ export const layerWithOptions = (
                 const {
                   browser: browserToolsAvailable,
                   device: deviceAccessEnabled,
+                  projectId,
                   tools,
                 } = yield* agentAccessSettings(threadId);
+                const gatewayOn = yield* mcpGatewayEnabled;
                 const deviceToolsAvailable = deviceAccessEnabled && (yield* deviceHostAvailable);
                 const capabilities = new Set<
                   import("../mcp/McpInvocationContext.ts").McpCapability
@@ -849,15 +863,18 @@ export const layerWithOptions = (
                     // secret store, so an interruption before the caller gets the credential
                     // releases the reservation, as during resolution.
                     yield* Effect.gen(function* () {
+                      const { relayCommands: _staleRelay, ...existingBase } = existing;
                       yield* mcpSessions.set({
-                        ...existing,
+                        ...existingBase,
+                        projectId,
                         linkedEnvironments,
-                        ...gatewaySignInRequiredFor(threadId),
+                        ...gatewaySignInRequiredFor(threadId, gatewayOn),
                         tools: yield* routeThroughGateway(
                           threadId,
                           providerInstanceId,
                           existing,
                           tools,
+                          gatewayOn,
                         ),
                       });
                     }).pipe(
@@ -892,13 +909,15 @@ export const layerWithOptions = (
                 });
                 yield* mcpSessions.set({
                   ...credential.config,
+                  projectId,
                   linkedEnvironments,
-                  ...gatewaySignInRequiredFor(threadId),
+                  ...gatewaySignInRequiredFor(threadId, gatewayOn),
                   tools: yield* routeThroughGateway(
                     threadId,
                     providerInstanceId,
                     credential.config,
                     tools,
+                    gatewayOn,
                   ),
                   hasPendingWake: projectionStore
                     .getThreadRecords(threadId, ["runs", "subagents"])

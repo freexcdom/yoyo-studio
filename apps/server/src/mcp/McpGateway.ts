@@ -81,7 +81,7 @@ export class McpGateway extends Context.Service<
      * for pointed at the gateway. Off, or for another provider, the tools come back unchanged.
      */
     readonly route: (input: McpGatewayRouteInput) => Effect.Effect<McpProviderSessionTools>;
-    /** Only the Claude adapter registers command servers, once it knows the CLI environment. */
+    /** Command servers join once their adapter knows what environment the agent gives them. */
     readonly stdio: (
       threadId: ThreadId,
       credentialId: string,
@@ -298,8 +298,14 @@ const make = Effect.gen(function* () {
           Effect.orElseSucceed(() => false),
         );
         if (!allowed) {
-          route.close();
-          stdio.delete(id);
+          if (route.shared) {
+            // Claude restarts without a route it lost. Other agents keep theirs, so only the
+            // process stops: requests are refused until the server is switched on again.
+            yield* route.reset;
+          } else {
+            route.close();
+            stdio.delete(id);
+          }
         }
       }
     }

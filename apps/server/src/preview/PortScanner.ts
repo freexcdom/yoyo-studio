@@ -76,6 +76,8 @@ export class PortDiscovery extends Context.Service<
  * server stays attributed after its launching shell exits or the agent settles.
  */
 export const AGENT_THREAD_ENV = "T3CODE_THREAD_ID";
+/** Marks a relayed stdio MCP server started on behalf of an agent thread. */
+export const AGENT_MCP_SERVER_ENV = "T3CODE_MCP_SERVER";
 
 export interface AgentCommandStopWatcher {
   /** The variable the CLI sets on each command it starts, naming that command. */

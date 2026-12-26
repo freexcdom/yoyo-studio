@@ -2,6 +2,7 @@ import type { McpStdioTransport } from "@t3tools/contracts";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
@@ -160,16 +161,17 @@ export function connectStdio(
   };
 }
 
-type Connect = (push: (message: Message) => void) => ReturnType<typeof connectStdio>;
+type Connection = ReturnType<typeof connectStdio>;
+export type Connect = (push: (message: Message) => void) => Connection | Promise<Connection>;
 
 export interface StdioServer {
   name: string;
   transport: McpStdioTransport;
-  fromClaude: boolean;
+  fromClaude?: boolean;
 }
 
-export class StdioRoutes extends Map<string, StdioRoute> {
-  closeWhere(drop: (server: StdioServer) => boolean) {
+export class StdioRoutes extends Map<string, StdioRoute | SharedStdioRoute> {
+  closeWhere(drop: (route: StdioRoute | SharedStdioRoute) => boolean) {
     for (const [id, route] of this) {
       if (!drop(route)) continue;
       route.close();
@@ -290,13 +292,19 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
       },
       writes.withPermits(1),
     );
+    let restListener: (() => void) | undefined;
     let subscription: Message | undefined;
-    let live: ReturnType<typeof connectStdio> | undefined;
+    let live: Connection | undefined;
     let ready: Promise<typeof live> | undefined;
-    const spawn = () => {
+    let startSeq = 0;
+    let listeners = 0;
+    let listened = false;
+    let rests = 0;
+    const spawn = async (signal: AbortSignal) => {
       if (closed || disposed) throw new Error("MCP session ended");
-      const child = connect(push);
-      if (closed || disposed) child.close();
+      const seen = rests;
+      const child = await connect(push);
+      if (closed || disposed || signal.aborted || seen !== rests) child.close();
       return child;
     };
     const close = () => {
@@ -334,12 +342,20 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
     };
     // All concurrent requests share one bounded handshake. The caller owns the tool deadline.
     const start = (init: Message) => {
-      let connection: ReturnType<Connect> | undefined;
+      let connection: Connection | undefined;
+      const seen = rests;
+      const myStart = ++startSeq;
       return Effect.tryPromise({
-        try: async () => {
+        try: async (signal) => {
           handshake = undefined;
-          connection = spawn();
+          if (live?.closed) live = undefined;
+          connection = await spawn(signal);
+          if (closed || disposed || seen !== rests) {
+            connection.close();
+            throw new Error("MCP session stopped");
+          }
           live = connection;
+          restListener?.();
           if (stateless) {
             const result = (await connection.ask(init)).result;
             if (!result) throw new Error("MCP discovery failed");
@@ -389,7 +405,13 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
         Effect.catch(() =>
           Effect.gen(function* () {
             connection?.close();
-            live = undefined;
+            if (live === connection || live?.closed) live = undefined;
+            // Stopped on purpose, so the next call may try again.
+            if (seen !== rests) {
+              if (startSeq === myStart) ready = undefined;
+              return undefined;
+            }
+            if (startSeq !== myStart) return undefined;
             learning = undefined;
             if (!closed) {
               latest = undefined;
@@ -406,6 +428,19 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
     });
     const streamEvents = (stream: Stream.Stream<Uint8Array>) =>
       HttpServerResponse.stream(stream, { headers: headers(), contentType: "text/event-stream" });
+    const attached = Stream.unwrap(
+      Effect.sync(() => {
+        listeners++;
+        listened = true;
+        return listen.pipe(
+          Stream.ensuring(
+            Effect.sync(() => {
+              listeners--;
+            }),
+          ),
+        );
+      }),
+    );
     const post = Effect.fn("McpGateway.stdioPost")(function* (
       id: string | undefined,
       message: Message,
@@ -435,7 +470,10 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
         let attempt = live;
         const response = yield* Effect.tryPromise({
           try: async (signal) => {
-            if (!attempt || attempt.closed) live = attempt = spawn();
+            if (!attempt || attempt.closed) {
+              live = attempt = await spawn(signal);
+              restListener?.();
+            }
             // Claude may reuse the cancelled probe's id for initialize on the same child.
             if (!discover) return attempt.ask(message, signal);
             const probe = await attempt.ask({ ...message, id: `probe:${session}` }, signal);
@@ -591,13 +629,27 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
       initialized: () => !!hello,
       failed: () => ready !== undefined && live === undefined,
       busy: () => calls > 0,
-      listen: () => streamEvents(listen),
+      running: () => (live !== undefined && !live.closed) || calls > 0,
+      listening: () => listeners > 0,
+      listened: () => listened,
+      /** Stops the process. The next call starts another, as after one that exited. */
+      rest: () => {
+        rests++;
+        live?.close();
+        if ((live === undefined || live.closed) && calls === 0) ready = undefined;
+      },
+      onLive: (listener: () => void) => {
+        restListener = listener;
+      },
+      listen: () => streamEvents(attached),
     };
   });
   let current = yield* open;
+  let liveListener: (() => void) | undefined;
   const reset = Effect.gen(function* () {
     current.close();
     current = yield* open;
+    if (liveListener) current.onLive(liveListener);
   });
   const handle = Effect.fn("McpGateway.stdioRequest")(function* (
     method: string,
@@ -625,8 +677,18 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
   });
   return {
     ...server,
+    shared: false,
     handle,
     failed: () => current.failed(),
+    busy: () => current.busy(),
+    running: () => current.running(),
+    listening: () => current.listening(),
+    listened: () => current.listened(),
+    rest: () => current.rest(),
+    onLive: (listener: () => void) => {
+      liveListener = listener;
+      current.onLive(listener);
+    },
     reset,
     // Explicit reconnects must discover changes even when the previous list is fresh.
     reconnect: Effect.gen(function* () {
@@ -637,6 +699,159 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
     close: () => {
       disposed = true;
       current.close();
+    },
+  };
+});
+
+export type SharedStdioRoute = Effect.Success<ReturnType<typeof makeSharedStdioRoute>>;
+
+const CLIENT_CHECK = "30 seconds";
+/** Ten minutes. */
+const CLIENT_IDLE_CHECKS = 20;
+
+/**
+ * One address several clients connect to, each with a route and process of its own: an agent's
+ * subagents, or a client it makes for every turn. Claude has one client, which `makeStdioRoute`
+ * serves alone.
+ */
+export const makeSharedStdioRoute = Effect.fn("McpGateway.makeSharedStdioRoute")(function* (
+  server: StdioServer,
+  open: Effect.Effect<StdioRoute>,
+) {
+  const runFork = Effect.runForkWith(yield* Effect.context<never>());
+  const expired = HttpServerResponse.empty({ status: 404 });
+  interface ClientEntry {
+    readonly route: StdioRoute;
+    uses: number;
+    watcher: Fiber.Fiber<void, never> | undefined;
+  }
+  const clients = new Map<string, ClientEntry>();
+  let disposed = false;
+  let newest: string | undefined;
+  // Without a saved list the first request starts the server, before its client has a session.
+  const opening = new Set<StdioRoute>();
+  let stops = 0;
+  const stopOpening = () => {
+    stops++;
+    for (const route of opening) route.close();
+  };
+  const stopWatcher = (client: ClientEntry) => {
+    const watcher = client.watcher;
+    client.watcher = undefined;
+    if (watcher) runFork(Fiber.interrupt(watcher));
+  };
+  // Clients keep their sessions: many never open another after losing one.
+  const rest = Effect.sync(() => {
+    stopOpening();
+    for (const client of clients.values()) {
+      stopWatcher(client);
+      client.route.rest();
+    }
+  });
+  // Many clients disconnect without ending their session, so a server would outlive the turn that
+  // used it. One that never listened may only be quiet, so its server waits longer, and for a newer
+  // client. Exits once the process is no longer running and restarts on the next request.
+  const restWhenAbandoned = Effect.fn("McpGateway.restWhenAbandoned")(function* (
+    id: string,
+    client: ClientEntry,
+  ) {
+    let idle = 0;
+    while (clients.get(id) === client && client.route.running()) {
+      const { route, uses } = client;
+      yield* Effect.sleep(CLIENT_CHECK);
+      if (disposed || clients.get(id) !== client) return;
+      if (!route.running()) return;
+      idle = uses !== client.uses || route.busy() || route.listening() ? 0 : idle + 1;
+      // Two checks, so a client that is only reconnecting its stream keeps its server.
+      if (idle > 1 && (route.listened() || (idle >= CLIENT_IDLE_CHECKS && newest !== id))) {
+        route.rest();
+        return;
+      }
+    }
+  });
+  const ensureWatcher = (id: string, client: ClientEntry) => {
+    if (disposed || clients.get(id) !== client || client.watcher || !client.route.running()) return;
+    const fiber = runFork(
+      restWhenAbandoned(id, client).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (clients.get(id) === client && client.watcher === fiber) {
+              client.watcher = undefined;
+            }
+          }),
+        ),
+      ),
+    );
+    client.watcher = fiber;
+  };
+  const handle = Effect.fn("McpGateway.sharedStdioRequest")(function* (
+    method: string,
+    id: string | undefined,
+    body: Uint8Array | undefined,
+  ) {
+    if (disposed) return expired;
+    if (id !== undefined) {
+      const client = clients.get(id);
+      if (!client) return expired;
+      client.uses++;
+      if (method !== "DELETE") {
+        return yield* client.route
+          .handle(method, id, body)
+          .pipe(Effect.ensuring(Effect.sync(() => ensureWatcher(id, client))));
+      }
+      clients.delete(id);
+      stopWatcher(client);
+      client.route.close();
+      return HttpServerResponse.empty({ status: 204 });
+    }
+    const message = body && Option.getOrUndefined(parse(new TextDecoder().decode(body)));
+    if (!message) return HttpServerResponse.empty({ status: 400 });
+    // Without a session id nothing tells two clients apart. A refused probe falls back to one.
+    if (message.method === "server/discover")
+      return HttpServerResponse.jsonUnsafe({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code: -32601, message: "Unsupported handshake" },
+      });
+    if (message.method !== "initialize") return expired;
+    const seen = stops;
+    const route = yield* open;
+    if (seen !== stops) {
+      route.close();
+      return expired;
+    }
+    opening.add(route);
+    const response = yield* route.handle(method, undefined, body).pipe(
+      Effect.onInterrupt(() => Effect.sync(route.close)),
+      Effect.ensuring(Effect.sync(() => opening.delete(route))),
+    );
+    const session = response.headers["mcp-session-id"];
+    if (disposed || seen !== stops || session === undefined) {
+      route.close();
+      return disposed || seen !== stops ? expired : response;
+    }
+    const client: ClientEntry = { route, uses: 0, watcher: undefined };
+    clients.set(session, client);
+    newest = session;
+    route.onLive(() => ensureWatcher(session, client));
+    ensureWatcher(session, client);
+    return response;
+  });
+  return {
+    ...server,
+    shared: true,
+    handle,
+    failed: () => Array.from(clients.values()).some(({ route }) => route.failed()),
+    reset: rest,
+    reconnect: rest,
+    close: () => {
+      disposed = true;
+      stopOpening();
+      for (const client of clients.values()) {
+        stopWatcher(client);
+        client.route.close();
+      }
+      clients.clear();
     },
   };
 });
