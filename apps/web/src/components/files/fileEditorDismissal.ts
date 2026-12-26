@@ -39,9 +39,12 @@ export function installFileEditorDismissal({
   };
   const handleKeyDown = (event: KeyboardEvent) => {
     if (event.key !== "Escape" || isBlocked() || !isFileEditorFocused(root)) return;
+    if (event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     dismissFileEditorInteraction({ root, editor, onDismiss });
+    // The blur leaves focus on the page, where the file dialog hears no keys.
+    root.closest<HTMLElement>('[data-slot="dialog-popup"]')?.focus({ preventScroll: true });
   };
 
   document.addEventListener("pointerdown", handlePointerDown, true);

@@ -405,6 +405,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   openExternal: (url: string) => ipcRenderer.invoke(IpcChannels.OPEN_EXTERNAL_CHANNEL, url),
   openInFileManager: (input) => ipcRenderer.invoke(IpcChannels.OPEN_IN_FILE_MANAGER_CHANNEL, input),
   readMedia: (url: string) => ipcRenderer.invoke(IpcChannels.READ_MEDIA_CHANNEL, url),
+  copyFile: (input) => ipcRenderer.invoke(IpcChannels.COPY_FILE_CHANNEL, input),
   checkSystemPermission: (pane: string) =>
     ipcRenderer.invoke(IpcChannels.CHECK_SYSTEM_PERMISSION_CHANNEL, pane),
   appleSpeech: {

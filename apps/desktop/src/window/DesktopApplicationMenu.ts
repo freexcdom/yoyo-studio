@@ -407,13 +407,20 @@ export const make = Effect.gen(function* () {
         role: "windowMenu",
         label: m(msg("Window", { $context: "menu bar title" })),
         submenu: [
-          { role: "minimize", label: m(msg("Minimize", { $context: "Window menu item" })) },
-          {
-            role: "zoom",
-            label: m(msg("Zoom", { $context: "Window menu item, resizes the window" })),
-          },
+          // The minimize role registers Ctrl+M off macOS, taking it from user keybindings.
+          environment.platform === "darwin"
+            ? { role: "minimize", label: m(msg("Minimize", { $context: "Window menu item" })) }
+            : {
+                label: m(msg("Minimize", { $context: "Window menu item" })),
+                click: (_item, window) => window?.minimize(),
+              },
+          // Electron's zoom role does nothing off macOS.
           ...(environment.platform === "darwin"
             ? [
+                {
+                  role: "zoom" as const,
+                  label: m(msg("Zoom", { $context: "Window menu item, resizes the window" })),
+                },
                 { type: "separator" as const },
                 { role: "front" as const, label: m(msg("Bring All to Front")) },
               ]

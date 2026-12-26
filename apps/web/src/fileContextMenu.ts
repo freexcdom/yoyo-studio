@@ -16,6 +16,7 @@ import {
   showDesktopFileManagerErrorToast,
 } from "./components/desktopFileManagerToast";
 import { readLocalApi } from "./localApi";
+import { useFileCopy } from "./components/files/useFileCopy";
 import { tryOpenInLocalDesktopFileManager } from "./lib/desktopFileManager";
 import { serverEnvironment } from "./state/server";
 import { shellEnvironment } from "./state/shell";
@@ -40,6 +41,7 @@ export interface FileContextMenuTarget {
   readonly filePath: string;
   readonly workspaceRoot: string | undefined;
   readonly repositoryRoot?: string | undefined;
+  readonly isDirectory?: boolean | undefined;
 }
 
 export function resolveFileContextMenuAbsolutePath(target: FileContextMenuTarget): string | null {
@@ -140,6 +142,7 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
     canOpenDefault: availableEditors.includes("file-manager"),
     editorIds: availableEditors,
   };
+  const copyFile = useFileCopy(environmentId);
 
   const activate = async (
     action: FileContextMenuAction,
@@ -201,15 +204,25 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
     position?: { x: number; y: number },
   ): Promise<void> => {
     const api = readLocalApi();
+    const absolutePath = resolveFileContextMenuAbsolutePath(target);
     const items = buildFileContextMenuItems({
-      hasAbsolutePath: resolveFileContextMenuAbsolutePath(target) !== null,
+      hasAbsolutePath: absolutePath !== null,
       capabilities,
       resolve,
     });
-    if (items.length === 0 || api === undefined) return;
-    const clicked = await api.contextMenu.show(items, position);
+    const canCopy = copyFile !== null && absolutePath !== null && target.isDirectory !== true;
+    const menu = [
+      ...items,
+      ...(canCopy ? [{ id: "copy-file" as const, label: resolve(msg("Copy file")) }] : []),
+    ];
+    if (menu.length === 0 || api === undefined) return;
+    const clicked = await api.contextMenu.show(menu, position);
     if (clicked === null) return;
-    await activate(clicked as FileContextMenuAction, target);
+    if (clicked === "copy-file") {
+      if (canCopy) copyFile(target.workspaceRoot ?? absolutePath, absolutePath);
+      return;
+    }
+    await activate(clicked, target);
   };
 
   return {

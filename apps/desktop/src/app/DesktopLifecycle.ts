@@ -56,11 +56,9 @@ export class DesktopLifecycle extends Context.Service<
     readonly relaunch: (
       reason: string,
     ) => Effect.Effect<void, never, DesktopLifecycleRuntimeServices>;
-    readonly register: Effect.Effect<
-      void,
-      never,
-      Scope.Scope | DesktopLifecycleRegistrationServices
-    >;
+    readonly register: (
+      isInstallActive: Effect.Effect<boolean>,
+    ) => Effect.Effect<void, never, Scope.Scope | DesktopLifecycleRegistrationServices>;
   }
 >()("@t3tools/desktop/app/DesktopLifecycle") {}
 
@@ -146,6 +144,7 @@ function handleBeforeQuit(
     effect: Effect.Effect<A, E, DesktopLifecycleRegistrationServices>,
   ) => Promise<A>,
   quit: QuitState,
+  isInstallActive: () => boolean,
 ): void {
   if (quit.phase === "allowed") {
     void runEffect(
@@ -161,6 +160,14 @@ function handleBeforeQuit(
   event.preventDefault();
   if (quit.phase === "waiting") {
     void runEffect(exitIfShutdownStalled(quit, "before-quit"));
+    return;
+  }
+  if (isInstallActive()) {
+    void runEffect(
+      logLifecycleInfo("ignoring before-quit while update install is active").pipe(
+        Effect.withSpan("desktop.lifecycle.beforeQuit"),
+      ),
+    );
     return;
   }
   void runEffect(
@@ -248,7 +255,7 @@ export const make = DesktopLifecycle.of({
       Effect.asVoid,
     );
   }),
-  register: Effect.gen(function* () {
+  register: Effect.fn("desktop.lifecycle.register")(function* (isInstallActive) {
     const desktopWindow = yield* DesktopWindow.DesktopWindow;
     const electronWindow = yield* ElectronWindow.ElectronWindow;
     const electronApp = yield* ElectronApp.ElectronApp;
@@ -282,7 +289,13 @@ export const make = DesktopLifecycle.of({
       );
     });
     yield* electronApp.on("before-quit", (event: Electron.Event) => {
-      handleBeforeQuit(event, runEffect, quit);
+      // Linux runs dpkg asynchronously. On macOS and Windows, hold-to-quit has already hidden the windows.
+      handleBeforeQuit(
+        event,
+        runEffect,
+        quit,
+        () => environment.platform === "linux" && Effect.runSyncWith(context)(isInstallActive),
+      );
     });
     yield* electronApp.on("activate", () => {
       void runEffect(
@@ -348,7 +361,7 @@ export const make = DesktopLifecycle.of({
         process.once("exit", () => stopZygotesBeforeExit(process.pid));
       });
     }
-  }).pipe(Effect.withSpan("desktop.lifecycle.register")),
+  }),
 });
 
 export const layer = Layer.succeed(DesktopLifecycle, make);

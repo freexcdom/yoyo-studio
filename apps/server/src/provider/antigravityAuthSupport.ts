@@ -39,16 +39,6 @@ const maxStdoutLineBytes = 16 * 1024 * 1024;
 const authPrefixBytes = new TextEncoder().encode(ANTIGRAVITY_AUTH_STDOUT_PREFIX);
 const decodeUrl = Schema.decodeUnknownEffect(Schema.URLFromString);
 const decodeBrowserHelperUrl = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.String));
-const ProfileSettingsFile = Schema.Struct({
-  auth: Schema.Struct({ type: Schema.String }),
-  gcp: Schema.optional(
-    Schema.Struct({
-      project: Schema.optional(Schema.String),
-      location: Schema.optional(Schema.String),
-    }),
-  ),
-});
-const encodeProfileSettings = Schema.encodeSync(Schema.fromJsonString(ProfileSettingsFile));
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 const isAcpTransportError = Schema.is(AcpErrors.AcpTransportError);
 
@@ -140,18 +130,46 @@ export function antigravityAuthConfigIssue(auth: AntigravityAuthConfig): string 
 }
 
 /**
- * `auth.type` names the selected method so a native logout clears only that method's credentials
- * instead of every stored token. Never holds a credential.
+ * Merges T3's managed `auth.type` / `gcp` fields into any existing user `settings.json` so
+ * user-configured keys (such as `orchestrator`, `permissions`, or `useG1Credits`) survive launches.
+ * Never writes a credential.
  */
-function antigravityProfileSettings(auth: AntigravityAuthConfig): string {
+function antigravityProfileSettings(
+  auth: AntigravityAuthConfig,
+  existingRaw?: string,
+): { readonly contents: string; readonly invalidJson: boolean } {
+  let base: Record<string, unknown> = {};
+  let invalidJson = false;
+  if (existingRaw !== undefined) {
+    try {
+      const parsed: unknown = JSON.parse(existingRaw);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        base = { ...(parsed as Record<string, unknown>) };
+      } else {
+        invalidJson = true;
+      }
+    } catch {
+      invalidJson = true;
+    }
+  }
+  const existingAuth =
+    base.auth !== null && typeof base.auth === "object" && !Array.isArray(base.auth)
+      ? (base.auth as Record<string, unknown>)
+      : {};
   const gcp = {
     ...(auth.gcpProject ? { project: auth.gcpProject } : {}),
     ...(auth.gcpLocation ? { location: auth.gcpLocation } : {}),
   };
-  return `${encodeProfileSettings({
-    auth: { type: auth.authMethod },
-    ...(Object.keys(gcp).length > 0 ? { gcp } : {}),
-  })}\n`;
+  const next: Record<string, unknown> = {
+    ...base,
+    auth: { ...existingAuth, type: auth.authMethod },
+  };
+  if (Object.keys(gcp).length > 0) {
+    next.gcp = gcp;
+  } else {
+    delete next.gcp;
+  }
+  return { contents: `${JSON.stringify(next, null, 2)}\n`, invalidJson };
 }
 
 export interface AntigravityAuthorizationUrl {
@@ -576,8 +594,20 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         );
     }
   }
+  const settingsFilePath = path.join(acpDirectory, "settings.json");
+  const existingSettingsRaw = yield* fs.readFileString(settingsFilePath).pipe(
+    Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
+    Effect.mapError(() => authSupportError("The Antigravity profile settings could not be read.")),
+  );
+  const nextSettings = antigravityProfileSettings(auth, existingSettingsRaw);
+  if (nextSettings.invalidJson) {
+    yield* Effect.logWarning(
+      "Existing Antigravity profile settings.json was invalid JSON; resetting to managed defaults.",
+      { settingsFilePath },
+    );
+  }
   yield* fs
-    .writeFileString(path.join(acpDirectory, "settings.json"), antigravityProfileSettings(auth))
+    .writeFileString(settingsFilePath, nextSettings.contents)
     .pipe(
       Effect.mapError(() =>
         authSupportError("The Antigravity profile settings could not be written."),

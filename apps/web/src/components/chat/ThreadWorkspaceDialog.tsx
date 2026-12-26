@@ -3,11 +3,14 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { scopedThreadKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { ProjectId, ScopedThreadRef } from "@t3tools/contracts";
+import { foldSearchQuery } from "@t3tools/shared/paletteSearch";
 import { T, useGT } from "gt-react";
-import { FolderXIcon } from "lucide-react";
-import { useState } from "react";
+import { FolderXIcon, SearchIcon } from "lucide-react";
+import { useRef, useState } from "react";
 
 import { m } from "../../i18n/messages";
+import { ProjectFavicon } from "../ProjectFavicon";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { removeThreadFromAllProjectDepartments } from "../../state/departments/storage";
 import { useProject, useProjects, useThreadShell } from "../../state/entities";
@@ -103,26 +106,36 @@ function ThreadWorkspaceDialog({
   const gt = useGT();
   const shell = useThreadShell(thread);
   const current = useProject(shell ? scopeProjectRef(thread.environmentId, shell.projectId) : null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [search, setSearch] = useState("");
+  const query = foldSearchQuery(search.trim());
   const projects = useProjects().filter(
     (project) =>
       project.environmentId === thread.environmentId &&
       !project.archivedAt &&
       !project.isScratch &&
-      (project.id !== shell?.projectId || shell.worktreePath !== null),
+      (project.id !== shell?.projectId || shell.worktreePath !== null) &&
+      (query === "" ||
+        foldSearchQuery(project.title).includes(query) ||
+        foldSearchQuery(project.workspaceRoot).includes(query)),
   );
+  const showScratch = query === "" && !current?.isScratch;
   const move = useAtomCommand(projectEnvironment.moveThreadWorkspace, { reportFailure: false });
   const [selection, setSelection] = useState<ProjectId | "scratch" | null>(null);
+  const selectedProject = projects.find((project) => project.id === selection);
+  const effectiveSelection =
+    selection === "scratch" ? (showScratch ? "scratch" : null) : (selectedProject?.id ?? null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const source = shell?.worktreePath ?? current?.workspaceRoot;
   const close = () => appAtomRegistry.set(threadWorkspaceDialogAtom, null);
   const submit = async () => {
     const target =
-      mode === "scratch" || selection === "scratch"
+      mode === "scratch" || effectiveSelection === "scratch"
         ? ({ type: "scratch" } as const)
-        : selection === null
+        : effectiveSelection === null
           ? null
-          : ({ type: "project", projectId: selection } as const);
+          : ({ type: "project", projectId: effectiveSelection } as const);
     if (!target || pending) return;
     const previousProjectId = shell?.projectId;
     setPending(true);
@@ -170,8 +183,14 @@ function ThreadWorkspaceDialog({
         if (!open && !pending) close();
       }}
     >
-      <DialogPopup showCloseButton={!pending}>
-        <DialogHeader>
+      <DialogPopup
+        className="max-h-[min(36rem,80dvh)]"
+        initialFocus={(openType) =>
+          openType === "touch" ? true : (searchInputRef.current ?? true)
+        }
+        showCloseButton={!pending}
+      >
+        <DialogHeader className="shrink-0">
           <DialogTitle>
             {mode === "scratch" ? <T>Continue without project</T> : <T>Move thread to project</T>}
           </DialogTitle>
@@ -182,6 +201,35 @@ function ThreadWorkspaceDialog({
               <T>The conversation stays with the thread. Files stay in their current folder.</T>
             )}
           </DialogDescription>
+          {mode === "project" ? (
+            <InputGroup>
+              <InputGroupAddon>
+                <SearchIcon aria-hidden="true" />
+              </InputGroupAddon>
+              {/* Native search inputs clear on Escape even during IME composition. */}
+              <InputGroupInput
+                ref={searchInputRef}
+                type="text"
+                role="searchbox"
+                enterKeyHint="search"
+                aria-label={gt("Search projects")}
+                placeholder={gt("Search projects")}
+                value={search}
+                onValueChange={setSearch}
+                onKeyDown={(event) => {
+                  if (event.key !== "Escape" || event.defaultPrevented) return;
+                  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                  const composing = event.nativeEvent.isComposing || event.keyCode === 229;
+                  if (!composing && !search && !event.repeat) return;
+                  event.stopPropagation();
+                  if (composing) return;
+                  event.preventDefault();
+                  setSearch("");
+                }}
+                disabled={pending}
+              />
+            </InputGroup>
+          ) : null}
         </DialogHeader>
         <DialogPanel>
           <form
@@ -200,10 +248,10 @@ function ThreadWorkspaceDialog({
                 <code className="block break-all text-xs text-muted-foreground">{source}</code>
               </div>
             ) : null}
-            {mode === "project" ? (
+            {mode === "project" && (projects.length > 0 || showScratch) ? (
               <RadioGroup
                 aria-label={gt("Destination project")}
-                value={selection ?? ""}
+                value={effectiveSelection ?? ""}
                 onValueChange={(value) => setSelection(value as ProjectId | "scratch")}
                 disabled={pending}
               >
@@ -214,14 +262,17 @@ function ThreadWorkspaceDialog({
                   >
                     <Radio value={project.id} />
                     <span className="min-w-0">
-                      <span className="block text-sm font-medium">{project.title}</span>
+                      <span className="flex items-center gap-1.5 text-sm font-medium">
+                        <ProjectFavicon project={project} className="size-4" />
+                        <span>{project.title}</span>
+                      </span>
                       <span className="block break-all font-mono text-xs text-muted-foreground">
                         {project.workspaceRoot}
                       </span>
                     </span>
                   </label>
                 ))}
-                {!current?.isScratch ? (
+                {showScratch ? (
                   <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-border p-3">
                     <Radio value="scratch" />
                     <span className="text-sm font-medium">
@@ -231,6 +282,11 @@ function ThreadWorkspaceDialog({
                 ) : null}
               </RadioGroup>
             ) : null}
+            {mode === "project" && projects.length === 0 && !showScratch ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                <T>No matching projects.</T>
+              </p>
+            ) : null}
             {error ? (
               <p role="alert" className="text-sm text-destructive">
                 {error}
@@ -238,14 +294,14 @@ function ThreadWorkspaceDialog({
             ) : null}
           </form>
         </DialogPanel>
-        <DialogFooter>
+        <DialogFooter className="shrink-0">
           <Button variant="outline" onClick={close} disabled={pending}>
             <T>Cancel</T>
           </Button>
           <Button
             type="submit"
             form="thread-workspace-form"
-            disabled={pending || (mode === "project" && selection === null)}
+            disabled={pending || (mode === "project" && effectiveSelection === null)}
           >
             {pending ? <T>Saving…</T> : mode === "scratch" ? <T>Continue</T> : <T>Move thread</T>}
           </Button>

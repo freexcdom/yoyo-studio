@@ -46,6 +46,7 @@ import {
 import { buildFileTreePathUpdates, shouldRebuildFileTree } from "./fileTreePathReconciliation";
 import { loadFileAncestors } from "./loadFileAncestors";
 import { useDirectoryEntries } from "./useDirectoryEntries";
+import { useFileCopy } from "./useFileCopy";
 import { useProjectPathSearch } from "~/state/queries";
 import { isMacPlatform } from "~/lib/utils";
 import { type PreviewAction, subscribePreviewAction } from "../preview/previewActionBus";
@@ -177,6 +178,7 @@ export default function FileBrowserPanel({
   const { resolvedTheme } = useTheme();
   const composerRef = useComposerHandleContext();
   const fileContextMenu = useFileContextMenu(environmentId);
+  const copyFile = useFileCopy(environmentId);
   const {
     entries: directoryEntries,
     load,
@@ -229,6 +231,7 @@ export default function FileBrowserPanel({
         onOpenFilePreview !== undefined &&
         entryKindsRef.current.get(relativePath) === "file" &&
         isMarkdownPreviewFile(relativePath);
+      const canCopyFile = copyFile !== null && entryKindsRef.current.get(relativePath) === "file";
       // The app menu owns focus; the tree's outside-click handler would dismiss it before click.
       context.close({ restoreFocus: !pointerIsFresh });
       void settlePromise(async () => {
@@ -236,6 +239,7 @@ export default function FileBrowserPanel({
           [
             ...(canOpenPreview ? [{ id: "open-preview", label: gt("Open preview") }] : []),
             ...fileMenuItems,
+            ...(canCopyFile ? [{ id: "copy-file", label: gt("Copy file") }] : []),
             { id: "copy-mention", label: gt("Copy mention") },
             { id: "add-to-chat", label: gt("Add to chat") },
           ],
@@ -247,6 +251,10 @@ export default function FileBrowserPanel({
           fileMenuItems.some((entry) => entry.id === clicked) || clicked.startsWith("editor:");
         if (isFileMenuAction) {
           await fileContextMenu.activate(clicked as FileContextMenuAction, fileTarget);
+          return;
+        }
+        if (clicked === "copy-file") {
+          copyFile?.(cwd, panelPath(relativePath));
           return;
         }
         if (clicked === "open-preview") {

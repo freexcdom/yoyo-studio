@@ -611,6 +611,141 @@ it.effect.each(["run.interrupt", "thread.stop"] as const)(
     }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([
+  { label: "plain run.interrupt keeps", holdQueue: false, expectedRowStatus: "running" },
+  { label: "Stop (holdQueue: true) ends", holdQueue: true, expectedRowStatus: "interrupted" },
+] as const)(
+  "$label the turn-item row of an active delegated task from an earlier turn (#64737)",
+  ({ holdQueue, expectedRowStatus }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const parentThreadId = ThreadId.make(`thread:keep-delegated:${holdQueue}`);
+      yield* createWatchingThread(parentThreadId, 1);
+      yield* send(parentThreadId, "first", "start_immediately");
+      yield* delegate(parentThreadId, "review diff");
+
+      const now = yield* DateTime.now;
+      const afterFirst = yield* orchestrator.getThreadProjection(parentThreadId);
+      const firstRun = afterFirst.runs[0]!;
+      const providerThreadId = ProviderThreadId.make(`provider-thread:keep-delegated:${holdQueue}`);
+      yield* projections.apply({
+        id: EventId.make(`event:keep-delegated:pt:${holdQueue}`),
+        type: "provider-thread.updated",
+        threadId: parentThreadId,
+        occurredAt: now,
+        payload: {
+          id: providerThreadId,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: instanceId,
+          providerSessionId: null,
+          appThreadId: parentThreadId,
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("codex"),
+            nativeId: `native:${holdQueue}`,
+            strength: "strong",
+          },
+          nativeConversationHeadRef: null,
+          status: "active",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 2,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make(`event:keep-delegated:first-done:${holdQueue}`),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: firstRun.id,
+        occurredAt: now,
+        payload: { ...firstRun, status: "completed", completedAt: now },
+      });
+
+      yield* send(parentThreadId, "second", "start_immediately");
+      const afterSecond = yield* orchestrator.getThreadProjection(parentThreadId);
+      const secondRun = afterSecond.runs.at(-1)!;
+      const secondAttempt = afterSecond.attempts.find(
+        (attempt) => attempt.id === secondRun.activeAttemptId,
+      )!;
+      const secondNode = afterSecond.nodes.find((node) => node.id === secondRun.rootNodeId)!;
+      const secondTurnId = ProviderTurnId.make(`provider-turn:keep-delegated:${holdQueue}`);
+      yield* projections.apply({
+        id: EventId.make(`event:keep-delegated:run2:${holdQueue}`),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: secondRun.id,
+        occurredAt: now,
+        payload: { ...secondRun, status: "running", providerThreadId, startedAt: now },
+      });
+      yield* projections.apply({
+        id: EventId.make(`event:keep-delegated:attempt2:${holdQueue}`),
+        type: "run-attempt.updated",
+        threadId: parentThreadId,
+        occurredAt: now,
+        payload: {
+          ...secondAttempt,
+          status: "running",
+          providerThreadId,
+          providerTurnId: secondTurnId,
+          startedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make(`event:keep-delegated:node2:${holdQueue}`),
+        type: "node.updated",
+        threadId: parentThreadId,
+        runId: secondRun.id,
+        occurredAt: now,
+        payload: {
+          ...secondNode,
+          status: "running",
+          providerThreadId,
+          providerTurnId: secondTurnId,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make(`event:keep-delegated:turn2:${holdQueue}`),
+        type: "provider-turn.updated",
+        threadId: parentThreadId,
+        occurredAt: now,
+        payload: {
+          id: secondTurnId,
+          providerThreadId,
+          nodeId: secondNode.id,
+          runAttemptId: secondRun.activeAttemptId!,
+          nativeTurnRef: null,
+          ordinal: 2,
+          status: "running",
+          startedAt: now,
+          completedAt: null,
+        },
+      });
+
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make(`interrupt-keep-delegated:${holdQueue}`),
+        threadId: parentThreadId,
+        runId: secondRun.id,
+        ...(holdQueue ? { holdQueue: true } : {}),
+      });
+
+      const after = yield* orchestrator.getThreadProjection(parentThreadId);
+      assert.deepEqual(
+        after.runs.map((run) => run.status),
+        ["completed", "interrupted"],
+      );
+      assert.deepEqual(
+        after.turnItems.flatMap((item) => (item.type === "subagent" ? [item.status] : [])),
+        [expectedRowStatus],
+      );
+      assert.equal(after.subagents[0]?.status, "running");
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a repeated Stop that changes nothing still stops the delegated tasks", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

@@ -2400,18 +2400,29 @@ it.layer(
   );
 
   it.effect.each([
-    { platform: "win32", shell: String.raw`C:\Program Files\Git\bin\bash.exe` },
-    { platform: "linux", shell: "/opt/custom shell/bin/bash" },
-  ] as const)("prefers the configured terminal shell on $platform: $shell", ({ platform, shell }) =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager(5, {
-        env: { T3CODE_TERMINAL_SHELL: ` ${shell} `, SHELL: "/bin/zsh" },
-      }).pipe(Effect.provide(layerWithHostPlatform(platform)));
+    {
+      platform: "win32",
+      shell: String.raw`C:\Program Files\Git\bin\bash.exe`,
+      expected: String.raw`C:\Program Files\Git\bin\bash.exe`,
+    },
+    { platform: "win32", shell: "pwsh", expected: "pwsh.exe" },
+    {
+      platform: "linux",
+      shell: "/opt/custom shell/bin/bash",
+      expected: "/opt/custom shell/bin/bash",
+    },
+  ] as const)(
+    "prefers the configured terminal shell on $platform: $shell",
+    ({ platform, shell, expected }) =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager(5, {
+          env: { T3CODE_TERMINAL_SHELL: ` ${shell} `, SHELL: "/bin/zsh" },
+        }).pipe(Effect.provide(layerWithHostPlatform(platform)));
 
-      yield* manager.open(openInput());
+        yield* manager.open(openInput());
 
-      expect(ptyAdapter.spawnInputs[0]?.shell).toBe(shell);
-    }),
+        expect(ptyAdapter.spawnInputs[0]?.shell).toBe(expected);
+      }),
   );
 
   it.effect("lets script terminals keep the default shell without changing other terminals", () =>

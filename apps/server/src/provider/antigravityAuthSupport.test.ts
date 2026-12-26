@@ -797,6 +797,31 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       expect(decodeJson(yield* fs.readFileString(settingsPath))).toEqual({
         auth: { type: "oauth-personal" },
       });
+
+      // User-added keys (orchestrator, permissions, etc.) must survive subsequent launches.
+      yield* fs.writeFileString(
+        settingsPath,
+        JSON.stringify({
+          auth: { type: "oauth-personal", customField: true },
+          orchestrator: { planner: "Gemini Neon (High)", executor: "Gemini Helium (High)" },
+          permissions: { autoApprove: true },
+        }),
+      );
+      yield* prepareAntigravityProfile({
+        profileDirectory: temporaryDirectory,
+        auth: {
+          authMethod: "oauth-business",
+          apiKey: "",
+          gcpProject: "my-proj",
+          gcpLocation: "us-central1",
+        },
+      });
+      expect(decodeJson(yield* fs.readFileString(settingsPath))).toEqual({
+        auth: { type: "oauth-business", customField: true },
+        gcp: { project: "my-proj", location: "us-central1" },
+        orchestrator: { planner: "Gemini Neon (High)", executor: "Gemini Helium (High)" },
+        permissions: { autoApprove: true },
+      });
     }),
   );
 
