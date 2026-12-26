@@ -20,6 +20,7 @@ const state = vi.hoisted(() => ({
   unlock: vi.fn(),
   badge: vi.fn(),
   settingsListeners: new Set<() => void>(),
+  hiddenKeysAtom: null as unknown as Atom.Writable<ReadonlySet<string>, ReadonlySet<string>>,
 }));
 vi.mock(import("./ui/toast"), async (original) => {
   const actual = await original();
@@ -57,6 +58,8 @@ vi.mock(import("../state/presentation"), async (original) => {
 });
 vi.mock(import("../state/threads"), async (original) => {
   const actual = await original();
+  const { Atom: MockAtom } = await import("effect/reactivity");
+  state.hiddenKeysAtom = MockAtom.make<ReadonlySet<string>>(new Set<string>());
   return {
     ...actual,
     environmentThreadShells: {
@@ -64,6 +67,9 @@ vi.mock(import("../state/threads"), async (original) => {
       pendingSubagentRequestsAtom: (() => noRequestsAtom) as never,
       get delegatedUnderParentAtom() {
         return noDelegatedAtom as never;
+      },
+      get hiddenThreadKeysAtom() {
+        return state.hiddenKeysAtom as never;
       },
     },
   };
@@ -88,6 +94,10 @@ vi.mock(import("../threadNotifications"), async (original) => ({
 }));
 
 import { startThreadNotifications } from "./ThreadNotificationCoordinator";
+import {
+  clearNotificationHistory,
+  getNotificationHistorySnapshot,
+} from "../state/notificationHistoryStore";
 import { getThreadDingSnapshot } from "../state/threadDingStore";
 
 let registry: AtomRegistry.AtomRegistry;
@@ -126,6 +136,12 @@ const thread = {
   latestUserAuthoredMessageAt: undefined as string | null | undefined,
   latestRunAgentTriggered: undefined as boolean | undefined,
   lastVisitedAt: null as string | null,
+  pendingBackgroundTasks: [] as ReadonlyArray<{
+    readonly taskId: string;
+    readonly kind: "subagent" | "background_task" | "command" | "monitor";
+    readonly description?: string;
+    readonly awaited?: true;
+  }>,
 };
 let focused = false;
 let visibility = "visible";
@@ -183,6 +199,7 @@ function toV2ThreadShell(input: typeof thread) {
     ...(input.latestRunAgentTriggered === undefined
       ? {}
       : { latestRunAgentTriggered: input.latestRunAgentTriggered }),
+    pendingBackgroundTasks: input.pendingBackgroundTasks,
     hasActionableProposedPlan: false,
     itemCount: 0,
     visibleItemCount: 0,
@@ -205,6 +222,7 @@ function shell(overrides: Partial<typeof thread> = {}, ...others: Partial<typeof
   return {
     status: "live",
     snapshot: Option.some({
+      projects: [{ id: "project", title: "Yoyo Studio" }],
       threads: [overrides, ...others].map((override) =>
         toV2ThreadShell({ ...thread, ...override }),
       ),
@@ -215,6 +233,7 @@ function shell(overrides: Partial<typeof thread> = {}, ...others: Partial<typeof
 // starting the service.
 function setup() {
   vi.clearAllMocks();
+  clearNotificationHistory();
   const stack = new AsyncDisposableStack();
   registry = AtomRegistry.make();
   const testRegistry = registry;
@@ -224,6 +243,7 @@ function setup() {
   state.muteAgentTriggeredCompletions = true;
   state.settingsListeners.clear();
   registry.set(environmentIdsAtom, ["one", "two"]);
+  registry.set(state.hiddenKeysAtom, new Set());
   state.shells.set("one", shell());
   state.shells.set("two", shell());
   focused = false;
@@ -619,4 +639,185 @@ it("clears stale dings when a thread is read remotely so lastDingedThreadKey fal
     shell(threadADone, { ...threadBDone, lastVisitedAt: "2026-09-13T07:03:00.000Z" }),
   );
   expect(getThreadDingSnapshot().lastDingedThreadKey).toBe("one:thread-a");
+});
+
+it("suppresses false completion alerts during delegated subagent handoff and records real ones in history", async () => {
+  using _timers = fakeTimers({ now: Date.parse("2026-09-13T07:01:00.000Z") });
+  await using app = setup();
+  state.mode = "notifications-and-sound";
+
+  const subagentTask = [{ taskId: "sub-1", kind: "subagent" as const, description: "Review" }];
+  state.shells.set(
+    "one",
+    shell({
+      id: "parent",
+      title: "Parent manager",
+      latestTurn: { turnId: "turn-1", state: "completed", completedAt: "2026-09-13T07:01:00.000Z" },
+      pendingBackgroundTasks: subagentTask,
+    }),
+  );
+  app.start();
+
+  // Subagent completes and pendingBackgroundTasks clears 100ms before parent resumes.
+  state.shells.set(
+    "one",
+    shell({
+      id: "parent",
+      title: "Parent manager",
+      latestTurn: { turnId: "turn-1", state: "completed", completedAt: "2026-09-13T07:01:00.000Z" },
+      pendingBackgroundTasks: [],
+    }),
+  );
+  expect(state.sound).not.toHaveBeenCalled();
+  expect(TestNotification.sent).toHaveLength(0);
+  expect(getNotificationHistorySnapshot().entries).toHaveLength(0);
+
+  // Parent continuation wakes 100ms later -> grace timer cancelled, zero false alerts.
+  vi.advanceTimersByTime(100);
+  state.shells.set(
+    "one",
+    shell({
+      id: "parent",
+      title: "Parent manager",
+      latestTurn: { turnId: "turn-2", state: "running", completedAt: null },
+      pendingBackgroundTasks: [],
+    }),
+  );
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(state.sound).not.toHaveBeenCalled();
+  expect(TestNotification.sent).toHaveLength(0);
+
+  // Parent finishes its final turn -> real alert fires immediately and lands in history with project name.
+  state.shells.set(
+    "one",
+    shell({
+      id: "parent",
+      title: "Parent manager",
+      latestTurn: { turnId: "turn-2", state: "completed", completedAt: "2026-09-13T07:02:00.000Z" },
+      pendingBackgroundTasks: [],
+    }),
+  );
+  expect(state.sound).toHaveBeenCalledTimes(1);
+  expect(TestNotification.sent).toHaveLength(1);
+  const history = getNotificationHistorySnapshot();
+  expect(history.entries).toHaveLength(1);
+  expect(history.entries[0]).toMatchObject({
+    source: "thread",
+    tone: "success",
+    title: "Thread completed",
+    description: "Parent manager",
+    projectName: "Yoyo Studio",
+    threadRef: { environmentId: "one", threadId: "parent" },
+  });
+
+  // Removing the environment prunes its entries from history.
+  registry.set(environmentIdsAtom, ["two"]);
+  expect(getNotificationHistorySnapshot().entries).toHaveLength(0);
+});
+
+it("avoids double-recording in-app toasts, skips silent active-thread completions, and prunes hidden threads from history", async () => {
+  await using app = setup();
+  focused = true;
+  state.mode = "off";
+  state.inApp = true;
+
+  state.shells.set(
+    "one",
+    shell(
+      {
+        id: "active-t",
+        title: "Active thread",
+        latestTurn: { turnId: "t1", state: "running", completedAt: null },
+      },
+      {
+        id: "bg-t",
+        title: "Background thread",
+        latestTurn: { turnId: "t2", state: "running", completedAt: null },
+      },
+    ),
+  );
+  app.openThread("one", "active-t");
+  app.start();
+
+  // Active focused thread with sound off -> no toast, no chime, no history noise.
+  state.shells.set(
+    "one",
+    shell(
+      {
+        id: "active-t",
+        title: "Active thread",
+        latestTurn: { turnId: "t1", state: "completed", completedAt: "2026-09-13T07:01:00.000Z" },
+      },
+      {
+        id: "bg-t",
+        title: "Background thread",
+        latestTurn: { turnId: "t2", state: "running", completedAt: null },
+      },
+    ),
+  );
+  expect(getNotificationHistorySnapshot().entries).toHaveLength(0);
+  expect(getNotificationHistorySnapshot().unseenCount).toBe(0);
+
+  // Active focused thread with sound on -> recorded as seen (unseenCount stays 0).
+  state.mode = "sound";
+  app.changeSettings();
+  state.shells.set(
+    "one",
+    shell(
+      {
+        id: "active-t",
+        title: "Active thread",
+        latestTurn: { turnId: "t1b", state: "running", completedAt: null },
+      },
+      {
+        id: "bg-t",
+        title: "Background thread",
+        latestTurn: { turnId: "t2", state: "running", completedAt: null },
+      },
+    ),
+  );
+  state.shells.set(
+    "one",
+    shell(
+      {
+        id: "active-t",
+        title: "Active thread",
+        latestTurn: { turnId: "t1b", state: "completed", completedAt: "2026-09-13T07:01:30.000Z" },
+      },
+      {
+        id: "bg-t",
+        title: "Background thread",
+        latestTurn: { turnId: "t2", state: "running", completedAt: null },
+      },
+    ),
+  );
+  expect(getNotificationHistorySnapshot().entries).toHaveLength(1);
+  expect(getNotificationHistorySnapshot().unseenCount).toBe(0);
+
+  // Background thread with inApp toast -> passes skipHistory: true and records once with unseenCount = 1.
+  state.shells.set(
+    "one",
+    shell(
+      {
+        id: "active-t",
+        title: "Active thread",
+        latestTurn: { turnId: "t1b", state: "completed", completedAt: "2026-09-13T07:01:30.000Z" },
+      },
+      {
+        id: "bg-t",
+        title: "Background thread",
+        latestTurn: { turnId: "t2", state: "completed", completedAt: "2026-09-13T07:02:00.000Z" },
+      },
+    ),
+  );
+  expect(state.toast).toHaveBeenCalledTimes(1);
+  expect(state.toast.mock.calls[0]?.[0]?.data?.skipHistory).toBe(true);
+  expect(getNotificationHistorySnapshot().entries).toHaveLength(2);
+  expect(getNotificationHistorySnapshot().unseenCount).toBe(1);
+
+  // Hiding bg-t via hiddenThreadKeysAtom prunes its entry from notification history.
+  registry.set(state.hiddenKeysAtom, new Set(["one\u0000bg-t"]));
+  expect(
+    getNotificationHistorySnapshot().entries.map((entry) => entry.threadRef?.threadId),
+  ).toEqual(["active-t"]);
 });

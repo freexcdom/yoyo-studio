@@ -10,8 +10,17 @@ import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
-import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
-import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import type {
+  EnvironmentId,
+  OrchestrationProjectShell,
+  OrchestrationV2ThreadShell,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
+import {
+  backgroundWorkHoldsCompletion,
+  monitorHoldsWakeCompletion,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import * as Equal from "effect/Equal";
@@ -28,6 +37,10 @@ import { isWindowsPlatform } from "../lib/utils";
 import { environmentSummaries } from "../state/presentation";
 import { isRoomTriggeredRun } from "../state/rooms/useRoomsController";
 import { environmentShell } from "../state/shell";
+import {
+  pruneNotificationHistory,
+  recordNotificationHistory,
+} from "../state/notificationHistoryStore";
 import {
   clearAllThreadDings,
   clearThreadDing,
@@ -70,6 +83,7 @@ type ToastId = ReturnType<typeof toastManager.add>;
 interface WatchedEnvironment {
   unsubscribe: () => void;
   previous: Map<ThreadId, NotificationState>;
+  projectNames: Map<ProjectId, string>;
   reconnecting: boolean;
   readonly gate: ReturnType<typeof createThreadNotificationGate<ThreadId>>;
 }
@@ -173,6 +187,16 @@ export function startThreadNotifications(
       (scopedKey) =>
         hiddenScoped.has(scopedKey) || (liveScoped !== null && !liveScoped.has(scopedKey)),
     );
+    pruneNotificationHistory(
+      (entry) =>
+        entry.threadRef !== null &&
+        shouldClose(
+          threadKey({
+            environmentId: entry.threadRef.environmentId,
+            threadId: entry.threadRef.threadId,
+          }),
+        ),
+    );
     const count = pending.size;
     for (const [tag, entry] of pending) {
       if (!shouldClose(threadKey(entry))) continue;
@@ -218,7 +242,9 @@ export function startThreadNotifications(
       return;
     }
     const active = activeThread();
-    if (active.environmentId !== environmentId || active.threadId !== thread.id) {
+    const isActiveThread = active.environmentId === environmentId && active.threadId === thread.id;
+    const isWindowFocused = document.visibilityState === "visible" && document.hasFocus();
+    if (!isActiveThread) {
       recordThreadDing(
         scopedThreadKey(scopeThreadRef(environmentId, thread.id)),
         kind === "completion" ? "completion" : "attention",
@@ -236,17 +262,31 @@ export function startThreadNotifications(
               : status === "request"
                 ? m(msg("Guest request"))
                 : m(msg("Input needed"));
-    if (hasNotificationSound(mode)) {
+    const willPlaySound = hasNotificationSound(mode);
+    const willShowInAppToast = inAppNotificationsEnabled && isWindowFocused && !isActiveThread;
+    const willShowDesktopNotification =
+      hasDesktopNotifications(mode) &&
+      !isWindowFocused &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted";
+    if (willPlaySound || willShowInAppToast || willShowDesktopNotification) {
+      const projectName = watched.get(environmentId)?.projectNames.get(thread.projectId) ?? null;
+      recordNotificationHistory({
+        source: "thread",
+        tone: kind === "completion" ? "success" : status === "failed" ? "error" : "warning",
+        title,
+        description: thread.title,
+        projectName,
+        threadRef: scopeThreadRef(environmentId, thread.id),
+        markSeen: isActiveThread && isWindowFocused,
+      });
+    }
+    if (willPlaySound) {
       void playNotificationSound(kind, () =>
         hasNotificationSound(getClientSettings().notificationMode),
       );
     }
-    if (
-      inAppNotificationsEnabled &&
-      document.visibilityState === "visible" &&
-      document.hasFocus() &&
-      (active.environmentId !== environmentId || active.threadId !== thread.id)
-    ) {
+    if (willShowInAppToast) {
       const toastKey = threadKey({ environmentId, threadId: thread.id });
       const toastId: ToastId = toastManager.add({
         onRemove: (): void => forgetToast(toastKey, toastId),
@@ -255,6 +295,7 @@ export function startThreadNotifications(
         description: thread.title,
         data: {
           hideCopyButton: true,
+          skipHistory: true,
           leadingIcon:
             kind === "completion" ? (
               <CircleCheckIcon aria-hidden className="size-4 text-success-foreground" />
@@ -282,13 +323,7 @@ export function startThreadNotifications(
       openToasts.set(toastKey, [...(openToasts.get(toastKey) ?? []), toastId]);
       return;
     }
-    if (
-      !hasDesktopNotifications(mode) ||
-      (document.visibilityState === "visible" && document.hasFocus()) ||
-      typeof Notification === "undefined" ||
-      Notification.permission !== "granted"
-    )
-      return;
+    if (!willShowDesktopNotification) return;
     try {
       const notification = new Notification(title, {
         body: thread.title,
@@ -364,6 +399,9 @@ export function startThreadNotifications(
           : `${thread.latestRun?.runId ?? ""}:${status}`;
       const completed = status === "ready" && thread.latestRun?.status === "completed";
       const settled = completed && !monitorHoldsWakeCompletion(rawThread);
+      const heldByBackgroundWork = backgroundWorkHoldsCompletion(
+        rawThread.pendingBackgroundTasks ?? [],
+      );
       const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
       const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
       const state = {
@@ -376,6 +414,8 @@ export function startThreadNotifications(
         settled,
         completedAt: settled ? completedAt : null,
         backgroundWake: rawThread.latestRunBackgroundWake === true,
+        heldByBackgroundWork,
+        runId: rawThread.latestRunId ?? null,
       };
       next.set(thread.id, state);
       changed.push([prior, state]);
@@ -422,6 +462,7 @@ export function startThreadNotifications(
   const watchEnvironment = (environmentId: EnvironmentId): WatchedEnvironment => {
     const entry: WatchedEnvironment = {
       previous: new Map(),
+      projectNames: new Map(),
       reconnecting: false,
       unsubscribe: () => {},
       gate: createThreadNotificationGate<ThreadId>((threadId, kind) => {
@@ -430,13 +471,26 @@ export function startThreadNotifications(
       }),
     };
     let threads: ReadonlyArray<OrchestrationV2ThreadShell> | null = null;
+    let previousProjects: ReadonlyArray<OrchestrationProjectShell> | null = null;
     const unsubscribeShell = registry.subscribe(
       environmentShell.stateValueAtom(environmentId),
       (shell) => {
-        const next =
-          shell.status === "live" && Option.isSome(shell.snapshot)
-            ? shell.snapshot.value.threads
-            : null;
+        const snapshot =
+          shell.status === "live" && Option.isSome(shell.snapshot) ? shell.snapshot.value : null;
+        if (
+          snapshot &&
+          Array.isArray(snapshot.projects) &&
+          snapshot.projects !== previousProjects
+        ) {
+          previousProjects = snapshot.projects as ReadonlyArray<OrchestrationProjectShell>;
+          const nextProjectNames = new Map<ProjectId, string>();
+          for (const project of previousProjects) {
+            const label = project.title?.trim();
+            if (label) nextProjectNames.set(project.id, label);
+          }
+          entry.projectNames = nextProjectNames;
+        }
+        const next = snapshot ? snapshot.threads : null;
         const previous = threads;
         threads = next;
         if (threads !== null) {
@@ -500,6 +554,9 @@ export function startThreadNotifications(
       const envId = (separator === -1 ? scopedKey : scopedKey.slice(0, separator)) as EnvironmentId;
       return !activeIds.has(envId);
     });
+    pruneNotificationHistory(
+      (entry) => entry.threadRef !== null && !activeIds.has(entry.threadRef.environmentId),
+    );
     const count = pending.size;
     for (const [tag, entry] of pending) {
       if (activeIds.has(entry.environmentId)) continue;

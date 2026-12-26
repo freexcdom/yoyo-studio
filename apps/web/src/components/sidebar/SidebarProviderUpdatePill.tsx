@@ -10,6 +10,7 @@ import {
   primaryServerProvidersAtom,
   primaryServerProvidersIgnoringCheckedAtAtom,
 } from "../../state/server";
+import { recordNotificationHistory } from "../../state/notificationHistoryStore";
 import {
   getProviderUpdateSidebarPillView,
   type ProviderUpdateSidebarPillView,
@@ -135,6 +136,25 @@ export function SidebarProviderUpdatePill() {
     const timeoutId = window.setTimeout(finishExit, PROVIDER_UPDATE_PILL_EXIT_MS);
     return () => window.clearTimeout(timeoutId);
   }, [exitingKey]);
+
+  const displayedTone = displayedView?.tone ?? null;
+  const displayedTitle = displayedView?.title ?? null;
+  const displayedDescription = displayedView?.description ?? null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records each transient provider update pill once in the in-memory notification history store
+  useEffect(() => {
+    if (!viewKey || !displayedTitle || displayedTone === null || displayedTone === "loading") {
+      return;
+    }
+    recordNotificationHistory({
+      source: "provider-update",
+      tone: displayedTone,
+      title: displayedTitle,
+      description: displayedDescription,
+      routeTo: "/settings/providers",
+      dedupeKey: `provider-update:${viewKey}`,
+    });
+  }, [displayedDescription, displayedTitle, displayedTone, viewKey]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- timer that dismisses the pill after it has been visible for dismissAfterVisibleMs
   useEffect(() => {

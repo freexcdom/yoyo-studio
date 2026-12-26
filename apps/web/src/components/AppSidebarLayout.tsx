@@ -3,6 +3,7 @@ import { useGT } from "gt-react";
 import * as Schema from "effect/Schema";
 import {
   useEffect,
+  useEffectEvent,
   useState,
   useSyncExternalStore,
   type CSSProperties,
@@ -37,6 +38,12 @@ import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { cn, isMacPlatform } from "../lib/utils";
 import { primaryServerKeybindingsAtom } from "../state/server";
+import {
+  getNotificationHistorySnapshot,
+  registerNotificationHistoryHost,
+  setNotificationHistoryOpen,
+  subscribeNotificationHistory,
+} from "../state/notificationHistoryStore";
 import { useEnvironmentIdentificationMode } from "../hooks/useSettings";
 import {
   PanelAnimationSuppressionProvider,
@@ -344,7 +351,7 @@ function SidebarControl() {
   const router = useRouter();
   const usagePageOpen = useLocation({ select: (location) => location.pathname === "/usage" });
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const { toggleSidebar } = useSidebar();
+  const { isMobile, open, openMobile, setOpen, setOpenMobile, toggleSidebar } = useSidebar();
   const mobileSidebarSheetMounted = useMobileSidebarSheetMounted();
   const isSidebarVisible = useSidebarVisibility();
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
@@ -352,6 +359,46 @@ function SidebarControl() {
   const shortcutLabel = shortcutLabelForCommand(keybindings, "sidebar.toggle", {
     context: { usagePageOpen },
   });
+
+  const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
+    usePanelAnimationSettings();
+  const isSidebarOpenNow = useEffectEvent(() => (isMobile ? openMobile : open));
+  const handleOpenNotificationHistoryRequest = useEffectEvent(() => {
+    if (isMobile ? openMobile : open) {
+      return 0;
+    }
+    if (isMobile) setOpenMobile(true);
+    else setOpen(true);
+    if (isMobile) return 220;
+    return panelAnimationsActive && panelAnimationDurationMs > 0
+      ? panelAnimationDurationMs + 20
+      : 20;
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the sidebar route host and reveals a collapsed/mobile sidebar before opening the notification history popover
+  useEffect(() => {
+    const unregister = registerNotificationHistoryHost();
+    let handledSeq = getNotificationHistorySnapshot().openRequestSeq;
+    let openTimer: number | undefined;
+    const unsubscribe = subscribeNotificationHistory(() => {
+      const nextSeq = getNotificationHistorySnapshot().openRequestSeq;
+      if (nextSeq === handledSeq) return;
+      handledSeq = nextSeq;
+      window.clearTimeout(openTimer);
+      const delayMs = handleOpenNotificationHistoryRequest();
+      // Defer past command-palette close focus restoration and any sidebar/sheet slide transition.
+      openTimer = window.setTimeout(() => {
+        if (isSidebarOpenNow()) {
+          setNotificationHistoryOpen(true);
+        }
+      }, delayMs);
+    });
+    return () => {
+      window.clearTimeout(openTimer);
+      unsubscribe();
+      unregister();
+    };
+  }, []);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window keydown listener that toggles the sidebar on its shortcut
   useEffect(() => {

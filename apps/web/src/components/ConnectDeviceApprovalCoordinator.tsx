@@ -140,6 +140,7 @@ function ConnectDeviceRequestToasts({
         },
         data: {
           hideCopyButton: true,
+          skipHistory: true,
           secondaryActionProps: {
             children: m(msg("Deny")),
             onClick: () => {

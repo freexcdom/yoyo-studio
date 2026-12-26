@@ -35,6 +35,10 @@ import {
 } from "./toast.logic";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./tooltip";
 import { useThreadRouteTarget } from "~/hooks/useThreadRouteTarget";
+import {
+  recordNotificationHistory,
+  type NotificationHistoryTone,
+} from "~/state/notificationHistoryStore";
 
 export type ThreadToastData = {
   threadRef?: ScopedThreadRef | null;
@@ -44,6 +48,8 @@ export type ThreadToastData = {
   onClose?: (() => void) | undefined;
   dismissAfterVisibleMs?: number;
   hideCopyButton?: boolean;
+  /** Skips appending to the in-memory recent notifications history (e.g. when recorded with richer metadata). */
+  skipHistory?: boolean;
   additionalActions?: ReadonlyArray<{
     id: string;
     props: ComponentPropsWithoutRef<"button">;
@@ -80,10 +86,29 @@ type ToastManagerEvent = Parameters<ToastManagerListener>[0];
  * from before the first render (and while the root error view replaces the providers), so hold
  * those until a provider listens.
  */
-function createBufferedToastManager(): BaseToastManager {
+function toHistoryTone(type: unknown): NotificationHistoryTone {
+  if (type === "success" || type === "warning" || type === "error") return type;
+  return "info";
+}
+
+const TOAST_HISTORY_META_LIMIT = 100;
+
+interface ToastHistoryMeta {
+  readonly type: string | undefined;
+  readonly title: unknown;
+  readonly description: unknown;
+  readonly threadRef: ScopedThreadRef | null;
+  readonly skipHistory: boolean;
+  readonly tooltipStyle: boolean;
+}
+
+function createBufferedToastManager(options?: {
+  readonly recordHistory?: boolean;
+}): BaseToastManager {
   const manager = Toast.createToastManager<ThreadToastData>();
   const listeners = new Set<ToastManagerListener>();
   const pending: ToastManagerEvent[] = [];
+  const historyMetaById = new Map<string, ToastHistoryMeta>();
   manager[" subscribe"]((event) => {
     if (listeners.size === 0) {
       pending.push(event);
@@ -91,8 +116,107 @@ function createBufferedToastManager(): BaseToastManager {
     }
     for (const listener of listeners) listener(event);
   });
+  const rememberMeta = (id: string, meta: ToastHistoryMeta) => {
+    historyMetaById.delete(id);
+    historyMetaById.set(id, meta);
+    if (historyMetaById.size > TOAST_HISTORY_META_LIMIT) {
+      const oldestKey = historyMetaById.keys().next().value;
+      if (oldestKey !== undefined) historyMetaById.delete(oldestKey);
+    }
+  };
+  const maybeRecordMeta = (meta: ToastHistoryMeta) => {
+    if (
+      !options?.recordHistory ||
+      meta.type === "loading" ||
+      meta.tooltipStyle ||
+      meta.skipHistory ||
+      typeof meta.title !== "string"
+    ) {
+      return;
+    }
+    recordNotificationHistory({
+      source: "toast",
+      tone: toHistoryTone(meta.type),
+      title: meta.title,
+      description: typeof meta.description === "string" ? meta.description : null,
+      threadRef: meta.threadRef,
+    });
+  };
+  const add: BaseToastManager["add"] = (toast) => {
+    const id = manager.add(toast);
+    if (options?.recordHistory) {
+      const meta: ToastHistoryMeta = {
+        type: toast.type,
+        title: toast.title,
+        description: toast.description,
+        threadRef: toast.data?.threadRef ?? null,
+        skipHistory: toast.data?.skipHistory === true,
+        tooltipStyle: toast.data?.tooltipStyle === true,
+      };
+      rememberMeta(id, meta);
+      maybeRecordMeta(meta);
+    }
+    return id;
+  };
+  const recordUpdatePatch = (
+    id: string,
+    patch: {
+      readonly type?: string | undefined;
+      readonly title?: unknown;
+      readonly description?: unknown;
+      readonly data?: ThreadToastData | undefined;
+    },
+  ) => {
+    const previous = historyMetaById.get(id);
+    if (!previous) return;
+    const next: ToastHistoryMeta = {
+      type: patch.type !== undefined ? patch.type : previous.type,
+      title: patch.title !== undefined ? patch.title : previous.title,
+      description: patch.description !== undefined ? patch.description : previous.description,
+      threadRef:
+        patch.data?.threadRef !== undefined ? (patch.data.threadRef ?? null) : previous.threadRef,
+      skipHistory:
+        patch.data?.skipHistory !== undefined
+          ? patch.data.skipHistory === true
+          : previous.skipHistory,
+      tooltipStyle:
+        patch.data?.tooltipStyle !== undefined
+          ? patch.data.tooltipStyle === true
+          : previous.tooltipStyle,
+    };
+    rememberMeta(id, next);
+    if (previous.type === "loading" || (patch.type !== undefined && patch.type !== previous.type)) {
+      maybeRecordMeta(next);
+    }
+  };
+  type ToastUpdatePatch = Parameters<BaseToastManager["update"]>[1];
+  type ToastUpdateObject = Exclude<ToastUpdatePatch, (...args: never[]) => unknown>;
+  const update = ((id: string, patch: ToastUpdatePatch) => {
+    if (!options?.recordHistory) {
+      manager.update(id, patch);
+      return;
+    }
+    if (typeof patch === "function") {
+      manager.update(id, (prevToast) => {
+        const resolved = (patch as (prev: unknown) => ToastUpdateObject)(prevToast);
+        recordUpdatePatch(id, resolved);
+        return resolved;
+      });
+      return;
+    }
+    manager.update(id, patch);
+    recordUpdatePatch(id, patch);
+  }) as BaseToastManager["update"];
+  const close: BaseToastManager["close"] = (id) => {
+    if (id === undefined) historyMetaById.clear();
+    else historyMetaById.delete(id);
+    return manager.close(id);
+  };
   return {
     ...manager,
+    add,
+    update,
+    close,
     " subscribe"(listener) {
       listeners.add(listener);
       for (const event of pending.splice(0)) listener(event);
@@ -103,7 +227,7 @@ function createBufferedToastManager(): BaseToastManager {
   };
 }
 
-const toastManager = createBufferedToastManager();
+const toastManager = createBufferedToastManager({ recordHistory: true });
 const anchoredToastManager = createBufferedToastManager();
 type ToastId = ReturnType<typeof toastManager.add>;
 const threadToastVisibleTimeoutRemainingMs = new Map<ToastId, number>();

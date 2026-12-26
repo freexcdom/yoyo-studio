@@ -16,6 +16,10 @@ export interface ThreadNotificationObservation {
   readonly completedAt: number | null;
   /** The latest run answers a background-work progress wake, like a Monitor line. */
   readonly backgroundWake: boolean;
+  /** True while awaited background work (e.g. a delegated subagent) holds completion open. */
+  readonly heldByBackgroundWork?: boolean;
+  /** Latest run id so background-hold grace applies only to the held run itself. */
+  readonly runId?: string | null;
 }
 
 /** Matches the push relay's completion confirmation: a final wake can start right after a progress wake. */
@@ -41,6 +45,10 @@ export function createThreadNotificationGate<Key>(
 ) {
   // The newest completion already notified, or deliberately skipped.
   const handled = new Map<Key, number>();
+  // Run ids currently held open by awaited background work (e.g. a delegated subagent), so a
+  // brief ready gap right before parent continuation wakes waits out the grace window instead
+  // of firing a false completion chime.
+  const heldRunIds = new Map<Key, string | null>();
   // Wake completions waiting out the grace, by completion time; no timer while paused.
   const releases = new Map<
     Key,
@@ -50,6 +58,7 @@ export function createThreadNotificationGate<Key>(
     const timer = setTimeout(() => {
       releases.delete(key);
       handled.set(key, at);
+      heldRunIds.delete(key);
       notify(key, "completion");
     }, RELEASED_COMPLETION_GRACE_MS);
     releases.set(key, { at, timer });
@@ -89,13 +98,24 @@ export function createThreadNotificationGate<Key>(
       // The grace survives updates that keep the wake's completion; anything else cancels it.
       const pending = releases.get(key);
       const silenced = options.archived || options.quiet || options.snoozed;
+      const runId = next.runId ?? null;
+      if (options.archived) {
+        heldRunIds.delete(key);
+      } else if (next.heldByBackgroundWork === true) {
+        heldRunIds.set(key, runId);
+      } else if (heldRunIds.has(key) && heldRunIds.get(key) !== runId) {
+        heldRunIds.delete(key);
+      }
       if (pending?.at === next.completedAt && !silenced) {
         if (pending.timer === undefined) release(key, pending.at);
         return;
       }
       cancel(key);
       // The first sighting, archived or snoozed threads, and stopped or silent runs never notify completion.
-      if (!prior || silenced) skip(key, next.completedAt);
+      if (!prior || silenced) {
+        skip(key, next.completedAt);
+        if (silenced) heldRunIds.delete(key);
+      }
       const fresh = attend(key, prior, next);
       if (!prior || options.archived) return;
       if (fresh) {
@@ -104,10 +124,12 @@ export function createThreadNotificationGate<Key>(
       }
       const at = next.completedAt;
       if (!next.settled || at === null || at <= (handled.get(key) ?? -Infinity)) return;
-      if (next.backgroundWake) {
+      const releasedFromBackgroundHold = heldRunIds.has(key) && heldRunIds.get(key) === runId;
+      if (next.backgroundWake || releasedFromBackgroundHold) {
         release(key, at);
         return;
       }
+      heldRunIds.delete(key);
       handled.set(key, at);
       notify(key, "completion");
     },
@@ -121,12 +143,14 @@ export function createThreadNotificationGate<Key>(
     /** Forgets threads that left the snapshot. */
     retain(keys: ReadonlySet<Key>): void {
       for (const key of handled.keys()) if (!keys.has(key)) handled.delete(key);
+      for (const key of heldRunIds.keys()) if (!keys.has(key)) heldRunIds.delete(key);
       for (const key of releases.keys()) if (!keys.has(key)) cancel(key);
       for (const key of attended.keys()) if (!keys.has(key)) attended.delete(key);
     },
     clear(): void {
       for (const key of releases.keys()) cancel(key);
       handled.clear();
+      heldRunIds.clear();
       attended.clear();
     },
   };

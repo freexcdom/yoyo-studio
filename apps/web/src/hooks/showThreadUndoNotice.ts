@@ -13,6 +13,7 @@ import { shortcutLabelForCommand } from "../keybindings";
 import { announce, cancelAnnouncement } from "../lib/announce";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { primaryServerKeybindingsAtom } from "../state/server";
+import { recordNotificationHistory } from "../state/notificationHistoryStore";
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 
 type UndoOptions = {
@@ -73,6 +74,12 @@ function setNotice(notice: UndoNotice | null) {
   if (summary) {
     const label = threadUndoLabel(appAtomRegistry.get(primaryServerKeybindingsAtom));
     announce(m(msg("{summary}, {label}", { summary, label })), "thread-undo-notice");
+    recordNotificationHistory({
+      source: "undo",
+      tone: "info",
+      title: summary,
+      description: null,
+    });
   } else {
     cancelAnnouncement("thread-undo-notice");
   }

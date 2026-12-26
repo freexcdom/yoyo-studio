@@ -95,6 +95,10 @@ import {
   ZapIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
+import {
+  requestNotificationHistoryOpen,
+  useHasNotificationHistoryHost,
+} from "../state/notificationHistoryStore";
 import { dispatchPreviewAction } from "./preview/previewActionBus";
 import { previewBridge } from "./preview/previewBridge";
 import {
@@ -540,6 +544,7 @@ function OpenCommandPaletteDialog(props: {
   const desktopLocalBootstraps = useDesktopLocalBootstraps();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const availableSettingsSearchItems = useAvailableSettingsSearchItems();
+  const hasNotificationHistoryHost = useHasNotificationHistoryHost();
   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
     useHandleNewThread();
   const paletteRouteTarget = useThreadRouteTarget();
@@ -911,7 +916,6 @@ function OpenCommandPaletteDialog(props: {
           ),
         )
       : null;
-    // oxlint-disable-next-line react/purity -- runs in an event handler (oxc#27309)
     const now = new Date().toISOString();
     const openableThreads = threads.filter(
       (thread) => thread.settledOverride !== "settled" && !effectiveSnoozed(thread, { now }),
@@ -1909,6 +1913,30 @@ function OpenCommandPaletteDialog(props: {
     },
   });
 
+  if (hasNotificationHistoryHost) {
+    actionItems.push({
+      kind: "action",
+      value: "action:recent-notifications",
+      searchTerms: [
+        "notifications",
+        "recent notifications",
+        "alerts",
+        "history",
+        "ding",
+        "toasts",
+        "最近提示",
+        "通知记录",
+        "提醒",
+        "叮咚",
+      ],
+      title: gt("Open recent notifications"),
+      icon: <BellDotIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        requestNotificationHistoryOpen();
+      },
+    });
+  }
+
   if (codexBoostEnvironmentId !== null && codexBoost.canWriteSettings && codexBoost.visible) {
     const sharedBoostSearchTerms = [
       "codex boost",
@@ -2768,7 +2796,6 @@ function OpenCommandPaletteDialog(props: {
       input: {
         projectId: newProjectId(),
         title: inferProjectTitleFromPath(destinationPath),
-        // oxlint-disable-next-line react/purity -- runs in an event handler (oxc#27309)
         createdAt: new Date().toISOString(),
         remoteUrl: addProjectCloneFlow.remoteUrl,
         destinationPath,
