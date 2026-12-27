@@ -132,14 +132,18 @@ function ChatMarkdownMediaUnavailableLabel(props: {
         ? gt("Video unavailable")
         : gt("Image unavailable");
   return (
-    <span data-thread-find-ignore className="inline-flex items-center gap-1.5">
+    <span data-thread-find-ignore className="inline-flex max-w-full items-center gap-1.5">
       <TriangleAlertIcon aria-hidden className="size-3.5 shrink-0" />
-      {[label, props.alt, props.detail].filter(Boolean).join(" · ")}
+      <span className="min-w-0 [overflow-wrap:anywhere]">
+        {[label, props.alt, props.detail].filter(Boolean).join(" · ")}
+      </span>
     </span>
   );
 }
 
 export function ChatMarkdownImageFallback(props: {
+  readonly id?: string | undefined;
+  readonly role?: "alert" | undefined;
   readonly alt: string;
   readonly copyMarkdown?: string | undefined;
   readonly kind?: "image" | "video" | "audio";
@@ -148,10 +152,12 @@ export function ChatMarkdownImageFallback(props: {
 }) {
   const content = (
     <span
+      id={props.id}
+      role={props.role}
       data-markdown-copy={props.copyMarkdown}
       className={cn(
         CHAT_MARKDOWN_MEDIA_LAYOUT_CLASS_NAME,
-        "rounded-md border border-border/40 bg-muted/40 px-2 py-1 text-xs text-muted-foreground",
+        "max-w-full rounded-md border border-border/40 bg-muted/40 px-2 py-1 text-xs text-muted-foreground",
       )}
     >
       <ChatMarkdownMediaUnavailableLabel alt={props.alt} kind={props.kind} detail={props.detail} />
@@ -244,15 +250,20 @@ export function ChatMarkdownImage(props: {
       </MediaActions>
     );
   }
-  if (!props.standalone) {
-    return failed ? (
+  if (failed) {
+    return (
       <ChatMarkdownImageFallback
+        id={props.imageProps?.id}
+        role="alert"
         alt={props.alt}
         copyMarkdown={props.copyMarkdown}
         actionsSource={props.actionsSource}
         detail={props.unavailableDetail}
       />
-    ) : (
+    );
+  }
+  if (!props.standalone) {
+    return (
       <span
         id={props.imageProps?.id}
         data-markdown-copy={props.copyMarkdown}
@@ -273,15 +284,10 @@ export function ChatMarkdownImage(props: {
           "relative",
         )}
         style={props.style}
-        {...(failed
-          ? { role: "alert" as const }
-          : { role: "status" as const, "aria-label": gt("Loading image") })}
+        role="status"
+        aria-label={gt("Loading image")}
       >
-        {failed ? (
-          <span className="flex size-full items-center justify-center p-2 text-center text-xs text-muted-foreground">
-            <ChatMarkdownMediaUnavailableLabel alt={props.alt} detail={props.unavailableDetail} />
-          </span>
-        ) : src !== null ? (
+        {src !== null ? (
           <img
             ref={markLoadedIfComplete}
             src={src}

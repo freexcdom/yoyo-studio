@@ -215,6 +215,50 @@ it("retries a failed image once its URI comes back through null", async () => {
   }
 });
 
+it("collapses an unavailable image to a compact chip while keeping the loading aspect frame", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const pressableStyle = () =>
+    [...container.querySelectorAll<HTMLElement>("div[data-style]")]
+      .map((element) => JSON.parse(element.dataset.style ?? "null") as Record<string, unknown>)
+      .find((style) => style && ("aspectRatio" in style || "maxWidth" in style));
+  try {
+    await act(async () =>
+      root.render(
+        <MarkdownImageAvailableWidthContext value={345}>
+          <ThreadMarkdownImageView
+            uri={null}
+            sourceKey="workspace:pending.png"
+            unavailable={false}
+            alt="pending.png"
+            onPressPreview={() => {}}
+          />
+        </MarkdownImageAvailableWidthContext>,
+      ),
+    );
+    expect(pressableStyle()).toEqual({ width: 345, aspectRatio: 16 / 9 });
+
+    await act(async () =>
+      root.render(
+        <MarkdownImageAvailableWidthContext value={345}>
+          <ThreadMarkdownImageView
+            uri={null}
+            sourceKey="workspace:missing.png"
+            unavailable
+            alt="missing.png"
+            onPressPreview={() => {}}
+          />
+        </MarkdownImageAvailableWidthContext>,
+      ),
+    );
+    expect(pressableStyle()).toEqual({ maxWidth: 345 });
+    expect(container.textContent).toContain("Image unavailable");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it("fetches a failed SVG again on the next mount but keeps a parsed one", async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   // Microtask scheduling lets act() flush an unmounted atom's removal before the next render.

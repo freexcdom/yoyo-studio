@@ -4,7 +4,8 @@ import { markdownTree } from "~/markdown/wordsHast";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { render } from "../../../test/render";
-import { ChatMarkdownAssetImage, markdownImageCopy } from "./ChatMarkdownMedia";
+import "../../index.css";
+import { ChatMarkdownAssetImage, ChatMarkdownImage, markdownImageCopy } from "./ChatMarkdownMedia";
 
 // Every evaluation of the URL query is one mint: the first read, then one per refresh.
 const assetQuery = vi.hoisted(() => ({ mints: 0 }));
@@ -83,6 +84,85 @@ describe("ChatMarkdownAssetImage", () => {
     await using screen = await render(<ChatMarkdownAssetImage {...image.props} />);
     await expect.element(screen.getByRole("img", { name: "diagram" })).toBeInTheDocument();
     expect(assetQuery.mints).toBe(2);
+  });
+});
+
+describe("ChatMarkdownImage", () => {
+  it("collapses a failed standalone image into a compact chip instead of a 16:9 frame", async () => {
+    await using screen = await render(
+      <div className="flex w-[800px] flex-wrap items-start gap-2">
+        {["oldDesktop.png", "approvedWide.png", "newDetail.png"].map((name) => (
+          <ChatMarkdownImage
+            key={name}
+            src={null}
+            sourceFailed
+            alt={name}
+            copyMarkdown={`![${name}](/tmp/${name})`}
+            standalone
+            style={{ width: 800, aspectRatio: "800 / 600", maxHeight: "10rem" }}
+            imageProps={{ id: `img-${name}` }}
+            actionsSource={{ kind: "image", name, src: null }}
+          />
+        ))}
+      </div>,
+    );
+
+    const alerts = [...screen.container.querySelectorAll<HTMLElement>('[role="alert"]')];
+    expect(alerts).toHaveLength(3);
+    for (const alert of alerts) {
+      const rect = alert.getBoundingClientRect();
+      expect(rect.height).toBeGreaterThan(0);
+      expect(rect.height).toBeLessThan(48);
+      expect(rect.width).toBeLessThan(260);
+    }
+    expect(alerts[0]?.id).toBe("img-oldDesktop.png");
+    expect(alerts[0]?.getAttribute("data-markdown-copy")).toBe(
+      "![oldDesktop.png](/tmp/oldDesktop.png)",
+    );
+    // All three compact chips sit on the same row instead of stacking vertically.
+    expect(
+      Math.abs(alerts[0]!.getBoundingClientRect().top - alerts[2]!.getBoundingClientRect().top),
+    ).toBeLessThan(4);
+  });
+
+  it("wraps a long unavailable image filename without overflowing a narrow container", async () => {
+    await using screen = await render(
+      <div data-narrow className="w-[220px]">
+        <ChatMarkdownImage
+          src={null}
+          sourceFailed
+          alt="very-long-temporary-screenshot-name-without-spaces-20261227.png"
+          copyMarkdown="![long](/tmp/long.png)"
+          standalone
+          actionsSource={{ kind: "image", name: "long.png", src: null }}
+        />
+      </div>,
+    );
+
+    const box = screen.container.querySelector<HTMLElement>("[data-narrow]")!;
+    const alert = screen.container.querySelector<HTMLElement>('[role="alert"]')!;
+    expect(alert.getBoundingClientRect().right).toBeLessThanOrEqual(
+      box.getBoundingClientRect().right + 1,
+    );
+  });
+
+  it("keeps the 16:9 loading frame while a standalone image is still loading", async () => {
+    await using screen = await render(
+      <div className="w-[640px]">
+        <ChatMarkdownImage
+          src={null}
+          sourceFailed={false}
+          alt="pending.png"
+          copyMarkdown="![pending.png](/tmp/pending.png)"
+          standalone
+          actionsSource={{ kind: "image", name: "pending.png", src: null }}
+        />
+      </div>,
+    );
+
+    const loading = screen.container.querySelector<HTMLElement>('[role="status"]');
+    expect(loading).not.toBeNull();
+    expect(loading!.getBoundingClientRect().height).toBeGreaterThan(100);
   });
 });
 

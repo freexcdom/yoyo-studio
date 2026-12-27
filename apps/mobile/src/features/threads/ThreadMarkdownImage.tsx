@@ -155,11 +155,15 @@ export function ThreadMarkdownImageView(props: {
             accessibilityHint={
               mediaActions.actions.length > 0 ? gt("Touch and hold for media actions") : undefined
             }
-            className="items-center justify-center rounded-[10px] bg-md-code-bg"
-            style={frameStyle}
+            className={
+              failed
+                ? "self-start rounded-md border border-border-subtle bg-md-code-bg px-2.5 py-1.5"
+                : "items-center justify-center rounded-[10px] bg-md-code-bg"
+            }
+            style={failed ? { maxWidth: placeholderWidth } : frameStyle}
           >
             {failed ? (
-              <Text className="px-3 text-center text-xs text-foreground-muted">
+              <Text className="text-xs text-foreground-muted">
                 {props.unavailableDetail
                   ? gt("Image unavailable. {detail}", { detail: props.unavailableDetail })
                   : gt("Image unavailable")}
