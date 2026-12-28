@@ -2916,7 +2916,18 @@ describe("AntigravityAdapterV2 session system prompt", () => {
             .join("\n");
 
         assert.match(promptText(0), /<compute_mode mode="mixed" origin="[0-9a-f]{16}">/);
-        assert.notInclude(promptText(1), "<compute_mode");
+        assert.include(promptText(0), "<runtime_info>");
+        // Turn 2 keeps the same mode: it omits `<runtime_info>` to save tokens, yet still
+        // appends a compact origin-bound `<compute_mode>` so long sessions never drift back.
+        assert.notInclude(promptText(1), "<runtime_info>");
+        assert.match(promptText(1), /<compute_mode mode="mixed" origin="[0-9a-f]{16}">/);
+        assert.equal(stripComputeModeInstructions(promptText(1)), "第二轮还是混搭");
+        // Direct user_message_chunk concatenation (no extra `\n` inserted between chunks) also strips cleanly.
+        const directConcatTurn2 = (prompts[1]?.prompt ?? [])
+          .flatMap((block) => (block.type === "text" ? [block.text] : []))
+          .join("");
+        assert.equal(stripComputeModeInstructions(directConcatTurn2), "第二轮还是混搭");
+        assert.include(promptText(2), "<runtime_info>");
         assert.match(promptText(2), /<compute_mode mode="google_only" origin="[0-9a-f]{16}">/);
         // Replaying the real first turn (which ended in an unclosed Markdown code fence) must
         // strip T3's origin-bound `<compute_mode>` cleanly while keeping the user's code intact.
@@ -3281,6 +3292,29 @@ describe("AntigravityAdapterV2 session system prompt", () => {
                         sessionId: result.sessionId,
                         _meta: { isReplay: true },
                         update: {
+                          sessionUpdate: "user_message_chunk",
+                          messageId: "u-13-followup-chunk",
+                          content: { type: "text", text: "第16轮继续推进" },
+                        },
+                      });
+                      yield* sessionUpdateHandler({
+                        sessionId: result.sessionId,
+                        _meta: { isReplay: true },
+                        update: {
+                          sessionUpdate: "user_message_chunk",
+                          messageId: "u-13-followup-chunk",
+                          content: {
+                            type: "text",
+                            text: `\n\n${buildComputeModeInstructions("google_only", undefined, {
+                              origin: computeModeOriginToken("第16轮继续推进"),
+                            })}`,
+                          },
+                        },
+                      });
+                      yield* sessionUpdateHandler({
+                        sessionId: result.sessionId,
+                        _meta: { isReplay: true },
+                        update: {
                           sessionUpdate: "agent_message",
                           messageId: "a-1",
                           content: [{ type: "text", text: "收到，已处理。" }],
@@ -3363,6 +3397,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         assert.notInclude(originUnclosedUserText!, "<compute_mode");
         assert.notInclude(originUnclosedUserText!, "gpt-6.3-astra");
         assert.include(userTexts, pastedOriginBoundQuote);
+        assert.include(userTexts, "第16轮继续推进");
         for (const text of userTexts) {
           if (
             text !== fencedUserText &&

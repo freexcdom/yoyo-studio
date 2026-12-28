@@ -424,4 +424,43 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
       }
     }),
   );
+
+  it.effect(
+    "blocks a link's delegatedFrom launch when single-vendor computeMode forbids that provider",
+    () =>
+      Effect.gen(function* () {
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({
+          computeMode: "google_only",
+          providerInstances: {
+            [instanceId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+          },
+        });
+        const delegatedFrom = {
+          environmentId: "environment-laptop",
+          threadId: "thread:laptop-parent",
+          title: "Laptop parent",
+        };
+        const blocked = yield* call(laptop, "t3_thread_launch", {
+          projectId,
+          title: "Remote codex subagent under google_only",
+          modelSelection: { instanceId, model: "gpt-5.4" },
+          delegatedFrom,
+        });
+        assert.equal(failureCode(blocked), "invalid_request");
+        const blockedText = blocked.content[0]?.type === "text" ? blocked.content[0].text : "";
+        assert.include(blockedText, "Re-issue using an allowed provider instead.");
+        assert.notInclude(blockedText, "Re-issue delegate_task");
+
+        // A plain non-delegated top-level thread launch is not blocked by the delegation guard.
+        const plainLaunch = yield* call(laptop, "t3_thread_launch", {
+          projectId,
+          title: "Explicit top-level codex thread",
+          modelSelection: { instanceId, model: "gpt-5.4" },
+        });
+        assert.equal(plainLaunch.isError, false, JSON.stringify(plainLaunch.content));
+
+        yield* settings.updateSettings({ computeMode: "mixed" });
+      }),
+  );
 });

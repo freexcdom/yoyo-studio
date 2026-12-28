@@ -5024,6 +5024,366 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
   });
+
+  it.effect(
+    "enforces single-vendor computeMode across orchestrator_capabilities and delegate_task while exempting receipt replays and custom slots",
+    () =>
+      Effect.gen(function* () {
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const claudeWorkInstanceId = ProviderInstanceId.make("claude-work");
+        const agDriver = ProviderDriverKind.make("antigravity");
+        const codexDriver = ProviderDriverKind.make("codex");
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const cwd = yield* checkpointWorkspace("mcp-compute-mode-guard");
+        const remoteDelegateCalls = yield* Ref.make(0);
+
+        const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+          {
+            instanceId: antigravityInstanceId,
+            driver: agDriver,
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: () =>
+              Effect.die("These tests exercise committed commands before provider execution."),
+          },
+          {
+            instanceId: codexInstanceId,
+            driver: codexDriver,
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: () =>
+              Effect.die("These tests exercise committed commands before provider execution."),
+          },
+          {
+            instanceId: claudeInstanceId,
+            driver: claudeDriver,
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: () =>
+              Effect.die("These tests exercise committed commands before provider execution."),
+          },
+          {
+            instanceId: claudeWorkInstanceId,
+            driver: claudeDriver,
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: () =>
+              Effect.die("These tests exercise committed commands before provider execution."),
+          },
+        ]);
+        const layerDatabase = SqlitePersistence.layerMemory;
+        const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
+          { name: "mcp-compute-mode-guard", runtimePolicyOverride: { cwd } },
+          layerRegistry,
+          { databaseLayer: layerDatabase, runEffectWorker: false },
+        );
+        const layerSettings = ServerSettings.layerTest({
+          computeMode: "google_only",
+          computeModeProfiles: {
+            google_only: {
+              review: {
+                providerInstanceId: "antigravity",
+                model: "gemini-helium",
+                effort: "xhigh",
+              },
+            },
+          },
+          providerInstances: {
+            [antigravityInstanceId]: { driver: "antigravity", enabled: true },
+            [codexInstanceId]: { driver: "codex", enabled: true },
+            [claudeInstanceId]: { driver: "claudeAgent", enabled: true },
+          },
+        });
+        const layerThreads = ThreadManagementService.layer.pipe(
+          Layer.provideMerge(layerOrchestrator),
+          Layer.provide(
+            LegacyV1ThreadImporter.layer.pipe(
+              Layer.provide(layerOrchestrator),
+              Layer.provide(layerDatabase),
+            ),
+          ),
+          Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+          Layer.provideMerge(layerSettings),
+        );
+        const layerTest = layerOrchestratorService.pipe(
+          Layer.provideMerge(layerThreads),
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              layerRegistry,
+              layerSettings,
+              providerRegistryLayer([
+                providerSnapshot({
+                  instanceId: antigravityInstanceId,
+                  driver: agDriver,
+                  model: "gemini-helium",
+                }),
+                providerSnapshot({
+                  instanceId: codexInstanceId,
+                  driver: codexDriver,
+                  model: "gpt-6.2-sol",
+                }),
+                providerSnapshot({
+                  instanceId: claudeInstanceId,
+                  driver: claudeDriver,
+                  model: "claude-opus-5-5",
+                }),
+                providerSnapshot({
+                  instanceId: claudeWorkInstanceId,
+                  driver: claudeDriver,
+                  model: "claude-opus-5-5",
+                  enabled: false,
+                }),
+              ]),
+              Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(RemoteDelegation.RemoteDelegation)({
+                delegate: () =>
+                  Ref.update(remoteDelegateCalls, (count) => count + 1).pipe(
+                    Effect.as({ taskId: NodeId.make("remote-task") }),
+                  ),
+              }),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const settings = yield* ServerSettings.ServerSettingsService;
+          const agScope: McpInvocationScope = {
+            ...scope,
+            thread: {
+              ...scope.thread!,
+              providerInstanceId: antigravityInstanceId,
+            },
+          };
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("cm:parent:create"),
+            threadId: parentThreadId,
+            projectId,
+            title: "AG parent",
+            modelSelection: { instanceId: antigravityInstanceId, model: "gemini-helium" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("cm:parent:start"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("cm:parent:message"),
+            text: "Start work.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+
+          // 1. orchestrator_capabilities flags disallowed providers under google_only.
+          const caps = yield* service.capabilities(agScope);
+          const agCap = caps.providers.find(
+            (provider) => provider.providerInstanceId === antigravityInstanceId,
+          );
+          const codexCap = caps.providers.find(
+            (provider) => provider.providerInstanceId === codexInstanceId,
+          );
+          const claudeCap = caps.providers.find(
+            (provider) => provider.providerInstanceId === claudeInstanceId,
+          );
+          assert.equal(agCap?.canRunChildTask, true);
+          assert.equal(codexCap?.canRunChildTask, false);
+          assert.equal(codexCap?.canRunCrossProviderChildTask, false);
+          assert.include(codexCap?.constraints.join(" ") ?? "", "google_only");
+          assert.equal(claudeCap?.canRunChildTask, false);
+
+          // 2. delegate_task rejects Codex by providerInstanceId, driverKind, and remote target.
+          const blockedByInstance = yield* service
+            .delegateTask(agScope, {
+              task: "Review changes",
+              mode: "async",
+              target: { providerInstanceId: codexInstanceId, model: "gpt-6.2-sol" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(blockedByInstance.code, "invalid_request");
+          assert.include(blockedByInstance.message, 'Global compute mode is "google_only"');
+          assert.include(blockedByInstance.message, "gemini-helium");
+
+          const blockedByDriver = yield* service
+            .delegateTask(agScope, {
+              task: "Review changes",
+              mode: "async",
+              target: { driverKind: codexDriver, model: "gpt-6.2-sol" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(blockedByDriver.code, "invalid_request");
+          assert.include(blockedByDriver.message, 'driver "codex"');
+
+          const blockedRemote = yield* service
+            .delegateTask(agScope, {
+              task: "Remote review",
+              mode: "async",
+              target: {
+                environmentId: EnvironmentId.make("remote-peer"),
+                driverKind: codexDriver,
+                model: "gpt-6.2-sol",
+              },
+            })
+            .pipe(Effect.flip);
+          assert.equal(blockedRemote.code, "invalid_request");
+          assert.equal(yield* Ref.get(remoteDelegateCalls), 0);
+
+          // 3. Allowed Antigravity delegation succeeds.
+          const accepted = yield* service.delegateTask(agScope, {
+            task: "Review changes on Helium",
+            mode: "async",
+            clientRequestId: "cm-accepted-ag-review",
+            target: { providerInstanceId: antigravityInstanceId, model: "gemini-helium" },
+          });
+          assert.isNotNull(accepted.childThreadId);
+
+          // 4. Switching to codex_only blocks new Antigravity tasks, allows Codex, yet replays
+          // the already-accepted Antigravity delegation receipt idempotently.
+          yield* settings.updateSettings({ computeMode: "codex_only" });
+          const replayAfterSwitch = yield* service.delegateTask(agScope, {
+            task: "Review changes on Helium",
+            mode: "async",
+            clientRequestId: "cm-accepted-ag-review",
+            target: { providerInstanceId: antigravityInstanceId, model: "gemini-helium" },
+          });
+          assert.equal(replayAfterSwitch.taskId, accepted.taskId);
+
+          const blockedAg = yield* service
+            .delegateTask(agScope, {
+              task: "Fresh AG task under codex_only",
+              mode: "async",
+              target: { providerInstanceId: antigravityInstanceId, model: "gemini-helium" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(blockedAg.code, "invalid_request");
+          assert.include(blockedAg.message, 'Global compute mode is "codex_only"');
+
+          const blockedInherited = yield* service
+            .delegateTask(agScope, {
+              task: "Inherited AG parent under codex_only",
+              mode: "async",
+            })
+            .pipe(Effect.flip);
+          assert.equal(blockedInherited.code, "invalid_request");
+          assert.include(blockedInherited.message, 'Global compute mode is "codex_only"');
+
+          const allowedCodex = yield* service.delegateTask(agScope, {
+            task: "Review changes on Codex",
+            mode: "async",
+            target: { providerInstanceId: codexInstanceId, model: "gpt-6.2-sol" },
+          });
+          assert.isNotNull(allowedCodex.childThreadId);
+
+          // 5. Custom google_only review slot permits the explicitly configured provider while
+          // still blocking unconfigured vendors.
+          yield* settings.updateSettings({
+            computeMode: "google_only",
+            computeModeProfiles: {
+              google_only: {
+                review: {
+                  providerInstanceId: "claudeAgent",
+                  model: "claude-opus-5-5",
+                  effort: "high",
+                },
+              },
+            },
+          });
+          const allowedCustomClaude = yield* service.delegateTask(agScope, {
+            task: "Opus review explicitly configured under google_only",
+            mode: "async",
+            target: { providerInstanceId: claudeInstanceId, model: "claude-opus-5-5" },
+          });
+          assert.isNotNull(allowedCustomClaude.childThreadId);
+
+          const stillBlockedCodex = yield* service
+            .delegateTask(agScope, {
+              task: "Codex still blocked",
+              mode: "async",
+              target: { providerInstanceId: codexInstanceId, model: "gpt-6.2-sol" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(stillBlockedCodex.code, "invalid_request");
+
+          // 6. t3_thread_send to a finished cross-vendor child thread is blocked under google_only,
+          // while an allowed child thread still accepts follow-ups.
+          yield* settings.updateSettings({
+            computeMode: "google_only",
+            computeModeProfiles: {},
+          });
+          const blockedSendToCodexChild = yield* service
+            .sendToThread(agScope, {
+              threadId: allowedCodex.childThreadId!,
+              message: "Try sneaking a second Codex turn",
+            })
+            .pipe(Effect.flip);
+          assert.equal(blockedSendToCodexChild.code, "invalid_request");
+          assert.include(
+            blockedSendToCodexChild.message,
+            "Start a new delegate_task using an allowed provider instead.",
+          );
+          const allowedSendToAgChild = yield* service.sendToThread(agScope, {
+            threadId: accepted.childThreadId!,
+            message: "Allowed Antigravity follow-up under google_only",
+          });
+          assert.equal(allowedSendToAgChild.threadId, accepted.childThreadId);
+
+          // 7. Driver-only delegation reports provider_unavailable (not computeMode) when the
+          // explicitly configured custom instance is unhealthy while another instance of that
+          // driver is healthy.
+          yield* settings.updateSettings({
+            computeMode: "google_only",
+            computeModeProfiles: {
+              google_only: {
+                review: {
+                  providerInstanceId: "claude-work",
+                  model: "claude-opus-5-5",
+                  effort: "high",
+                },
+              },
+            },
+            providerInstances: {
+              [antigravityInstanceId]: { driver: agDriver, enabled: true },
+              [codexInstanceId]: { driver: codexDriver, enabled: true },
+              [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+              [claudeWorkInstanceId]: { driver: claudeDriver, enabled: false },
+            },
+          });
+          const unhealthyAllowedDriver = yield* service
+            .delegateTask(agScope, {
+              task: "Custom claude-work slot unavailable",
+              mode: "async",
+              target: { driverKind: claudeDriver, model: "claude-opus-5-5" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(unhealthyAllowedDriver.code, "provider_unavailable");
+          assert.include(
+            unhealthyAllowedDriver.message,
+            "No available V2 provider instance for driver claudeAgent.",
+          );
+
+          // 8. Switching back to mixed allows cross-vendor delegation again.
+          yield* settings.updateSettings({ computeMode: "mixed" });
+          const allowedMixedCodex = yield* service.delegateTask(agScope, {
+            task: "Mixed cross-vendor review",
+            mode: "async",
+            target: { providerInstanceId: codexInstanceId, model: "gpt-6.2-sol" },
+          });
+          assert.isNotNull(allowedMixedCodex.childThreadId);
+        }).pipe(Effect.provide(layerTest));
+      }),
+  );
 });
 
 describe("OrchestratorMcpService thread lookup", () => {

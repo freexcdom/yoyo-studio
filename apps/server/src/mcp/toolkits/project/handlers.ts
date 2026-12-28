@@ -28,6 +28,7 @@ import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.t
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import { computeModeRequestedTargetViolation } from "../../computeModeGuard.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as DateTime from "effect/DateTime";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
@@ -344,16 +345,18 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
               );
         }
-        const projectSettings =
-          replaying || project === undefined
+        const serverSettingsValue =
+          replaying ||
+          (project === undefined && (linkOrigin === undefined || input.delegatedFrom === undefined))
             ? undefined
             : yield* ServerSettings.ServerSettingsService.pipe(
                 Effect.flatMap((settings) => settings.getSettings),
                 Effect.mapError(unavailable),
-                Effect.map(
-                  (settings) => resolveProjectSettings(settings, projectId, project).settings,
-                ),
               );
+        const projectSettings =
+          serverSettingsValue === undefined || project === undefined
+            ? undefined
+            : resolveProjectSettings(serverSettingsValue, projectId, project).settings;
         // An outside caller that names no workspace follows the new-threads-in-a-worktree
         // default, as the composer does.
         const requestedStrategy =
@@ -425,6 +428,23 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             : runtimeMode;
         if (!replaying) {
           const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+          if (
+            linkOrigin !== undefined &&
+            input.delegatedFrom !== undefined &&
+            serverSettingsValue !== undefined
+          ) {
+            const violation = computeModeRequestedTargetViolation(serverSettingsValue, {
+              providers,
+              requestedInstanceId: modelSelection.instanceId,
+              action: "t3_thread_launch",
+            });
+            if (violation !== null) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: violation,
+              });
+            }
+          }
           startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
             modelSelection,
             supportedRuntimeModes: providers.find(

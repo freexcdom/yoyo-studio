@@ -232,8 +232,8 @@ const boxProjects: ReadonlyArray<Project> = [
   },
 ];
 
-const serveBox = (thread: BoxThread) => {
-  return servePeer(box, boxToolkitLayer(thread));
+const serveBox = (thread: BoxThread, extraProviders: ReadonlyArray<ServerProvider> = []) => {
+  return servePeer(box, boxToolkitLayer(thread, extraProviders));
 };
 
 const boxRunId = RunId.make("run:box");
@@ -241,7 +241,7 @@ const boxLaterRunId = RunId.make("run:box-later");
 const boxQueuedRunId = RunId.make("run:box-queued");
 const continuationOf = (runId: RunId) => RunId.make(`${runId}:restarted`);
 
-const boxToolkitLayer = (thread: BoxThread) => {
+const boxToolkitLayer = (thread: BoxThread, extraProviders: ReadonlyArray<ServerProvider> = []) => {
   const runId = boxRunId;
   const interrupts = new Set<string>();
   const shellOf = (threadId: ThreadId) =>
@@ -593,12 +593,13 @@ const boxToolkitLayer = (thread: BoxThread) => {
     ),
     Layer.provide(
       Layer.mock(ProviderRegistry.ProviderRegistry)({
-        getProviders: Effect.succeed([boxClaude]),
+        getProviders: Effect.succeed([boxClaude, ...extraProviders]),
       }),
     ),
     Layer.provide(
       Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-        list: () => Effect.succeed([boxClaude.instanceId]),
+        list: () =>
+          Effect.succeed([boxClaude.instanceId, ...extraProviders.map((p) => p.instanceId)]),
       }),
     ),
     Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
@@ -674,6 +675,7 @@ const makeLaptop = (
   kept?: Context.Context<Layer.Success<ReturnType<typeof layerLinkingEnvironment>>>,
   /** Runs as each follow attempt here starts, on its follower's fiber. */
   beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
+  laptopProviders: ReadonlyArray<ServerProvider> = [],
 ) =>
   Effect.gen(function* () {
     const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
@@ -742,7 +744,11 @@ const makeLaptop = (
       Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
       Layer.provide(NodeCrypto.layer),
       Layer.provideMerge(layerThreads),
-      Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
+      Layer.provide(
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed(laptopProviders),
+        }),
+      ),
       Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
       Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
@@ -2784,4 +2790,181 @@ it.effect("a local task runs in this thread's project", () =>
       expect(JSON.stringify(result.content)).toContain("invalid_request");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "enforces local single-vendor computeMode against the peer's advertised providers without trusting local instance IDs",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const makeProvider = (
+          instanceId: string,
+          driver: string,
+          modelSlug: string,
+        ): ServerProvider => ({
+          ...boxClaude,
+          instanceId: ProviderInstanceId.make(instanceId),
+          driver: ProviderDriverKind.make(driver),
+          models: [
+            {
+              slug: modelSlug,
+              name: modelSlug,
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        });
+        // Peer (in default mixed mode) advertises:
+        // - remote-codex: codex (absent locally)
+        // - slot-1: codex (collides with local slot-1 which is antigravity!)
+        // - slot-2: antigravity (collides with local slot-2 which is codex!)
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [
+          makeProvider("remote-codex", "codex", "gpt-6.2-sol"),
+          makeProvider("slot-1", "codex", "gpt-6.2-sol"),
+          makeProvider("slot-2", "antigravity", "gemini-helium"),
+        ]);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers, undefined, Effect.void, [
+          makeProvider("slot-1", "antigravity", "gemini-4-neon"),
+          makeProvider("slot-2", "codex", "gpt-6.2-sol"),
+        ]);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        yield* a.settings.updateSettings({
+          computeMode: "google_only",
+          computeModeProfiles: {
+            google_only: {
+              review: {
+                providerInstanceId: "slot-1",
+                model: "gemini-helium",
+                effort: "xhigh",
+              },
+            },
+          },
+        });
+
+        // 1. Remote-only codex instance without driverKind must fail closed under google_only.
+        const remoteOnlyCodex = yield* a.call("delegate_task", {
+          task: "Remote-only codex bypass attempt",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: "remote-codex",
+            model: "gpt-6.2-sol",
+          },
+        });
+        expect(remoteOnlyCodex.isError).toBe(true);
+        expect(JSON.stringify(remoteOnlyCodex.content)).toContain("invalid_request");
+        expect(JSON.stringify(remoteOnlyCodex.content)).toContain("google_only");
+
+        // 2. Local slot-1 (antigravity) vs remote slot-1 (codex) must NOT bypass via local ID.
+        const collidingBypass = yield* a.call("delegate_task", {
+          task: "Instance ID collision bypass attempt",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: "slot-1",
+            model: "gpt-6.2-sol",
+          },
+        });
+        expect(collidingBypass.isError).toBe(true);
+        expect(JSON.stringify(collidingBypass.content)).toContain("invalid_request");
+
+        // 3. Passing configured local slot-1 with disallowed driverKind "codex" must NOT short-circuit.
+        const collidingDriverBypass = yield* a.call("delegate_task", {
+          task: "DriverKind short-circuit attempt",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: "slot-1",
+            driverKind: "codex",
+            model: "gpt-6.2-sol",
+          },
+        });
+        expect(collidingDriverBypass.isError).toBe(true);
+        expect(JSON.stringify(collidingDriverBypass.content)).toContain("invalid_request");
+
+        // 4. Unadvertised remote instance fails closed.
+        const unknownRemote = yield* a.call("delegate_task", {
+          task: "Unknown remote instance",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: "ghost-instance",
+            model: "gemini-helium",
+          },
+        });
+        expect(unknownRemote.isError).toBe(true);
+        expect(JSON.stringify(unknownRemote.content)).toContain("provider_unavailable");
+
+        // 5. Reverse collision: local slot-2 is codex, remote slot-2 is antigravity -> allowed!
+        const allowedReverseCollision = yield* a.call("delegate_task", {
+          task: "Valid remote antigravity task on slot-2",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: "slot-2",
+            model: "gemini-helium",
+          },
+        });
+        expect(
+          allowedReverseCollision.isError,
+          JSON.stringify(allowedReverseCollision.content),
+        ).toBe(false);
+
+        // 6. Delegate remote codex under mixed, then switch local to google_only (peer stays mixed)
+        // to verify outbound t3_thread_send blocking and cross-peer clientRequestId reuse refusal.
+        yield* a.settings.updateSettings({ computeMode: "mixed" });
+        const mixedRemoteCodex = yield* a.call("delegate_task", {
+          task: "Initial mixed remote codex task",
+          clientRequestId: "mixed-remote-codex-key",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: "remote-codex",
+            model: "gpt-6.2-sol",
+          },
+        });
+        expect(mixedRemoteCodex.isError, JSON.stringify(mixedRemoteCodex.content)).toBe(false);
+        const mixedRemoteTask = mixedRemoteCodex.structuredContent as {
+          taskId: NodeId;
+          remoteChild: { environmentId: string; threadId: ThreadId };
+        };
+
+        yield* a.settings.updateSettings({ computeMode: "google_only" });
+        const blockedOutboundFollowUp = yield* a.call("t3_thread_send", {
+          environmentId: box.environmentId,
+          threadId: mixedRemoteTask.remoteChild.threadId,
+          message: "Sneak another codex turn on mixed peer",
+        });
+        expect(blockedOutboundFollowUp.isError).toBe(true);
+        expect(JSON.stringify(blockedOutboundFollowUp.content)).toContain("invalid_request");
+        expect(JSON.stringify(blockedOutboundFollowUp.content)).toContain(
+          "Start a new delegate_task using an allowed provider instead.",
+        );
+        expect(yield* Ref.get(thread.sent)).toEqual([]);
+
+        const crossPeerKeyReuse = yield* a.call("delegate_task", {
+          task: "Reuse key on a second peer",
+          clientRequestId: "mixed-remote-codex-key",
+          target: {
+            environmentId: "environment:other-peer",
+            providerInstanceId: "remote-codex",
+            model: "gpt-6.2-sol",
+          },
+        });
+        expect(crossPeerKeyReuse.isError).toBe(true);
+        expect(JSON.stringify(crossPeerKeyReuse.content)).toContain("invalid_request");
+        expect(JSON.stringify(crossPeerKeyReuse.content)).toContain("another environment");
+
+        const samePeerReplay = yield* a.call("delegate_task", {
+          task: "Initial mixed remote codex task",
+          clientRequestId: "mixed-remote-codex-key",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: "remote-codex",
+            model: "gpt-6.2-sol",
+          },
+        });
+        expect(samePeerReplay.isError, JSON.stringify(samePeerReplay.content)).toBe(false);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

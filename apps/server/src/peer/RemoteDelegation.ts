@@ -34,6 +34,12 @@ import * as Tool from "effect/ai/Tool";
 import { withExecutedModelNote } from "@t3tools/provider-core/server/subagentProjection";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import {
+  computeModeDelegationRejectionMessage,
+  isDriverAllowedByComputeMode,
+  type ComputeModeGuardAction,
+  type ComputeModeGuardSettings,
+} from "../mcp/computeModeGuard.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
   resolveInteractionMode,
@@ -85,6 +91,14 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
  * like a local one, without a child thread, and a follower completes it when
  * the thread there ends, so the parent wakes as it would for a local child.
  */
+export interface RemoteDelegationComputeModeGuard {
+  readonly settings: ComputeModeGuardSettings;
+  readonly localProviders: ReadonlyArray<{
+    readonly instanceId: ProviderInstanceId;
+    readonly driver: ProviderDriverKind;
+  }>;
+}
+
 export class RemoteDelegation extends Context.Service<
   RemoteDelegation,
   {
@@ -94,8 +108,16 @@ export class RemoteDelegation extends Context.Service<
         readonly target: NonNullable<OrchestratorMcpDelegateTaskInput["target"]> & {
           readonly environmentId: EnvironmentId;
         };
+        readonly computeModeGuard?: RemoteDelegationComputeModeGuard | undefined;
       },
     ) => Effect.Effect<{ readonly taskId: NodeId }, OrchestratorMcpFailure>;
+    readonly assertProviderInstanceAllowed: (
+      scope: McpInvocationContext.McpInvocationScope,
+      environmentId: EnvironmentId,
+      instanceId: ProviderInstanceId,
+      computeModeGuard: RemoteDelegationComputeModeGuard,
+      action?: ComputeModeGuardAction,
+    ) => Effect.Effect<void, OrchestratorMcpFailure>;
     /**
      * A `t3_thread_send` there that started or queued a run on the thread of
      * one of this thread's tasks that has its result: like a follow-up to a
@@ -224,16 +246,18 @@ const make = Effect.gen(function* () {
   });
 
   /** The instance there of the driver the caller named, preferring the one this thread runs on, as a task here does. */
-  const resolveRemoteInstance = Effect.fn("RemoteDelegation.resolveRemoteInstance")(function* (
-    scope: ThreadScope,
-    environmentId: EnvironmentId,
+  const selectRemoteInstance = Effect.fn("RemoteDelegation.selectRemoteInstance")(function* (
+    providers: ReadonlyArray<{
+      readonly providerInstanceId: ProviderInstanceId;
+      readonly driverKind: ProviderDriverKind;
+      readonly canRunChildTask: boolean;
+    }>,
     requested: {
       readonly driverKind: ProviderDriverKind;
       readonly providerInstanceId: ProviderInstanceId | undefined;
       readonly inheritedInstanceId: ProviderInstanceId;
     },
   ) {
-    const { providers } = yield* forwarding.call(scope, RemoteCapabilitiesTool, environmentId, {});
     if (requested.providerInstanceId !== undefined) {
       const named = providers.find(
         (provider) => provider.providerInstanceId === requested.providerInstanceId,
@@ -261,6 +285,64 @@ const make = Effect.gen(function* () {
     }
     return chosen.providerInstanceId;
   });
+
+  const assertRemoteProviderAllowed = Effect.fn("RemoteDelegation.assertRemoteProviderAllowed")(
+    function* (
+      environmentId: EnvironmentId,
+      providers: ReadonlyArray<{
+        readonly providerInstanceId: ProviderInstanceId;
+        readonly driverKind: ProviderDriverKind;
+      }>,
+      instanceId: ProviderInstanceId,
+      computeModeGuard: RemoteDelegationComputeModeGuard,
+      action?: ComputeModeGuardAction,
+    ) {
+      const remoteProvider = providers.find(
+        (provider) => provider.providerInstanceId === instanceId,
+      );
+      if (remoteProvider === undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "provider_unavailable",
+          message: `Provider instance ${instanceId} is not advertised by environment ${environmentId}. orchestrator_capabilities with this environmentId lists its providers.`,
+        });
+      }
+      if (
+        !isDriverAllowedByComputeMode(
+          computeModeGuard.settings,
+          remoteProvider.driverKind,
+          computeModeGuard.localProviders,
+        )
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: computeModeDelegationRejectionMessage(computeModeGuard.settings, {
+            providerInstanceId: remoteProvider.providerInstanceId,
+            driverKind: remoteProvider.driverKind,
+            ...(action === undefined ? {} : { action }),
+          }),
+        });
+      }
+    },
+  );
+
+  const assertProviderInstanceAllowed: RemoteDelegation["Service"]["assertProviderInstanceAllowed"] =
+    Effect.fn("RemoteDelegation.assertProviderInstanceAllowed")(
+      function* (scope, environmentId, instanceId, computeModeGuard, action) {
+        const capabilities = yield* forwarding.call(
+          scope,
+          RemoteCapabilitiesTool,
+          environmentId,
+          {},
+        );
+        yield* assertRemoteProviderAllowed(
+          environmentId,
+          capabilities.providers,
+          instanceId,
+          computeModeGuard,
+          action,
+        );
+      },
+    );
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
     function* (scope, input) {
@@ -297,17 +379,49 @@ const make = Effect.gen(function* () {
             'A task in a linked environment runs in that project\'s checkout; isolation "worktree" is not supported there. Omit isolation, or use t3_thread_launch with environmentId and a worktree workspaceStrategy.',
         });
       }
+      if (
+        input.computeModeGuard !== undefined &&
+        target.driverKind !== undefined &&
+        !isDriverAllowedByComputeMode(
+          input.computeModeGuard.settings,
+          target.driverKind,
+          input.computeModeGuard.localProviders,
+        )
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: computeModeDelegationRejectionMessage(input.computeModeGuard.settings, {
+            ...(target.providerInstanceId === undefined
+              ? {}
+              : { providerInstanceId: target.providerInstanceId }),
+            driverKind: target.driverKind,
+          }),
+        });
+      }
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.
       const inherited = parent.thread.modelSelection;
+      const remoteProviders =
+        target.driverKind !== undefined || input.computeModeGuard !== undefined
+          ? (yield* forwarding.call(scope, RemoteCapabilitiesTool, target.environmentId, {}))
+              .providers
+          : undefined;
       const instanceId =
         target.driverKind === undefined
           ? (target.providerInstanceId ?? inherited.instanceId)
-          : yield* resolveRemoteInstance(scope, target.environmentId, {
+          : yield* selectRemoteInstance(remoteProviders!, {
               driverKind: target.driverKind,
               providerInstanceId: target.providerInstanceId,
               inheritedInstanceId: inherited.instanceId,
             });
+      if (input.computeModeGuard !== undefined && remoteProviders !== undefined) {
+        yield* assertRemoteProviderAllowed(
+          target.environmentId,
+          remoteProviders,
+          instanceId,
+          input.computeModeGuard,
+        );
+      }
       const model =
         target.model ?? (instanceId === inherited.instanceId ? inherited.model : undefined);
       if (model === undefined) {
@@ -1067,7 +1181,14 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
-  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, start });
+  return RemoteDelegation.of({
+    delegate,
+    assertProviderInstanceAllowed,
+    followUp,
+    cancel,
+    runStatus,
+    start,
+  });
 });
 
 /** A defect, logged, as a failure, so a retry covers it. */

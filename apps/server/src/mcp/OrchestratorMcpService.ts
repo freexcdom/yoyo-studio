@@ -1,5 +1,6 @@
 import {
   CommandId,
+  type EnvironmentId,
   type RunId,
   idleCompactionOf,
   isProviderAvailable,
@@ -51,6 +52,7 @@ import {
   type OrchestratorMcpThreadTimelineItem,
   type OrchestratorMcpThreadWaitInput,
   type OrchestratorMcpThreadWaitResult,
+  type ProviderDriverKind,
   type ProviderInteractionMode,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
@@ -121,7 +123,17 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  computeModeDelegationRejectionMessage,
+  computeModeProviderConstraint,
+  computeModeRequestedTargetViolation,
+  isDriverAllowedByComputeMode,
+  isProviderAllowedByComputeMode,
+  singleVendorComputeModeDriver,
+  type ComputeModeGuardSettings,
+} from "./computeModeGuard.ts";
 import {
   clientModeCeiling,
   type McpInvocationScope,
@@ -166,6 +178,7 @@ const THREAD_PULL_REQUEST_PREVIEW_LIMIT = 5;
 const THREAD_READ_RESULT_MAX_BYTES = 30_000;
 
 interface ResolvedTarget {
+  readonly driver: ProviderDriverKind;
   readonly modelSelection: ModelSelection;
   readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
 }
@@ -229,6 +242,11 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadSendInput,
   ) => Effect.Effect<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure>;
+  readonly assertOutboundRemoteThreadSendAllowed: (
+    scope: McpInvocationScope,
+    environmentId: EnvironmentId,
+    input: Pick<OrchestratorMcpThreadSendInput, "threadId">,
+  ) => Effect.Effect<void, OrchestratorMcpFailure>;
   readonly waitForThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadWaitInput,
@@ -1671,6 +1689,7 @@ const make = Effect.gen(function* () {
     readonly providers: ReadonlyArray<ServerProvider>;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
     readonly skipProjectEnablementFilter?: boolean;
+    readonly computeModeSettings?: ComputeModeGuardSettings | undefined;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
     const requestedInstanceId = input.target?.providerInstanceId;
     const requestedDriver = input.target?.driverKind;
@@ -1689,7 +1708,21 @@ const make = Effect.gen(function* () {
           `No V2 provider adapter is registered for driver ${requestedDriver}.`,
         );
       }
-      const healthyCandidates = candidates.filter(
+      const allowedCandidates =
+        input.computeModeSettings === undefined
+          ? candidates
+          : candidates.filter((candidate) =>
+              isProviderAllowedByComputeMode(input.computeModeSettings!, candidate),
+            );
+      if (allowedCandidates.length === 0 && input.computeModeSettings !== undefined) {
+        return yield* failure(
+          "invalid_request",
+          computeModeDelegationRejectionMessage(input.computeModeSettings, {
+            driverKind: requestedDriver,
+          }),
+        );
+      }
+      const healthyCandidates = allowedCandidates.filter(
         (candidate) => providerConstraints(candidate, true).length === 0,
       );
       const inheritedCandidate = healthyCandidates.find(
@@ -1802,6 +1835,7 @@ const make = Effect.gen(function* () {
       options = [...selections.values()];
     }
     return {
+      driver: provider.driver,
       modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
       supportedRuntimeModes: provider.supportedRuntimeModes,
     };
@@ -2800,10 +2834,14 @@ const make = Effect.gen(function* () {
               parent.thread.projectId,
               provider.instanceId,
             );
-          const constraints = providerConstraints(
-            enabledForCaller ? provider : { ...provider, enabled: false },
-            orchestrationCapableInstanceIds.has(provider.instanceId),
-          );
+          const computeModeConstraint = computeModeProviderConstraint(settings, provider);
+          const constraints = [
+            ...providerConstraints(
+              enabledForCaller ? provider : { ...provider, enabled: false },
+              orchestrationCapableInstanceIds.has(provider.instanceId),
+            ),
+            ...(computeModeConstraint === null ? [] : [computeModeConstraint]),
+          ];
           const { listed, omitted } = listCapabilityModels({
             provider,
             preferences: settings.providerModelPreferences?.[provider.instanceId],
@@ -2860,10 +2898,65 @@ const make = Effect.gen(function* () {
       if (input.target !== undefined && environmentId !== undefined) {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
+        const remoteCommandId =
+          input.clientRequestId === undefined
+            ? undefined
+            : CommandId.make(
+                `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(input.clientRequestId)}`,
+              );
+        let isRemoteRetry = false;
+        if (
+          remoteCommandId !== undefined &&
+          (yield* threadManagement.hasReceipt(remoteCommandId))
+        ) {
+          const existingTaskId = IdAllocator.derive.delegatedTaskNode({
+            commandId: remoteCommandId,
+          });
+          const existingTask = (yield* loadTasks(scope.thread.threadId, [existingTaskId])).find(
+            (task) => task.id === existingTaskId && task.origin === "app_owned",
+          );
+          if (existingTask?.remoteChild?.environmentId === environmentId) {
+            isRemoteRetry = true;
+          } else {
+            return yield* failure(
+              "invalid_request",
+              `clientRequestId "${input.clientRequestId}" was already used for a delegated task on another environment. Use a fresh clientRequestId for environment "${environmentId}".`,
+            );
+          }
+        }
+        let remoteComputeModeGuard: RemoteDelegation.RemoteDelegationComputeModeGuard | undefined;
+        if (!isRemoteRetry) {
+          const settings = yield* serverSettings.getSettings.pipe(
+            Effect.mapError(() =>
+              failure("orchestration_error", "Unable to read server settings."),
+            ),
+          );
+          if (singleVendorComputeModeDriver(settings.computeMode) !== null) {
+            const localProviders = yield* loadProviders;
+            if (
+              input.target.driverKind !== undefined &&
+              !isDriverAllowedByComputeMode(settings, input.target.driverKind, localProviders)
+            ) {
+              return yield* failure(
+                "invalid_request",
+                computeModeDelegationRejectionMessage(settings, {
+                  ...(input.target.providerInstanceId === undefined
+                    ? {}
+                    : { providerInstanceId: input.target.providerInstanceId }),
+                  driverKind: input.target.driverKind,
+                }),
+              );
+            }
+            remoteComputeModeGuard = { settings, localProviders };
+          }
+        }
         // The task's child runs as an ordinary thread there; this thread keeps the task.
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
           target: { ...input.target, environmentId },
+          ...(remoteComputeModeGuard === undefined
+            ? {}
+            : { computeModeGuard: remoteComputeModeGuard }),
         });
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
@@ -2900,13 +2993,51 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const computeModeSettings = isRetryOfAcceptedDelegation
+        ? undefined
+        : yield* serverSettings.getSettings.pipe(
+            Effect.mapError(() =>
+              failure("orchestration_error", "Unable to read server settings."),
+            ),
+          );
+      if (computeModeSettings !== undefined) {
+        const requestedInstanceId =
+          input.target?.providerInstanceId ??
+          (input.target?.driverKind === undefined
+            ? parent.thread.modelSelection.instanceId
+            : undefined);
+        const violation = computeModeRequestedTargetViolation(computeModeSettings, {
+          providers,
+          requestedInstanceId,
+          requestedDriver: input.target?.driverKind,
+        });
+        if (violation !== null) {
+          return yield* failure("invalid_request", violation);
+        }
+      }
       const target = yield* resolveTargetRechecking({
         parent,
         target: input.target,
         providers,
         cwd: yield* parentWorkspaceCwd(parent),
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
+        computeModeSettings,
       });
+      if (
+        computeModeSettings !== undefined &&
+        !isProviderAllowedByComputeMode(computeModeSettings, {
+          instanceId: target.modelSelection.instanceId,
+          driver: target.driver,
+        })
+      ) {
+        return yield* failure(
+          "invalid_request",
+          computeModeDelegationRejectionMessage(computeModeSettings, {
+            providerInstanceId: target.modelSelection.instanceId,
+            driverKind: target.driver,
+          }),
+        );
+      }
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
@@ -3675,6 +3806,36 @@ const make = Effect.gen(function* () {
 
       const mode = input.mode ?? "auto";
       const key = yield* requestKey(input.clientRequestId);
+      const commandId = stableCommandId({
+        scope,
+        requestKey: key,
+        operation: "thread-send",
+      });
+      const isOwnedSubagentChild =
+        parent !== undefined &&
+        target.thread.lineage.parentThreadId === parent.thread.id &&
+        target.thread.lineage.relationshipToParent === "subagent";
+      const isLinkedRemoteDelegatedChild =
+        scope.client?.linked === true && target.thread.delegatedFrom !== undefined;
+      if (
+        (isOwnedSubagentChild || isLinkedRemoteDelegatedChild) &&
+        !(yield* threadManagement.hasReceipt(commandId))
+      ) {
+        const settings = yield* serverSettings.getSettings.pipe(
+          Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+        );
+        if (singleVendorComputeModeDriver(settings.computeMode) !== null) {
+          const providers = yield* loadProviders;
+          const violation = computeModeRequestedTargetViolation(settings, {
+            providers,
+            requestedInstanceId: target.thread.modelSelection.instanceId,
+            action: "t3_thread_send",
+          });
+          if (violation !== null) {
+            return yield* failure("invalid_request", violation);
+          }
+        }
+      }
       const messageId = stableOperationMessageId({
         scope,
         requestKey: key,
@@ -3683,11 +3844,7 @@ const make = Effect.gen(function* () {
       const result = yield* threadManagement
         .sendToThread({
           projectId: target.thread.projectId,
-          commandId: stableCommandId({
-            scope,
-            requestKey: key,
-            operation: "thread-send",
-          }),
+          commandId,
           threadId: input.threadId,
           ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
           // A linked environment's agent has no thread here; the link names it.
@@ -3722,6 +3879,33 @@ const make = Effect.gen(function* () {
         status: result.run.status,
         delivery: result.delivery,
       } satisfies OrchestratorMcpThreadSendResult;
+    }),
+    assertOutboundRemoteThreadSendAllowed: Effect.fn(
+      "OrchestratorMcpService.assertOutboundRemoteThreadSendAllowed",
+    )(function* (scope, environmentId, input) {
+      if (scope.thread === undefined) return;
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+      );
+      if (singleVendorComputeModeDriver(settings.computeMode) === null) return;
+      const parent = yield* threadManagement
+        .getThreadRecords(scope.thread.threadId, ["subagents"])
+        .pipe(Effect.mapError(threadManagementFailure));
+      const remoteTask = parent.subagents.findLast(
+        (task) =>
+          task.origin === "app_owned" &&
+          task.remoteChild?.environmentId === environmentId &&
+          task.remoteChild?.threadId === input.threadId,
+      );
+      if (remoteTask === undefined) return;
+      const localProviders = yield* loadProviders;
+      yield* remoteDelegation.assertProviderInstanceAllowed(
+        scope,
+        environmentId,
+        remoteTask.providerInstanceId,
+        { settings, localProviders },
+        "t3_thread_send",
+      );
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
       const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);

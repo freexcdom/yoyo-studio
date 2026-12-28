@@ -63,6 +63,7 @@ import {
 import { cursorWorkspaceMcpServers } from "./workspaceMcpServers.ts";
 import { t3OrchestrationPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
+  buildComputeModeInstructions,
   buildRuntimeInstructions,
   computeModeOriginToken,
   stripComputeModeInstructions,
@@ -2970,20 +2971,27 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             runtimePolicy: turnInput.runtimePolicy,
           };
           const runtimeInstructions = buildRuntimeInstructions(runtimeInstructionsInput);
-          // Resend only on a new/compacted/rewound conversation or when the instructions change.
+          // Resend full runtime instructions only on a new/compacted/rewound conversation or when
+          // they change; follow-up turns append only the compact origin-bound `<compute_mode>` tag.
           const sendRuntimeInstructions = delivered.runtime !== runtimeInstructions;
-          const wireRuntimeInstructions =
-            sendRuntimeInstructions && turnInput.computeMode !== undefined
+          const computeModeOrigin =
+            turnInput.computeMode !== undefined ? computeModeOriginToken(userText) : undefined;
+          const tailInstructions = sendRuntimeInstructions
+            ? turnInput.computeMode !== undefined
               ? buildRuntimeInstructions({
                   ...runtimeInstructionsInput,
-                  computeModeOrigin: computeModeOriginToken(userText),
+                  computeModeOrigin,
                 })
-              : runtimeInstructions;
-          const text = sendRuntimeInstructions
-            ? userText.length === 0
-              ? wireRuntimeInstructions
-              : `${userText}\n\n${wireRuntimeInstructions}`
-            : userText;
+              : runtimeInstructions
+            : buildComputeModeInstructions(turnInput.computeMode, turnInput.computeModeProfile, {
+                origin: computeModeOrigin,
+              });
+          const text =
+            tailInstructions.length > 0
+              ? userText.length === 0
+                ? tailInstructions
+                : `${userText}\n\n${tailInstructions}`
+              : userText;
           return {
             message: images.length === 0 ? text : ({ text, images } satisfies SDKUserMessage),
             prompt: userText,

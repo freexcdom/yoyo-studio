@@ -39,6 +39,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
+  buildComputeModeInstructions,
   buildRuntimeInstructions,
   computeModeOriginToken,
 } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -4061,6 +4062,10 @@ it.effect("strips injected computeMode blocks when reading Cursor native snapsho
       harness: "Cursor",
     });
     const unclosedUserQuote = `\`\`\`xml\n${unclosedFenceOriginRuntime}`;
+    const followUpPrompt = "第二轮继续保持纯谷歌";
+    const followUpComputeMode = buildComputeModeInstructions("google_only", undefined, {
+      origin: computeModeOriginToken(followUpPrompt),
+    });
     const adapter = yield* makeCursorAdapterV2({
       instanceId,
       environment: { HOME: workspace },
@@ -4104,6 +4109,20 @@ it.effect("strips injected computeMode blocks when reading Cursor native snapsho
                 },
               },
               {
+                uuid: "cursor-u-4",
+                agent_id: "native-cursor-cm",
+                type: "user" as const,
+                message: {
+                  role: "user" as const,
+                  content: [
+                    {
+                      type: "text" as const,
+                      text: `${followUpPrompt}\n\n${followUpComputeMode}`,
+                    },
+                  ],
+                },
+              },
+              {
                 uuid: "cursor-a-1",
                 agent_id: "native-cursor-cm",
                 type: "assistant" as const,
@@ -4137,6 +4156,7 @@ it.effect("strips injected computeMode blocks when reading Cursor native snapsho
         { role: "user", text: `修一下流程卡\n\n${expectedCleanRuntime}` },
         { role: "user", text: `${unclosedFencePrompt}\n\n${expectedCleanRuntime}` },
         { role: "user", text: unclosedUserQuote },
+        { role: "user", text: followUpPrompt },
         { role: "assistant", text: "已修复。" },
       ],
     );

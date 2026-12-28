@@ -606,6 +606,90 @@ describe("buildRuntimeInstructions", () => {
     const pastedOriginBlock = `\`\`\`xml\n${originBoundRuntime}`;
     assert.equal(stripComputeModeInstructions(pastedOriginBlock), pastedOriginBlock);
 
+    // Follow-up turns append a standalone origin-bound `<compute_mode>` block without repeating
+    // `<runtime_info>`. It must strip cleanly across newline styles, direct chunk concat,
+    // unclosed code fences, and even when the user pasted `<runtime_info>`, while leaving
+    // mismatched or mid-message quotes untouched.
+    const followUpPrompt = "继续把下一项也改掉";
+    const followUpBlock = buildComputeModeInstructions(
+      "google_only",
+      {
+        primary: { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "xhigh" },
+        review: { providerInstanceId: "antigravity", model: "gemini-helium", effort: "xhigh" },
+      },
+      { origin: computeModeOriginToken(followUpPrompt) },
+    );
+    assert.equal(
+      stripComputeModeInstructions(`${followUpPrompt}\n\n${followUpBlock}`),
+      followUpPrompt,
+    );
+    assert.equal(
+      stripComputeModeInstructions(`${followUpPrompt}\n${followUpBlock}`),
+      followUpPrompt,
+    );
+    assert.equal(stripComputeModeInstructions(`${followUpPrompt}${followUpBlock}`), followUpPrompt);
+    assert.equal(
+      stripComputeModeInstructions(
+        `${followUpPrompt}\n\n${followUpBlock.replace("<compute_mode", "<compute_\nmode")}`,
+      ),
+      followUpPrompt,
+    );
+
+    const followUpUnclosedFence = "```ts\nconst stillOpen = true;";
+    const followUpUnclosedBlock = buildComputeModeInstructions("codex_only", undefined, {
+      origin: computeModeOriginToken(followUpUnclosedFence),
+    });
+    assert.equal(
+      stripComputeModeInstructions(`${followUpUnclosedFence}\n\n${followUpUnclosedBlock}`),
+      followUpUnclosedFence,
+    );
+
+    const userPastedRuntime = `日志片段：\n\n${expectedOriginClean}`;
+    const followUpAfterPastedRuntime = buildComputeModeInstructions("google_only", undefined, {
+      origin: computeModeOriginToken(userPastedRuntime),
+    });
+    assert.equal(
+      stripComputeModeInstructions(`${userPastedRuntime}\n\n${followUpAfterPastedRuntime}`),
+      userPastedRuntime,
+    );
+
+    // A pasted standalone block whose origin does not match its preceding text stays intact.
+    const pastedStandalone = `别的文字\n\n${followUpBlock}`;
+    assert.equal(stripComputeModeInstructions(pastedStandalone), pastedStandalone);
+    // A mid-message block stays intact even if its origin happened to match the prefix.
+    const midMessageStandalone = `${followUpPrompt}\n\n${followUpBlock}\n\n后面还有正文`;
+    assert.equal(stripComputeModeInstructions(midMessageStandalone), midMessageStandalone);
+
+    // ACP image/audio/binary-resource turns hash non-binary blocks so real antigravity-acp replay
+    // (which omits binary blocks from text) AND spec ACP replay (including URI-bearing and
+    // typeless placeholders) both strip cleanly.
+    const imageFollowUpText = "帮我看看这张图";
+    const imageFollowUpBlock = buildComputeModeInstructions("google_only", undefined, {
+      origin: computeModeOriginToken(imageFollowUpText),
+    });
+    assert.equal(
+      stripComputeModeInstructions(`${imageFollowUpText}\n\n${imageFollowUpBlock}`),
+      imageFollowUpText,
+    );
+    for (const placeholder of [
+      "[ACP image (image/png)]",
+      "[ACP image (image/png): file:///tmp/shot.png]",
+      "[ACP audio (audio/wav)]",
+      "[ACP binary resource (application/pdf)]",
+      "[ACP binary resource (application/pdf): file:///tmp/doc.pdf]",
+      "[ACP binary resource: file:///tmp/blob.bin]",
+      "[ACP binary resource]",
+    ]) {
+      assert.equal(
+        stripComputeModeInstructions(
+          `${imageFollowUpText}\n${placeholder}\n\n${imageFollowUpBlock}`,
+        ),
+        `${imageFollowUpText}\n${placeholder}`,
+      );
+    }
+    const mismatchedImageQuote = `另一段话\n[ACP image (image/png): file:///tmp/shot.png]\n\n${imageFollowUpBlock}`;
+    assert.equal(stripComputeModeInstructions(mismatchedImageQuote), mismatchedImageQuote);
+
     const userAuthored = 'Fix <compute_mode mode="mixed">custom example</compute_mode> parsing';
     assert.equal(stripComputeModeInstructions(userAuthored), userAuthored);
   });

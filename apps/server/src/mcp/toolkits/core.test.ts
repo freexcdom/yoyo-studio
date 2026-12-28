@@ -1479,6 +1479,12 @@ it.effect("only the caller that prepared a pending upload can discard it", () =>
     Effect.provide(
       McpHttpServer.layerAttachmentToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([]),
+          }),
+        ),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
         Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
@@ -1561,6 +1567,12 @@ it.effect.each([
     Effect.provide(
       McpHttpServer.layerAttachmentToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([]),
+          }),
+        ),
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
@@ -1586,6 +1598,99 @@ it.effect.each([
     ),
   );
 });
+
+it.effect(
+  "t3_thread_send_attachments blocks owned subagent children disallowed by single-vendor computeMode",
+  () => {
+    const childId = ThreadId.make("codex-subagent-child");
+    const childShell: OrchestrationV2ThreadShell = {
+      ...McpToolAccessTestkit.liveThreadShell(childId),
+      lineage: {
+        parentThreadId: threadId,
+        relationshipToParent: "subagent",
+        rootThreadId: threadId,
+      },
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-6.2-sol",
+      },
+    };
+    const stored = ChatImageAttachment.make({
+      type: "image",
+      id: "owned-image",
+      name: "original.png",
+      mimeType: "image/png",
+      sizeBytes: 12,
+    });
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const result = yield* server
+        .callTool({
+          name: "t3_thread_send_attachments",
+          arguments: { threadId: childId, message: "Continue.", attachments: [stored] },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(declaredFailure(result)).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining(
+          "Start a new delegate_task using an allowed provider instead.",
+        ),
+      });
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerAttachmentToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(ServerSettings.layerTest({ computeMode: "google_only" })),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([
+                {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  driver: ProviderDriverKind.make("codex"),
+                  label: "Codex",
+                  enabled: true,
+                  installed: true,
+                  version: "1.0.0",
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  checkedAt: "2026-10-18T00:00:00.000Z",
+                  models: [],
+                  slashCommands: [],
+                  skills: [],
+                },
+              ]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(
+                  id === childId ? childShell : McpToolAccessTestkit.liveThreadShell(id),
+                ),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  ...McpToolAccessTestkit.idleThreadProjection(childShell),
+                  messages: [{ attachments: [stored] }],
+                } as never),
+              sendToThread: () => Effect.die("disallowed attachment send must not dispatch"),
+            }),
+          ),
+          Layer.provide(AssetSigner.layer.pipe(Layer.provideMerge(ServerSecretStore.layer))),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
+          Layer.provide(
+            DocumentText.layer.pipe(
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+          Layer.provide(NodeCrypto.layer),
+        ),
+      ),
+    );
+  },
+);
 
 it.effect(
   "t3_thread_list settled:false with an empty statuses list lists the unsettled threads",

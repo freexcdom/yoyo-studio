@@ -7,10 +7,16 @@ import {
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as AssetSigner from "../../../assets/AssetSigner.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
+import {
+  computeModeRequestedTargetViolation,
+  singleVendorComputeModeDriver,
+} from "../../computeModeGuard.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { isThreadManagementError, threadManagementFailure } from "../../OrchestratorMcpService.ts";
 import { dispatchFailure, newCommandId, readThread, unavailable } from "../../threadAccess.ts";
@@ -95,6 +101,32 @@ export const layer = McpToolAccess.toLayer(
                 code: "invalid_request",
                 message: "Unarchive the target thread before sending attachments.",
               });
+            const scope = yield* McpInvocationContext.McpInvocationContext;
+            const isOwnedSubagentChild =
+              caller !== undefined &&
+              projection.thread.lineage.parentThreadId === caller.id &&
+              projection.thread.lineage.relationshipToParent === "subagent";
+            const isLinkedRemoteDelegatedChild =
+              scope.client?.linked === true && projection.thread.delegatedFrom !== undefined;
+            if (isOwnedSubagentChild || isLinkedRemoteDelegatedChild) {
+              const serverSettings = yield* ServerSettings.ServerSettingsService;
+              const settings = yield* serverSettings.getSettings.pipe(Effect.mapError(unavailable));
+              if (singleVendorComputeModeDriver(settings.computeMode) !== null) {
+                const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+                const providers = yield* providerRegistry.getProviders;
+                const violation = computeModeRequestedTargetViolation(settings, {
+                  providers,
+                  requestedInstanceId: projection.thread.modelSelection.instanceId,
+                  action: "t3_thread_send",
+                });
+                if (violation !== null) {
+                  return yield* new OrchestratorMcpFailure({
+                    code: "invalid_request",
+                    message: violation,
+                  });
+                }
+              }
+            }
             const attachments = yield* resolveAttachmentReferences(
               input.attachments,
               projection.messages.flatMap((message) => message.attachments),

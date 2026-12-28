@@ -124,6 +124,7 @@ import {
   type T3AcpInstructionState,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
+  buildComputeModeInstructions,
   buildRuntimeInstructions,
   computeModeOriginToken,
   stripComputeModeInstructions,
@@ -9733,21 +9734,41 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               })),
             );
           }
+          const computeModeOrigin =
+            !isNativeSlashCommand && includeComputeMode
+              ? computeModeOriginToken(
+                  prompt
+                    .flatMap((block) => {
+                      if (
+                        block.type === "image" ||
+                        block.type === "audio" ||
+                        (block.type === "resource" && !("text" in block.resource))
+                      ) {
+                        return [];
+                      }
+                      const display = acpContentBlockDisplayText(block);
+                      return display === undefined ? [] : [display];
+                    })
+                    .join("\n"),
+                )
+              : undefined;
           if (sendRuntimeInstructions) {
             const wireRuntimeInstructions = includeComputeMode
               ? buildRuntimeInstructions({
                   ...runtimeInstructionsInput,
-                  computeModeOrigin: computeModeOriginToken(
-                    prompt
-                      .flatMap((block) => {
-                        const display = acpContentBlockDisplayText(block);
-                        return display === undefined ? [] : [display];
-                      })
-                      .join("\n"),
-                  ),
+                  computeModeOrigin,
                 })
               : runtimeInstructions;
             prompt.push({ type: "text", text: wireRuntimeInstructions });
+          } else if (!isNativeSlashCommand && includeComputeMode) {
+            const computeModeBlock = buildComputeModeInstructions(
+              turnInput.computeMode,
+              turnInput.computeModeProfile,
+              { origin: computeModeOrigin },
+            );
+            if (computeModeBlock.length > 0) {
+              prompt.push({ type: "text", text: `\n\n${computeModeBlock}` });
+            }
           }
           return {
             prompt,

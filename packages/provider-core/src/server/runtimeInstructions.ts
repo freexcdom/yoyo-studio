@@ -509,28 +509,48 @@ function isTrailingWorkspaceFolders(after: string): boolean {
   return inner.startsWith(WORKSPACE_FOLDERS_HEADER) && !inner.includes("<") && !inner.includes(">");
 }
 
+const ACP_NON_TEXT_PLACEHOLDER_LINE =
+  /^\[ACP (?:(?:image|audio) \([^\r\n)]+\)(?:: [^\r\n]+)?|binary resource(?: \([^\r\n)]+\))?(?:: [^\r\n]+)?)\]$/;
+
+function matchesComputeModeOrigin(candidate: string, origin: string): boolean {
+  if (origin === computeModeOriginToken(candidate)) {
+    return true;
+  }
+  if (!candidate.includes("[ACP ")) {
+    return false;
+  }
+  const textOnly = candidate
+    .split(/\r\n|\r|\n/)
+    .filter((line) => !ACP_NON_TEXT_PLACEHOLDER_LINE.test(line))
+    .join("\n");
+  return textOnly !== candidate && origin === computeModeOriginToken(textOnly);
+}
+
 function isInjectedComputeModePosition(
   before: string,
   after: string,
   origin: string | null,
 ): boolean {
-  // Injected compute-mode blocks always follow `<runtime_info>` at the tail (or `<workspace_folders>`).
-  // An `origin` digest binds directly to the preceding prompt text; legacy blocks require no open fence.
-  if (before.length > 0 && !before.endsWith("\n") && !before.endsWith("\r")) {
-    return false;
-  }
+  // Injected compute-mode blocks appear at the tail (or before `<workspace_folders>`),
+  // either after `<runtime_info>` or standalone on follow-up turns when verified by `origin`.
   if (after.trim().length > 0 && !isTrailingWorkspaceFolders(after)) {
     return false;
   }
-  const runtimeInfoStart = findPrecedingRuntimeInfoStart(before);
-  if (runtimeInfoStart === -1) {
+  const hasLineBreakBefore = before.length === 0 || before.endsWith("\n") || before.endsWith("\r");
+  const runtimeInfoStart = hasLineBreakBefore ? findPrecedingRuntimeInfoStart(before) : -1;
+  if (origin !== null) {
+    if (
+      runtimeInfoStart !== -1 &&
+      matchesComputeModeOrigin(before.slice(0, runtimeInfoStart), origin)
+    ) {
+      return true;
+    }
+    return after.trim().length === 0 && matchesComputeModeOrigin(before, origin);
+  }
+  if (!hasLineBreakBefore || runtimeInfoStart === -1) {
     return false;
   }
-  const userPrefix = before.slice(0, runtimeInfoStart);
-  if (origin !== null) {
-    return origin === computeModeOriginToken(userPrefix);
-  }
-  return !hasUnclosedCodeFence(userPrefix);
+  return !hasUnclosedCodeFence(before.slice(0, runtimeInfoStart));
 }
 
 /**

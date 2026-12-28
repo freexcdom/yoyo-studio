@@ -54,6 +54,7 @@ let declare: <P, A, E, R>(
   handle: (params: P) => Effect.Effect<A, E, R>,
   remote: RemoteCheck<P> | undefined,
   forwarded?: Forwarded<P, A, E, R>,
+  before?: BeforeForwarding<P, E, R>,
 ) => Declaration<(params: P) => Effect.Effect<A, E, R>>;
 
 /**
@@ -65,6 +66,15 @@ type RemoteCheck<P> = (
   params: P,
 ) => Effect.Effect<unknown, OrchestratorMcpFailure, Effect.Services<typeof writingCaller>>;
 let remoteCheckOf: <Handler>(declaration: Declaration<Handler>) => RemoteCheck<never> | undefined;
+
+/** Extra check run here right before forwarding a call to a linked environment. */
+type BeforeForwarding<P, E, R> = (
+  params: P,
+  environmentId: EnvironmentId,
+) => Effect.Effect<void, E, R>;
+let beforeForwardingOf: <Handler>(
+  declaration: Declaration<Handler>,
+) => BeforeForwarding<never, unknown, unknown> | undefined;
 
 /** What a call answered in a linked environment does here before it returns. */
 type Forwarded<P, A, E, R> = (
@@ -93,28 +103,33 @@ export class Declaration<out Handler> {
   readonly #handle: Handler;
   readonly #remote: RemoteCheck<never> | undefined;
   readonly #forwarded: Forwarded<never, unknown, unknown, unknown> | undefined;
+  readonly #before: BeforeForwarding<never, unknown, unknown> | undefined;
   private constructor(
     token: typeof builtHere,
     handle: Handler,
     remote: RemoteCheck<never> | undefined,
     forwarded: Forwarded<never, unknown, unknown, unknown> | undefined,
+    before: BeforeForwarding<never, unknown, unknown> | undefined,
   ) {
     refuseOutsideConstruction(token);
     this.#handle = handle;
     this.#remote = remote;
     this.#forwarded = forwarded;
+    this.#before = before;
   }
   static {
-    declare = (handle, remote, forwarded) =>
+    declare = (handle, remote, forwarded, before) =>
       new Declaration(
         builtHere,
         handle,
         remote,
         forwarded as Forwarded<never, unknown, unknown, unknown> | undefined,
+        before as BeforeForwarding<never, unknown, unknown> | undefined,
       );
     checkedHandler = Struct.lambda<CheckedHandler>((declaration) => declaration.#handle);
     remoteCheckOf = (declaration) => declaration.#remote;
     forwardedOf = (declaration) => declaration.#forwarded;
+    beforeForwardingOf = (declaration) => declaration.#before;
   }
 }
 
@@ -321,7 +336,28 @@ export const afterForwarding = <P, A, E, R, E2, R2>(
     checkedHandler(declaration) as (params: P) => Effect.Effect<A, E | E2, R | R2>,
     remoteCheckOf(declaration) as RemoteCheck<P> | undefined,
     forwarded,
+    beforeForwardingOf(declaration) as BeforeForwarding<P, E | E2, R | R2> | undefined,
   );
+
+/**
+ * `declaration`, guarded locally by `before` right before a call is forwarded
+ * to a linked environment.
+ */
+export const beforeForwarding = <P, A, E, R, E2, R2>(
+  declaration: Declaration<(params: P) => Effect.Effect<A, E, R>>,
+  before: BeforeForwarding<P, E2, R2>,
+) => {
+  const existing = beforeForwardingOf(declaration) as BeforeForwarding<P, E, R> | undefined;
+  return declare(
+    checkedHandler(declaration) as (params: P) => Effect.Effect<A, E | E2, R | R2>,
+    remoteCheckOf(declaration) as RemoteCheck<P> | undefined,
+    forwardedOf(declaration) as Forwarded<P, A, E | E2, R | R2> | undefined,
+    existing === undefined
+      ? before
+      : (params, environmentId) =>
+          existing(params, environmentId).pipe(Effect.andThen(before(params, environmentId))),
+  );
+};
 
 const fullAccessRequired =
   "Changing projects or environment settings needs a live full-access/default calling thread or a full-access client.";
@@ -448,6 +484,9 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
     const forwarded = forwardedOf(declaration) as
       | Forwarded<object, unknown, Tool.Failure<Tools[keyof Tools]>, never>
       | undefined;
+    const before = beforeForwardingOf(declaration) as
+      | BeforeForwarding<object, Tool.Failure<Tools[keyof Tools]>, never>
+      | undefined;
     if (remote === undefined)
       return yield* Effect.die(
         `${name} takes a linked environment, but it acts as its calling thread, which is here.`,
@@ -463,6 +502,9 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
+        if (before !== undefined) {
+          yield* before(params, target);
+        }
         const result = yield* forwarding.value.call(scope, tool, target, {
           ...params,
           environmentId,
