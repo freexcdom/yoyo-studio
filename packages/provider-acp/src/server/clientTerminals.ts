@@ -11,6 +11,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import { markSyntheticTerminalPlaceholder } from "./runtimeModel.ts";
 import * as NodeBuffer from "node:buffer";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { gitForWindowsBash, SpawnExecutableResolution } from "@t3tools/shared/shell";
@@ -144,9 +145,11 @@ function acpTerminalCommand(input: {
   readonly environment: NodeJS.ProcessEnv;
   readonly forceKillAfter: Duration.Input;
 }) {
-  const options = {
+  const options: ChildProcess.CommandOptions = {
     cwd: input.request.cwd ?? input.defaultCwd,
     env: input.environment,
+    // ACP has no request to write or close stdin, so a pipe would leave readers waiting forever.
+    stdin: "ignore",
     forceKillAfter: input.forceKillAfter,
   };
   const isShellSource = input.shellCommands === true && (input.request.args?.length ?? 0) === 0;
@@ -466,13 +469,16 @@ export function resolveEmbeddedTerminalContent(
   const mapped = content.map((entry): EffectAcpSchema.ToolCallContent => {
     if (entry.type !== "terminal") return entry;
     const snapshot = readOutputSnapshot(notification.sessionId, entry.terminalId);
-    return {
+    const block: EffectAcpSchema.ToolCallContent = {
       type: "content",
       content: {
         type: "text",
         text: snapshot === undefined ? `[terminal ${entry.terminalId}]` : snapshot.output,
       },
     };
+    return snapshot === undefined || snapshot.output.length === 0
+      ? markSyntheticTerminalPlaceholder(block)
+      : block;
   });
   return { ...notification, update: { ...update, content: mapped } };
 }

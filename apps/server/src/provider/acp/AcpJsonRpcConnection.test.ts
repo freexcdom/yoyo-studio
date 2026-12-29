@@ -13,6 +13,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Result from "effect/Result";
 import * as Scheduler from "effect/Scheduler";
@@ -1716,6 +1717,154 @@ describe("AcpSessionRuntime", () => {
           "session/cancel",
           "session/prompt",
         ]);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  // A long history replays for longer than the load deadline; the deadline counts from the last valid update.
+  it.effect.each([
+    {
+      name: "keeps waiting for session/load while valid replay updates arrive",
+      mode: "valid" as const,
+      expectSuccess: true,
+    },
+    {
+      name: "fails session/load once replay goes quiet",
+      mode: "quiet" as const,
+      expectSuccess: false,
+    },
+    {
+      name: "does not let empty replay updates extend session/load indefinitely",
+      mode: "empty" as const,
+      expectSuccess: false,
+    },
+    {
+      name: "does not let foreign-session updates extend session/load indefinitely",
+      mode: "foreign" as const,
+      expectSuccess: false,
+    },
+  ])("$name", ({ mode, expectSuccess }) =>
+    Effect.gen(function* () {
+      const loadSent = yield* Deferred.make<void>();
+      const replayed = yield* Queue.unbounded<void>();
+      const runtime = yield* AcpSessionRuntime.make({
+        ...mockRuntimeOptions,
+        spawn: {
+          ...mockRuntimeOptions.spawn,
+          env: {
+            T3_ACP_LOAD_REPLY_DELAY_MS: "2000",
+            T3_ACP_LOAD_REPLAY_INTERVAL_MS: mode === "quiet" ? "0" : "20",
+            ...(mode === "empty" || mode === "foreign" ? { T3_ACP_LOAD_REPLAY_MODE: mode } : {}),
+          },
+        },
+        resumeSessionId: "mock-session-1",
+        requestLogger: (event) =>
+          event.method === "session/load" && event.status === "started"
+            ? Deferred.succeed(loadSent, undefined)
+            : Effect.void,
+        protocolLogging: {
+          logIncoming: true,
+          // One entry per decoded replay notification, however stdout was chunked.
+          logger: (event) =>
+            event.stage === "decoded" && Array.isArray(event.payload)
+              ? Queue.offerAll(
+                  replayed,
+                  event.payload
+                    .filter((message) => JSON.stringify(message).includes("mock-replay-"))
+                    .map(() => undefined),
+                ).pipe(Effect.asVoid)
+              : Effect.void,
+        },
+      });
+      const startup = yield* runtime.start().pipe(Effect.forkChild);
+      yield* Deferred.await(loadSent);
+      if (mode === "quiet") {
+        yield* TestClock.adjust("91 seconds");
+        const error = yield* Fiber.join(startup).pipe(Effect.flip);
+        expect(error._tag).toBe("AcpTransportError");
+      } else if (expectSuccess) {
+        // 180 s pass in steps far shorter than the deadline, each after a fresh valid replay update.
+        for (let step = 0; step < 9; step++) {
+          yield* Queue.take(replayed);
+          yield* TestClock.adjust("20 seconds");
+        }
+        assert.isTrue(Exit.isSuccess(yield* Fiber.await(startup)));
+      } else {
+        // Empty or foreign updates arrive every 20 s, yet the load still times out after 90 s.
+        for (let step = 0; step < 5; step++) {
+          yield* Queue.take(replayed);
+          yield* TestClock.adjust("20 seconds");
+        }
+        const error = yield* Fiber.join(startup).pipe(Effect.flip);
+        expect(error._tag).toBe("AcpTransportError");
+      }
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "preserves the last valid replay timestamp across provisional readiness when bounding a late session/load RPC",
+    () =>
+      Effect.gen(function* () {
+        const loadSent = yield* Deferred.make<void>();
+        const replayed = yield* Queue.unbounded<void>();
+        const loadFailed = yield* Deferred.make<string>();
+        const runtime = yield* AcpSessionRuntime.make({
+          ...mockRuntimeOptions,
+          spawn: {
+            ...mockRuntimeOptions.spawn,
+            env: {
+              T3_ACP_LOAD_REPLY_DELAY_MS: "60000",
+              T3_ACP_LOAD_REPLAY_INTERVAL_MS: "40",
+            },
+          },
+          resumeSessionId: "mock-session-1",
+          sessionLoadTimeout: "10 seconds",
+          sessionLoadReplayIdleGap: "1.5 seconds",
+          sessionLoadReplayIdleReadiness: true,
+          protocolLogging: {
+            logIncoming: true,
+            logger: (event) =>
+              event.stage === "decoded" && Array.isArray(event.payload)
+                ? Queue.offerAll(
+                    replayed,
+                    event.payload
+                      .filter((message) => JSON.stringify(message).includes("mock-replay-"))
+                      .map(() => undefined),
+                  ).pipe(Effect.asVoid)
+                : Effect.void,
+          },
+          requestLogger: (event) => {
+            if (event.method === "session/load" && event.status === "started") {
+              return Deferred.succeed(loadSent, undefined).pipe(Effect.asVoid);
+            }
+            if (event.method === "session/load" && event.status === "failed") {
+              return Deferred.succeed(loadFailed, String(event.cause ?? "")).pipe(Effect.asVoid);
+            }
+            return Effect.void;
+          },
+        });
+        const startup = yield* runtime.start().pipe(Effect.forkChild);
+        yield* Deferred.await(loadSent);
+        // Step replay updates up to t=8s (below the 10s timeout and 1.5s idle gap per step).
+        for (let step = 0; step < 8; step++) {
+          yield* TestClock.adjust("1 second");
+          yield* Queue.take(replayed);
+        }
+        // Provisional readiness clears sessionLoadGateRef at t=9.6s while waitUntilLoadIdle is
+        // still sleeping for the original t=10s deadline.
+        yield* TestClock.adjust("1.6 seconds");
+        const started = yield* Fiber.join(startup);
+        expect(started.sessionSetupResult._meta).toMatchObject({
+          t3SessionLoadReady: "replay_idle",
+        });
+
+        // At t=11.6s (past t=0 + 10s, before t=8s + 10s = 18s), the late RPC must still be alive.
+        yield* TestClock.adjust("2 seconds");
+        assert.isFalse(yield* Deferred.isDone(loadFailed));
+
+        // Past t=8s + 10s = 18s (t=18.6s), the late RPC times out cleanly.
+        yield* TestClock.adjust("7 seconds");
+        const loggedError = yield* Deferred.await(loadFailed);
+        expect(loggedError).toContain("session/load");
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });

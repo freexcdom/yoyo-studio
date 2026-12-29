@@ -354,19 +354,44 @@ export function acpContentBlockDisplayText(
   }
 }
 
+const ACP_SYNTHETIC_TERMINAL_PLACEHOLDER = Symbol.for("t3.acp.syntheticTerminalPlaceholder");
+
+export function markSyntheticTerminalPlaceholder<T extends object>(block: T): T {
+  Object.defineProperty(block, ACP_SYNTHETIC_TERMINAL_PLACEHOLDER, {
+    value: true,
+    enumerable: false,
+    configurable: true,
+  });
+  return block;
+}
+
+export function isSyntheticTerminalPlaceholder(entry: unknown): boolean {
+  return (
+    typeof entry === "object" &&
+    entry !== null &&
+    (entry as { readonly [ACP_SYNTHETIC_TERMINAL_PLACEHOLDER]?: boolean })[
+      ACP_SYNTHETIC_TERMINAL_PLACEHOLDER
+    ] === true
+  );
+}
+
 function sanitizeAcpToolCallContent(
   content: ReadonlyArray<EffectAcpSchema.ToolCallContent>,
 ): ReadonlyArray<EffectAcpSchema.ToolCallContent> {
   return content.map((entry) => {
     switch (entry.type) {
-      case "content":
-        return {
+      case "content": {
+        const sanitized: EffectAcpSchema.ToolCallContent = {
           type: "content",
           content: {
             type: "text",
             text: acpContentBlockDisplayText(entry.content) ?? "",
           },
         };
+        return isSyntheticTerminalPlaceholder(entry)
+          ? markSyntheticTerminalPlaceholder(sanitized)
+          : sanitized;
+      }
       case "diff":
         if ("changes" in entry) {
           return {
@@ -512,7 +537,7 @@ function normalizePlanStepStatus(
   }
 }
 
-function normalizeToolCallStatus(
+export function normalizeToolCallStatus(
   raw: unknown,
   fallback?: "pending" | "inProgress" | "completed" | "failed",
 ): "pending" | "inProgress" | "completed" | "failed" | undefined {
@@ -956,6 +981,11 @@ function parseTypedToolCallState(
   );
 }
 
+function isTerminalLinkOrEmptySnapshotBlock(entry: unknown): boolean {
+  if (!isRecord(entry)) return false;
+  return entry.type === "terminal" || isSyntheticTerminalPlaceholder(entry);
+}
+
 export function mergeToolCallState(
   previous: AcpToolCallState | undefined,
   next: AcpToolCallState,
@@ -966,7 +996,28 @@ export function mergeToolCallState(
   const status = next.data.status === null ? next.status : (next.status ?? previous?.status);
   const command = next.command ?? previous?.command;
   const detail = next.detail ?? previous?.detail;
-  const data = mergeToolActivityData(previous?.data, next.data) ?? next.data;
+  const previousContent = previous?.data.content;
+  const nextContent = next.data.content;
+  const nextIsTerminalLinksOnly =
+    Array.isArray(nextContent) &&
+    nextContent.length > 0 &&
+    nextContent.every(isTerminalLinkOrEmptySnapshotBlock);
+  const previousHasNonTerminalContent =
+    Array.isArray(previousContent) &&
+    previousContent.some((entry) => !isTerminalLinkOrEmptySnapshotBlock(entry));
+  const mergedRaw = mergeToolActivityData(previous?.data, next.data) ?? next.data;
+  // Terminal-link-only blocks (including empty/placeholder client-terminal snapshots) carry no
+  // output of their own; preserve existing text/diff content when a later update resends them.
+  const data =
+    nextIsTerminalLinksOnly && previousHasNonTerminalContent
+      ? {
+          ...mergedRaw,
+          content: [
+            ...previousContent.filter((entry) => !isTerminalLinkOrEmptySnapshotBlock(entry)),
+            ...nextContent,
+          ],
+        }
+      : mergedRaw;
   return {
     toolCallId: next.toolCallId,
     ...(kind ? { kind } : {}),
@@ -976,6 +1027,43 @@ export function mergeToolCallState(
     ...(detail ? { detail } : {}),
     data,
   };
+}
+
+export function clampDetachedOutlivingToolStatus(
+  terminalStatus: "completed" | "failed" | null,
+  previous: AcpToolCallState | undefined,
+  next: AcpToolCallState,
+): AcpToolCallState {
+  // Strip synthetic data.status so mergeToolCallState neither clears status via null nor
+  // persists a stale clamped status string after a later normal terminal update.
+  const omitDataStatus = (data: AcpToolCallState["data"]): AcpToolCallState["data"] => {
+    if (!("status" in data)) return data;
+    const { status: _status, ...rest } = data;
+    return rest;
+  };
+  const preserve = (status: "inProgress" | "completed" | "failed"): AcpToolCallState => ({
+    ...next,
+    status,
+    data: omitDataStatus(next.data),
+  });
+  // Detached command status is strictly monotonic: once running it cannot clear to null or
+  // revert to pending, and once terminal (completed/failed) its status is immutable.
+  if (terminalStatus !== null) {
+    return next.status === terminalStatus && !("status" in next.data)
+      ? next
+      : preserve(terminalStatus);
+  }
+  if (next.status === undefined || next.data.status === null) {
+    const activeStatus =
+      previous?.status === "completed" || previous?.status === "failed"
+        ? previous.status
+        : "inProgress";
+    return preserve(activeStatus);
+  }
+  if (next.status === "pending") {
+    return preserve("inProgress");
+  }
+  return "status" in next.data ? { ...next, data: omitDataStatus(next.data) } : next;
 }
 
 // Bounded terminal tails still shift on each redraw; coalesce those updates.
@@ -1032,9 +1120,11 @@ function toolCallContentTexts(state: AcpToolCallState): string {
   const content = state.data.content;
   if (!Array.isArray(content)) return "";
   return content
-    .map((entry) =>
-      isRecord(entry) ? (toolCallContentText(entry as EffectAcpSchema.ToolCallContent) ?? "") : "",
-    )
+    .flatMap((entry) => {
+      if (!isRecord(entry)) return [];
+      const text = toolCallContentText(entry as EffectAcpSchema.ToolCallContent);
+      return text !== undefined && text.length > 0 ? [text] : [];
+    })
     .join("\u0000");
 }
 
@@ -1258,6 +1348,11 @@ export function embeddedTerminalIdsFromSessionUpdate(
   notification: EffectAcpSchema.SessionNotification,
 ): { readonly toolCallId: string; readonly terminalIds: ReadonlyArray<string> } | undefined {
   const update = notification.update;
+  if (update.sessionUpdate === "tool_call_content_chunk") {
+    return update.content.type === "terminal"
+      ? { toolCallId: update.toolCallId, terminalIds: [update.content.terminalId] }
+      : undefined;
+  }
   if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
     return undefined;
   }
@@ -1331,16 +1426,23 @@ export function sessionUpdateCountsAsLoadReplayActivity(
   if (gatedSessionId !== undefined && params.sessionId !== gatedSessionId) {
     return false;
   }
-  if (sessionUpdateIsReplay(params)) return true;
   const update = params.update;
   switch (update.sessionUpdate) {
     case "agent_message_chunk":
     case "agent_thought_chunk":
+    case "user_message_chunk":
+    case "compaction_summary_chunk":
       return (acpContentBlockDisplayText(update.content)?.length ?? 0) > 0;
     case "agent_message":
     case "agent_thought":
+    case "user_message":
       return (update.content ?? []).some(
         (content) => (acpContentBlockDisplayText(content)?.length ?? 0) > 0,
+      );
+    case "session_info_update":
+      return (
+        (typeof update.title === "string" && update.title.trim().length > 0) ||
+        (typeof update.updatedAt === "string" && update.updatedAt.trim().length > 0)
       );
     case "tool_call":
     case "tool_call_update":
@@ -1350,13 +1452,11 @@ export function sessionUpdateCountsAsLoadReplayActivity(
     case "available_commands_update":
     case "current_mode_update":
     case "config_option_update":
-    case "session_info_update":
     case "usage_update":
     case "compaction_update":
-    case "compaction_summary_chunk":
       return true;
     default:
-      return false;
+      return sessionUpdateIsReplay(params);
   }
 }
 
@@ -1364,6 +1464,8 @@ export interface SessionLoadGate {
   readonly active: boolean;
   readonly sessionId: string;
   readonly lastActivityAtMillis: number | undefined;
+  // Monotonic time of the loading session's last update; the load times out when none follows in time.
+  readonly lastUpdateAtNanos: bigint;
   readonly idleGap: Duration.Duration;
   readonly initializeResult: EffectAcpSchema.InitializeResponse;
   readonly candidateConfigOptions?: ReadonlyArray<EffectAcpSchema.SessionConfigOption>;

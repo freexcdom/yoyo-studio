@@ -2091,14 +2091,43 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           }
         }
         yield* cancelPendingPrompts(completedAt);
-        // Stop clears Pi's queue, so an unread steer was dropped; otherwise Pi read it before settling.
+        const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
+        const unackedSteers: Array<MessageId> = [];
+        for (const pending of pendingPromptResponses) {
+          if (
+            pending.providerTurnId === turn.providerTurn.id &&
+            pending.kind === "steer" &&
+            pending.messageId !== undefined
+          ) {
+            unackedSteers.push(pending.messageId);
+          }
+        }
+        for (let i = heldPrompts.length - 1; i >= 0; i -= 1) {
+          const held = heldPrompts[i];
+          if (held !== undefined && held.providerTurnId === turn.providerTurn.id) {
+            heldPrompts.splice(i, 1);
+            if (held.kind === "steer" && held.messageId !== undefined) {
+              unackedSteers.unshift(held.messageId);
+            }
+          }
+        }
+        if (interrupted) {
+          for (const messageId of unackedSteers) {
+            yield* emitSteerStatus(turn, messageId, "cancelled");
+          }
+        }
+        // Stop clears Pi's queue; a failed or crashed turn never confirmed queued steers either,
+        // so only a clean completion marks them read (failures leave them pending for recovery).
         for (const messageId of turn.unreadSteers.splice(0)) {
-          yield* emitSteerStatus(turn, messageId, interrupted ? "cancelled" : "completed");
+          if (interrupted) {
+            yield* emitSteerStatus(turn, messageId, "cancelled");
+          } else if (failure === null) {
+            yield* emitSteerStatus(turn, messageId, "completed");
+          }
         }
         const treeRefs =
           turn.stopTreeRefs !== undefined ? turn.stopTreeRefs : yield* captureTurnTreeRefs();
         const tokenUsage = readUsage ? yield* readTokenUsage(turn, completedAt) : undefined;
-        const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
         yield* emit({
           type: "provider_turn.updated",
           driver: PI_PROVIDER,
@@ -2680,13 +2709,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 (pending) => pending.providerTurnId === responseTurn.providerTurn.id,
               );
             if (event["success"] === true) {
-              if (
-                pendingPrompt?.messageId !== undefined &&
-                responseTurn !== null &&
-                recordString(recordField(event, "data"), "disposition") === "queued"
-              ) {
-                responseTurn.unreadSteers.push(pendingPrompt.messageId);
-                yield* emitSteerStatus(responseTurn, pendingPrompt.messageId, "pending");
+              if (pendingPrompt?.messageId !== undefined && responseTurn !== null) {
+                const queued = recordString(recordField(event, "data"), "disposition") === "queued";
+                if (queued) {
+                  responseTurn.unreadSteers.push(pendingPrompt.messageId);
+                } else {
+                  yield* emitSteerStatus(responseTurn, pendingPrompt.messageId, "completed");
+                }
               }
               // Consumed input may emit no agent_settled; probe idle behind preceding native events.
               if (
@@ -2709,6 +2738,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               yield* Effect.logWarning("Pi rejected a steer message.", {
                 errorLength: recordString(event, "error")?.length,
               });
+              if (pendingPrompt?.messageId !== undefined && responseTurn !== null) {
+                yield* emitSteerStatus(responseTurn, pendingPrompt.messageId, "cancelled");
+              }
               if (consumedInputIsIdleCandidate && responseTurn !== null)
                 yield* scheduleSettleProbe(responseTurn, responseTurn.settleWhenIdle);
               return;
@@ -3647,6 +3679,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                       ...(payload.images.length === 0 ? {} : { images: payload.images }),
                     },
                   });
+                  // Mark pending immediately after send so a transport drop before Pi's prompt ACK
+                  // never leaves an unconfirmed steer silently completed.
+                  yield* emitSteerStatus(turn, steerInput.message.messageId, "pending");
                 }
                 turn.settleProbeGeneration += 1;
               }),

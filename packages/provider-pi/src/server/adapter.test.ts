@@ -4,6 +4,7 @@ import {
   CheckpointId,
   ChatAttachmentId,
   EnvironmentId,
+  MessageId,
   NodeId,
   ProviderInstanceId,
   ProviderSessionId,
@@ -590,7 +591,7 @@ const openRuntime = Effect.fnUntraced(function* (
         if (predicate(event)) return event;
       }
     });
-  return { runtime, takeEvent };
+  return { runtime, events: emitted, takeEvent };
 });
 
 const makeAppThread = Effect.fnUntraced(function* (model: string, threadId = THREAD_ID) {
@@ -7079,18 +7080,23 @@ describe("PiAdapterV2", () => {
         (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
       );
 
+      const steerMessageId = "message:thread-pi-test:steer-during-compaction" as never;
       yield* runtime.steerTurn({
         threadId: THREAD_ID,
         runId: RunId.make("run:thread-pi-test:1"),
         providerThread,
         providerTurnId: providerTurnId!,
         message: {
-          messageId: "message:thread-pi-test:steer-during-compaction" as never,
+          messageId: steerMessageId,
           text: "Steer during compaction",
           attachments: [],
           createdBy: "user",
           creationSource: "web",
         },
+      });
+      assert.deepInclude(yield* takeEvent((event) => event.type === "steer.updated"), {
+        messageId: steerMessageId,
+        status: "pending",
       });
       fake.setCompacting(false);
       const compactionEnded = fake.allRequests().length;
@@ -7103,6 +7109,10 @@ describe("PiAdapterV2", () => {
       });
       const delivered = yield* fake.takeRequest("prompt");
       assert.equal(delivered["message"], "Steer during compaction");
+      assert.deepInclude(
+        yield* takeEvent((event) => event.type === "steer.updated" && event.status !== "pending"),
+        { messageId: steerMessageId, status: "completed" },
+      );
       yield* fake.emit({ type: "agent_start" });
       fake.queueState({ isStreaming: false, isCompacting: false, pendingMessageCount: 0 });
       yield* fake.emit({ type: "agent_settled" });
@@ -7199,6 +7209,106 @@ describe("PiAdapterV2", () => {
       yield* fake.closeStdout;
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "interrupted");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  // regression: #66786 Pi unexpected exit (both before and after queued ACK) must leave unread
+  // steers pending for recovery, while Stop marks them cancelled.
+  it.effect.each([
+    { stage: "after_queued_ack", mode: "unexpected_exit" },
+    { stage: "after_queued_ack", mode: "stop" },
+    { stage: "before_ack", mode: "unexpected_exit" },
+    { stage: "before_ack", mode: "stop" },
+  ] as const)("handles unread steer status on Pi exit ($stage, $mode)", ({ stage, mode }) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      fake.setStreaming(false);
+      const { runtime, events, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      const running = yield* takeEvent(
+        (event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+      );
+      if (running.type !== "provider_turn.updated") {
+        return assert.fail("expected running provider turn");
+      }
+      fake.setStreaming(true);
+      yield* fake.emit({ type: "agent_start" });
+      if (stage === "before_ack") {
+        fake.deferNextLifecycle("prompt");
+      }
+      const steerMessageId = MessageId.make(`message:pi-unread-steer:${stage}:${mode}`);
+      yield* runtime.steerTurn({
+        threadId: THREAD_ID,
+        runId: RunId.make("run:thread-pi-test:1"),
+        providerThread,
+        providerTurnId: running.providerTurn.id,
+        message: {
+          messageId: steerMessageId,
+          text: "Delegated task finished while pi was busy",
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+        },
+      });
+      yield* fake.takeRequest("prompt");
+      const queuedEvent = yield* takeEvent(
+        (event) =>
+          event.type === "steer.updated" &&
+          event.messageId === steerMessageId &&
+          event.status === "pending",
+      );
+      assert.equal(queuedEvent.type, "steer.updated");
+      if (stage === "after_queued_ack") {
+        // FIFO barrier ensuring the mock's queued prompt response was processed before EOF.
+        yield* fake.emit({
+          type: "extension_ui_request",
+          method: "notify",
+          message: "ack-barrier",
+        });
+        yield* takeEvent(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+        );
+      }
+
+      if (mode === "stop") {
+        yield* runtime.interruptTurn({
+          providerThread,
+          providerTurnId: running.providerTurn.id,
+        });
+        yield* fake.takeRequest("abort");
+      }
+      yield* fake.closeStdout;
+
+      const observed: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+      while (true) {
+        const next = yield* Queue.take(events);
+        observed.push(next);
+        if (next.type === "turn.terminal") break;
+      }
+      const terminal = observed.at(-1);
+      assert.equal(
+        terminal?.type === "turn.terminal" ? terminal.status : undefined,
+        mode === "stop" ? "interrupted" : "failed",
+      );
+      const steerStatuses = observed
+        .filter((event) => event.type === "steer.updated" && event.messageId === steerMessageId)
+        .map((event) => (event.type === "steer.updated" ? event.status : undefined));
+      if (mode === "unexpected_exit") {
+        assert.deepEqual(
+          steerStatuses,
+          [],
+          "unexpected pi exit must leave unread steers pending for recovery",
+        );
+      } else {
+        assert.deepEqual(steerStatuses, ["cancelled"]);
+      }
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

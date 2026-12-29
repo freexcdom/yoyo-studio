@@ -2134,6 +2134,53 @@ layer("ProviderEventIngestorV2", (it) => {
       assert.deepInclude(yield* projected, { status: "pending", completedAt: null });
       yield* steerUpdated("completed");
       assert.equal((yield* projected)?.status, "completed");
+
+      const delegatedMessageId = MessageId.make("message:steer-updated:delegated");
+      const delegatedItem: OrchestrationV2TurnItem = {
+        id: idAllocator.derive.userTurnItem({ messageId: delegatedMessageId }),
+        threadId: threadEvent.threadId,
+        runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 3,
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "notification",
+        source: { kind: "delegated_task", taskIds: [NodeId.make("node:delegated:1")] },
+        outcome: "completed",
+        summary: "Delegated task completed",
+        detail: "Result body",
+      };
+      const projectedDelegated = projectionStore.getTurnItem({
+        threadId: threadEvent.threadId,
+        itemId: delegatedItem.id,
+      });
+      yield* ingest({ type: "turn_item.updated", driver: CODEX_DRIVER, turnItem: delegatedItem });
+      yield* ingest({
+        type: "steer.updated",
+        driver: CODEX_DRIVER,
+        threadId: threadEvent.threadId,
+        runId,
+        messageId: delegatedMessageId,
+        status: "cancelled",
+      });
+      // A delegated result dropped unread by the provider must remain pending so recovery reopens it.
+      assert.deepInclude(yield* projectedDelegated, { status: "pending", completedAt: null });
+      yield* ingest({
+        type: "steer.updated",
+        driver: CODEX_DRIVER,
+        threadId: threadEvent.threadId,
+        runId,
+        messageId: delegatedMessageId,
+        status: "completed",
+      });
+      assert.equal((yield* projectedDelegated)?.status, "completed");
     }),
   );
 

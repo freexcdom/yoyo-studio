@@ -1315,6 +1315,9 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const activePromptRef = yield* Ref.make<Option.Option<AcpActivePrompt>>(Option.none());
   const assistantUpdatesOpenRef = yield* Ref.make(true);
   const sessionLoadGateRef = yield* Ref.make<Option.Option<SessionLoadGate>>(Option.none());
+  // Tracks the active load's last valid replay timestamp so provisional readiness clearing
+  // sessionLoadGateRef cannot lose updates that occurred while waitUntilLoadIdle was sleeping.
+  const activeLoadLastUpdateRef = yield* Ref.make<Ref.Ref<bigint> | null>(null);
   // When replay idle makes a loaded session usable first, the agent's real
   // session/load response is still pending; it is adopted once it arrives.
   const lateSessionLoadRef = yield* Ref.make<
@@ -1810,13 +1813,22 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           loadingThisSession &&
           sessionUpdateCountsAsLoadReplayActivity(notification, gate.value.sessionId)
         ) {
+          const lastUpdateAtNanos = yield* Clock.monotonicTimeNanos;
           const lastActivityAtMillis = yield* Clock.currentTimeMillis;
-          yield* Ref.set(
-            sessionLoadGateRef,
-            Option.some({
-              ...gate.value,
-              lastActivityAtMillis,
-            }),
+          const activeLastUpdate = yield* Ref.get(activeLoadLastUpdateRef);
+          if (activeLastUpdate !== null) {
+            yield* Ref.set(activeLastUpdate, lastUpdateAtNanos);
+          }
+          yield* Ref.update(sessionLoadGateRef, (current) =>
+            Option.isSome(current) &&
+            current.value.active &&
+            current.value.sessionId === notification.sessionId
+              ? Option.some({
+                  ...current.value,
+                  lastUpdateAtNanos,
+                  lastActivityAtMillis,
+                })
+              : current,
           );
         }
         if (sessionUpdateIsReplay(notification)) {
@@ -2150,12 +2162,16 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           options.sessionLoadReplayIdleGap ?? defaultSessionLoadReplayIdleGap,
         );
 
+        const startedAtNanos = yield* Clock.monotonicTimeNanos;
+        const lastValidUpdateAtNanosRef = yield* Ref.make(startedAtNanos);
+        yield* Ref.set(activeLoadLastUpdateRef, lastValidUpdateAtNanosRef);
         yield* Ref.set(
           sessionLoadGateRef,
           Option.some({
             active: true,
             sessionId: loadPayload.sessionId,
             lastActivityAtMillis: undefined,
+            lastUpdateAtNanos: startedAtNanos,
             idleGap: sessionLoadReplayIdleGap,
             initializeResult,
           }),
@@ -2169,11 +2185,26 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             status: "started",
           });
 
-          // Forked so a replay-idle win leaves the request running; the timeout
+          // A long history can take longer than the deadline to replay, so the deadline counts from
+          // the last valid replay update, not from the request. After provisional readiness clears
+          // the gate, lastValidUpdateAtNanosRef preserves the last valid update so the late RPC
+          // response still gets a full sessionLoadTimeout from that update.
+          const waitUntilLoadIdle = Effect.gen(function* () {
+            while (true) {
+              const lastUpdateAtNanos = yield* Ref.get(lastValidUpdateAtNanosRef);
+              const idleUntil = lastUpdateAtNanos + Duration.toNanosUnsafe(sessionLoadTimeout);
+              const now = yield* Clock.monotonicTimeNanos;
+              if (now >= idleUntil) return;
+              yield* Effect.sleep(Duration.nanos(idleUntil - now));
+            }
+          });
+
+          // Forked so a replay-idle win leaves the request running; waitUntilLoadIdle
           // still bounds it and the runtime scope cancels it on shutdown.
-          const responseFiber = yield* acp.agent
-            .loadSession(loadPayload)
-            .pipe(Effect.timeoutOption(sessionLoadTimeout), Effect.forkIn(runtimeScope));
+          const responseFiber = yield* Effect.raceFirst(
+            acp.agent.loadSession(loadPayload).pipe(Effect.asSome),
+            waitUntilLoadIdle.pipe(Effect.as(Option.none<EffectAcpSchema.LoadSessionResponse>())),
+          ).pipe(Effect.forkIn(runtimeScope));
           const awaitResponse = Fiber.join(responseFiber).pipe(
             Effect.map(Option.map((response) => ({ response, provisional: false }))),
           );
@@ -2192,10 +2223,9 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                 })
               : awaitResponse;
           const loaded = yield* loadOrReplayIdle.pipe(
-            Effect.timeoutOption(sessionLoadTimeout),
             Effect.flatMap((result) =>
               Effect.fromOption(
-                Option.flatten(result),
+                result,
                 () =>
                   new EffectAcpErrors.AcpTransportError({
                     operation: "call-rpc",
@@ -2243,7 +2273,17 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             );
           }
           return response;
-        }).pipe(Effect.ensuring(Ref.set(sessionLoadGateRef, Option.none())));
+        }).pipe(
+          Effect.ensuring(
+            Ref.set(sessionLoadGateRef, Option.none()).pipe(
+              Effect.andThen(
+                Ref.update(activeLoadLastUpdateRef, (current) =>
+                  current === lastValidUpdateAtNanosRef ? null : current,
+                ),
+              ),
+            ),
+          ),
+        );
       }),
     );
 

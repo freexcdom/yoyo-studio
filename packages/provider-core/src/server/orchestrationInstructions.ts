@@ -135,7 +135,7 @@ export function t3AcpPromptWithInstructions(input: {
         ]
       : []),
   ];
-  return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
+  return `<user_request>\n${input.prompt}\n</user_request>\n\n<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>`;
 }
 
 const orchestrationInstructions = (hasDeviceTools: boolean) =>

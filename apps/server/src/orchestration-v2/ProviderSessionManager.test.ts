@@ -2361,6 +2361,236 @@ it.effect.each([
     }),
 );
 
+it.effect(
+  "ProviderSessionManagerV2 pins a non-native-resume session while an attached thread awaits a delegated task wake and respects maxIdlePinMs",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const capabilities = {
+        ...CodexCapabilities,
+        turns: { ...CodexCapabilities.turns, supportsNativeResume: false },
+      };
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-non-native-resume-delegated-pin");
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const rootNodeId = idAllocator.derive.rootNode({ runId });
+        const taskNodeId = idAllocator.derive.nodeFromProviderItem({
+          driver: CODEX_DRIVER,
+          nativeItemId: "delegated-task-pin-1",
+        });
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const subagentBase = {
+          id: taskNodeId,
+          threadId,
+          runId,
+          parentNodeId: rootNodeId,
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver: CODEX_DRIVER,
+          providerInstanceId: modelSelection.instanceId,
+          providerThreadId: null,
+          childThreadId: ThreadId.make("thread-delegated-child"),
+          nativeTaskRef: null,
+          title: "Long review task",
+          prompt: "Review diff",
+          model: "gpt-6.3-astra",
+          result: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        };
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, now }),
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "run.updated",
+              threadId,
+              runId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: 1,
+                status: "completed",
+                providerInstanceId: modelSelection.instanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: MessageId.make("message-delegated-parent"),
+                rootNodeId,
+                activeAttemptId: null,
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+                delegatedCompletion: { disposition: "open", nextGeneration: 1, delivery: null },
+              },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "subagent.updated",
+              threadId,
+              runId,
+              nodeId: taskNodeId,
+              occurredAt: now,
+              payload: { ...subagentBase, status: "running" },
+            },
+          ],
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+
+        // Still alive past the 30-minute idle timeout while the delegated task is running.
+        yield* TestClock.adjust("30 minutes");
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+
+        // Still alive while completed but awaiting completion wake delivery.
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "subagent.updated",
+              threadId,
+              runId,
+              nodeId: taskNodeId,
+              occurredAt: now,
+              payload: {
+                ...subagentBase,
+                status: "completed",
+                completedAt: now,
+                completionDelivery: { state: "pending", observedByRunId: null },
+              },
+            },
+          ],
+        });
+        yield* TestClock.adjust("30 minutes");
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+
+        // Releases on the next idle window once the delegated task has been delivered.
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "subagent.updated",
+              threadId,
+              runId,
+              nodeId: taskNodeId,
+              occurredAt: now,
+              payload: {
+                ...subagentBase,
+                status: "completed",
+                completedAt: now,
+                completionDelivery: { state: "delivered", observedByRunId: null },
+              },
+            },
+          ],
+        });
+        yield* TestClock.adjust("30 minutes");
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+      }).pipe(Effect.provide(layerTest({ state, capabilities, maxIdlePinMs: 3 * 60 * 60_000 })));
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 still releases a delegated-task pinned non-native-resume session once maxIdlePinMs expires",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const capabilities = {
+        ...CodexCapabilities,
+        turns: { ...CodexCapabilities.turns, supportsNativeResume: false },
+      };
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-non-native-resume-delegated-cap");
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const rootNodeId = idAllocator.derive.rootNode({ runId });
+        const taskNodeId = idAllocator.derive.nodeFromProviderItem({
+          driver: CODEX_DRIVER,
+          nativeItemId: "delegated-task-cap-1",
+        });
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, now }),
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "run.updated",
+              threadId,
+              runId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: 1,
+                status: "completed",
+                providerInstanceId: modelSelection.instanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: MessageId.make("message-delegated-parent-cap"),
+                rootNodeId,
+                activeAttemptId: null,
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+                delegatedCompletion: { disposition: "open", nextGeneration: 1, delivery: null },
+              },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "subagent.updated",
+              threadId,
+              runId,
+              nodeId: taskNodeId,
+              occurredAt: now,
+              payload: {
+                id: taskNodeId,
+                threadId,
+                runId,
+                parentNodeId: rootNodeId,
+                origin: "app_owned",
+                createdBy: "agent",
+                driver: CODEX_DRIVER,
+                providerInstanceId: modelSelection.instanceId,
+                providerThreadId: null,
+                childThreadId: ThreadId.make("thread-delegated-child-cap"),
+                nativeTaskRef: null,
+                title: "Stuck task",
+                prompt: "Review diff",
+                model: "gpt-6.3-astra",
+                status: "running",
+                result: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        yield* TestClock.adjust("30 minutes");
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        yield* TestClock.adjust("30 minutes");
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+      }).pipe(Effect.provide(layerTest({ state, capabilities, maxIdlePinMs: 30 * 60_000 })));
+    }),
+);
+
 const idleReleaseAroundRun = (start: "compactThread" | "resumeTurn") =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);

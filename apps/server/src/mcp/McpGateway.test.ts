@@ -210,12 +210,18 @@ const mockUpstream = Effect.acquireRelease(
 
 const threadA = ThreadId.make("thread-a");
 const threadB = ThreadId.make("thread-b");
+const threadAntigravity = ThreadId.make("thread-antigravity");
 const claude = ProviderInstanceId.make("claudeAgent");
+const antigravity = ProviderInstanceId.make("antigravity");
 
-const scopeOf = (threadId: ThreadId, providerSessionId: string): McpThreadInvocationScope => ({
+const scopeOf = (
+  threadId: ThreadId,
+  providerSessionId: string,
+  providerInstanceId = claude,
+): McpThreadInvocationScope => ({
   environmentId: EnvironmentId.make("environment:gateway-test"),
   requestNamespace: providerSessionId,
-  thread: { threadId, providerSessionId, providerInstanceId: claude },
+  thread: { threadId, providerSessionId, providerInstanceId },
   client: undefined,
   capabilities: new Set(),
   issuedAt: 0,
@@ -225,6 +231,7 @@ const scopeOf = (threadId: ThreadId, providerSessionId: string): McpThreadInvoca
 const sessions = new Map<string, McpThreadInvocationScope>([
   ["session-a", scopeOf(threadA, "credential-a")],
   ["session-b", scopeOf(threadB, "credential-b")],
+  ["session-antigravity", scopeOf(threadAntigravity, "credential-antigravity", antigravity)],
   // Still resolves, but thread A has since been given credential-a.
   ["session-a-old", scopeOf(threadA, "credential-a-old")],
 ]);
@@ -244,7 +251,7 @@ const registry = Layer.succeed(
 const projections = Layer.mock(ProjectionStore.ProjectionStoreV2)({
   getThreadShell: (threadId) =>
     Effect.succeed(
-      threadId === threadA || threadId === threadB
+      threadId === threadA || threadId === threadB || threadId === threadAntigravity
         ? ({ projectId: null, toolOverrides: undefined } as never)
         : null,
     ),
@@ -616,6 +623,54 @@ it.live("refuses every request it can't tie to the routed session and current se
       413,
     );
     assert.deepStrictEqual(upstream.hits, []);
+  }).pipe(Effect.scoped),
+);
+
+it.live("unwraps the literal quotes Antigravity puts around argument keys", () =>
+  Effect.gen(function* () {
+    const { gateway, route, services, upstream, servers } = yield* setup;
+    yield* route();
+    yield* gateway.route({
+      enabled: true,
+      providerInstanceId: antigravity,
+      threadId: threadAntigravity,
+      credentialId: "credential-antigravity",
+      endpoint: "http://127.0.0.1:3773/mcp",
+      authorizationHeader: "Bearer session-antigravity",
+      tools: agentTools(servers, []),
+    });
+    const { handler } = yield* handlerFor(services, { enabled: true, servers });
+    // Arguments as agy 1.6.4 sends them: declared properties are clean, free-form keys are not.
+    const called = yield* call(handler, "/mcp/up/logs", {
+      bearer: "session-antigravity",
+      body: rpc("tools/call", 2, {
+        name: "record_metrics",
+        arguments: {
+          data: { '"floorplancad-2"': { '"mAP50-95"': 3.5181, '"mAP50@0.25"': 3.7356 } },
+        },
+      }),
+    });
+    assert.strictEqual(called.status, 200);
+    assert.deepStrictEqual(JSON.parse(upstream.hits[0]!.body).params.arguments, {
+      data: { "floorplancad-2": { "mAP50-95": 3.5181, "mAP50@0.25": 3.7356 } },
+    });
+
+    // A key that really has quotes arrives wrapped once more; keys that would collide, string
+    // values and large numbers stay as sent.
+    const send = (bearer: string, data: string) =>
+      call(handler, "/mcp/up/logs", {
+        bearer,
+        body: `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"record_metrics","arguments":{"data":${data}}}}`,
+      });
+    const quoted = String.raw`[{"\"\\\"q\\\"\"":12345678901234567890},{"a":1,"\"a\"":"\"v\""}]`;
+    yield* send("session-antigravity", quoted);
+    assert.include(
+      upstream.hits[1]!.body,
+      String.raw`[{"\"q\"":12345678901234567890},{"a":1,"\"a\"":"\"v\""}]`,
+    );
+    // Other agents' keys are their own.
+    yield* send("session-a", quoted);
+    assert.include(upstream.hits[2]!.body, quoted);
   }).pipe(Effect.scoped),
 );
 

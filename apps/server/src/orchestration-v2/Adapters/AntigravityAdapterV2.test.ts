@@ -1028,6 +1028,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   options?: {
     readonly profileDirectory?: string;
     readonly initialToolCalls?: ReadonlyArray<EffectAcpSchema.SessionUpdate>;
+    readonly beforeFirstPromptEnds?: Effect.Effect<void>;
   },
 ) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -1134,6 +1135,9 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
               });
               yield* send(usage);
               if (steering?.holdsFirstPrompt === true) yield* Deferred.await(steered);
+              if (options?.beforeFirstPromptEnds !== undefined) {
+                yield* options.beforeFirstPromptEnds;
+              }
               return { stopReason: "end_turn" as const };
             }),
         })),
@@ -1264,6 +1268,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     cancels: () => cancels,
     runtimeCount: () => runtimeCount,
     prompts,
+    steered,
     releaseSteer: Deferred.succeed(releaseSteer, undefined),
     runtimeDies: Effect.suspend(
       () =>
@@ -2162,6 +2167,4713 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
           const next = (yield* opened.throughTerminal).at(-1);
           assert.equal(next?.type === "turn.terminal" && next.status, "completed");
         }
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "keeps a running command alive across a reusable model error without restarting the runtime",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-error-command-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Events = yield* opened.throughTerminal;
+        const terminal = turn1Events.at(-1);
+        assert.equal(terminal?.type, "turn.terminal");
+        if (terminal?.type === "turn.terminal") {
+          assert.equal(terminal.status, "failed");
+          assert.equal(terminal.failure?.code, "INVALID_ARGUMENT");
+        }
+        const commandStatuses = turn1Events
+          .filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId,
+          )
+          .map((event) => (event.type === "turn_item.updated" ? event.turnItem.status : undefined));
+        assert.equal(commandStatuses.at(-1), "running");
+        const threadSnapshots = turn1Events.filter(
+          (event) => event.type === "provider_thread.updated",
+        );
+        assert.isTrue(
+          threadSnapshots.at(-1)?.type === "provider_thread.updated" &&
+            threadSnapshots.at(-1)?.pendingBackgroundWork === true,
+          "the failed run must keep reading while its command runs",
+        );
+
+        // A follow-up turn reuses the live runtime instead of restarting and killing the command.
+        yield* opened.startTurn(2, false);
+        assert.equal(opened.runtimeCount(), 1, "a restart would end the running command");
+        yield* opened.releaseSteer;
+        const turn2Events = yield* opened.throughTerminal;
+        const turn2Terminal = turn2Events.at(-1);
+        assert.equal(turn2Terminal?.type === "turn.terminal" && turn2Terminal.status, "completed");
+
+        // Once the command completes, its row updates cleanly and clears pendingBackgroundWork.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        const completionEvents = yield* opened.until(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            event.pendingBackgroundWork !== true &&
+            event.providerThread.status === "idle",
+        );
+        const completedRowIndex = completionEvents.findLastIndex(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId &&
+            event.turnItem.status === "completed",
+        );
+        assert.isAtLeast(completedRowIndex, 0);
+        assert.isBelow(completedRowIndex, completionEvents.length - 1);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: #65747 silent 10s verification and 15m inactivity watchdog must keep the runtime
+  // alive while a prior failed turn's detached command is still running, then retire once it ends.
+  it.effect(
+    "holds silent 10s and 15m retirement on a follow-up turn while a prior failed turn's kept command runs",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-silent-kept-cmd-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+        assert.equal(opened.runtimeCount(), 1);
+
+        // Turn 2 runs on the same runtime, emits a complete reply + usage_update, then goes silent.
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        assert.equal(opened.runtimeCount(), 1);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply while Turn 1 command is still running." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Advance past both 10s silent reply verification and 15m inactivity watchdog.
+        yield* TestClock.adjust("10 seconds");
+        yield* TestClock.adjust("900 seconds");
+        assert.equal(
+          opened.runtimeCount(),
+          1,
+          "silent retirement must not kill the runtime while a prior turn's command still runs",
+        );
+        const blockedTurn3 = yield* opened.startTurn(3, false).pipe(Effect.exit);
+        assert.isTrue(
+          Exit.isFailure(blockedTurn3),
+          "Turn 2 must stay active while Turn 1's kept command is still running",
+        );
+
+        // Once Turn 1's kept command finishes, Turn 2 schedules silent verification and retires.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const completedCommand = turn2Events.find(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId &&
+            event.turnItem.status === "completed",
+        );
+        assert.isDefined(completedCommand);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        // After retirement, Turn 3 starts on a fresh runtime with no leftover detached state.
+        yield* opened.startTurn(3, false);
+        assert.equal(opened.runtimeCount(), 2);
+        yield* opened.until(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+        );
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 3 reply on fresh runtime." },
+        });
+        yield* opened.releaseSteer;
+        const turn3Events = yield* opened.throughTerminal;
+        const turn3Terminal = turn3Events.at(-1);
+        assert.deepEqual(
+          turn3Terminal?.type === "turn.terminal"
+            ? { status: turn3Terminal.status, failure: turn3Terminal.failure?.message }
+            : turn3Terminal?.type,
+          { status: "completed", failure: undefined },
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: #65747 a detached outliving command whose terminal event is lost must not pin
+  // follow-up turns past the 30-minute hold bound.
+  it.effect(
+    "expires a silent detached outliving command after 30 minutes so a follow-up turn does not wedge forever",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-lost-kept-cmd-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply before Turn 1 command disappears." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Still protected at 10s and 15m (below the 30m detached command hold bound).
+        yield* TestClock.adjust("10 seconds");
+        yield* TestClock.adjust("890 seconds");
+        assert.equal(opened.runtimeCount(), 1);
+        assert.isTrue(Exit.isFailure(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+
+        // Once 30m of silence pass with no terminal event, the 15m watchdog retires Turn 2 and
+        // marks the abandoned kept command failed instead of wedging forever.
+        yield* TestClock.adjust("900 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const failedCommand = turn2Events.find(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId &&
+            event.turnItem.status === "failed",
+        );
+        assert.isDefined(failedCommand);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 3 P1-1 repeated identical in_progress heartbeats for a prior turn's detached
+  // command must not refresh the current turn's inactivity timer or wedge follow-up turns past 30m.
+  it.effect(
+    "does not let repeated no-op in_progress heartbeats on a detached command wedge follow-up turns past 30 minutes",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-heartbeat-kept-cmd-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply while Turn 1 command sends heartbeats." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Emit identical no-op in_progress heartbeats at 10m and 20m; neither may refresh Turn 2.
+        yield* TestClock.adjust("10 seconds");
+        yield* TestClock.adjust("590 seconds"); // t = 10m
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "in_progress",
+        });
+        yield* TestClock.adjust("300 seconds"); // t = 15m (protected below 30m)
+        assert.equal(opened.runtimeCount(), 1);
+        assert.isTrue(Exit.isFailure(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+
+        yield* TestClock.adjust("300 seconds"); // t = 20m
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "in_progress",
+        });
+
+        // At t = 30m, Turn 2 retires cleanly despite the 10m/20m no-op heartbeats.
+        yield* TestClock.adjust("600 seconds"); // t = 30m
+        const turn2Events = yield* opened.throughTerminal;
+        const failedCommand = turn2Events.find(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId &&
+            event.turnItem.status === "failed",
+        );
+        assert.isDefined(failedCommand);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        // Turn 3 can start cleanly on a fresh runtime immediately afterward.
+        yield* opened.startTurn(3, false);
+        assert.equal(opened.runtimeCount(), 2);
+        yield* opened.until(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+        );
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 3 reply after heartbeat expiry." },
+        });
+        yield* opened.releaseSteer;
+        const turn3Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn3Terminal?.type === "turn.terminal" && turn3Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 3 P1-2 tool_call_content_chunk for a prior turn's detached command must
+  // route to the original turn instead of creating a duplicate running tool on the active turn.
+  it.effect(
+    "routes tool_call_content_chunk and completion for a detached command to its original turn",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-chunk-kept-cmd-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply while Turn 1 command streams chunks." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Stream a content chunk for Turn 1's detached command, then complete it.
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: opened.command.toolCallId,
+          content: {
+            type: "content",
+            content: { type: "text", text: "detached chunk output\n" },
+          },
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* TestClock.adjust("10 seconds");
+
+        const turn2Events = yield* opened.throughTerminal;
+        const keptCommandEvents = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId,
+        );
+        assert.isAbove(keptCommandEvents.length, 0);
+        // Every chunk and completion event for Turn 1's command must stay on run 1, never run 2.
+        for (const event of keptCommandEvents) {
+          if (event.type === "turn_item.updated") {
+            assert.equal(event.turnItem.runId, RunId.make("run-antigravity-wake-1"));
+          }
+        }
+        const finalCommandEvent = keptCommandEvents.at(-1);
+        assert.isTrue(
+          finalCommandEvent?.type === "turn_item.updated" &&
+            finalCommandEvent.turnItem.status === "completed",
+        );
+        assert.include(JSON.stringify(finalCommandEvent), "detached chunk output");
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 4 P1-1 terminal linked via tool_call_content_chunk (type: "terminal")
+  // must route subsequent terminal_output_chunk / terminal_update to Turn 1, never Turn 2.
+  it.effect(
+    "links terminal updates arriving after a tool_call_content_chunk terminal reference to the original turn",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-term-chunk-link-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply while Turn 1 links a terminal." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: opened.command.toolCallId,
+          content: { type: "terminal", terminalId: "term-chunk-1" },
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-chunk-1",
+          data: Buffer.from("terminal chunk output\n").toString("base64"),
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* TestClock.adjust("10 seconds");
+
+        const turn2Events = yield* opened.throughTerminal;
+        const syntheticTerminalLeak = turn2Events.find(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "acp-agent-terminal:term-chunk-1",
+        );
+        assert.isUndefined(
+          syntheticTerminalLeak,
+          "terminal linked by tool_call_content_chunk must not spawn a synthetic Turn 2 tool",
+        );
+        const keptCommandEvents = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId,
+        );
+        assert.isAbove(keptCommandEvents.length, 0);
+        for (const event of keptCommandEvents) {
+          if (event.type === "turn_item.updated") {
+            assert.equal(event.turnItem.runId, RunId.make("run-antigravity-wake-1"));
+          }
+        }
+        assert.include(JSON.stringify(keptCommandEvents), "terminal chunk output");
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 4 P1-2 repeated completed updates or empty chunks after a detached command
+  // has already ended must not repeatedly reset Turn 2's 10s verification timer.
+  it.effect(
+    "does not let repeated completed updates or empty chunks after detached command exit stall Turn 2",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-dup-completed-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // First completion arms Turn 2's 10s verification.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        // Spam duplicate completed + empty chunk updates at 5s and 9s; Turn 2 still finishes at 10s.
+        yield* TestClock.adjust("5 seconds");
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: opened.command.toolCallId,
+          content: { type: "content", content: { type: "text", text: "" } },
+        });
+        yield* TestClock.adjust("4 seconds");
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* TestClock.adjust("1 second");
+
+        const turn2Events = yield* opened.throughTerminal;
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 4 P2-3 standalone synthetic agent terminal exiting must re-arm Turn 2's
+  // 10s silent verification (or clear idle pendingBackgroundWork) immediately.
+  it.effect.each(["active_turn_2", "idle"] as const)(
+    "completes cleanup when a detached standalone synthetic terminal exits (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: `t3-agy-synth-term-${mode}-`,
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            initialToolCalls: [
+              {
+                sessionUpdate: "terminal_update",
+                terminalId: "term-standalone",
+                command: "node worker.mjs",
+              },
+            ],
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        if (mode === "active_turn_2") {
+          yield* opened.startTurn(2, false);
+          yield* Deferred.await(opened.steered);
+          yield* opened.send({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Turn 2 waiting on synthetic terminal." },
+          });
+          writePlannerStep(databasePath, 2, { status: 3 });
+          yield* opened.send(opened.usage);
+          yield* TestClock.adjust("10 seconds");
+          assert.equal(opened.runtimeCount(), 1);
+          assert.isTrue(Exit.isFailure(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+
+          yield* opened.send({
+            sessionUpdate: "terminal_update",
+            terminalId: "term-standalone",
+            exitStatus: { exitCode: 0 },
+          });
+          yield* TestClock.adjust("10 seconds");
+          const turn2Events = yield* opened.throughTerminal;
+          const turn2Terminal = turn2Events.at(-1);
+          assert.isTrue(
+            turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+          );
+        } else {
+          yield* opened.send({
+            sessionUpdate: "terminal_update",
+            terminalId: "term-standalone",
+            exitStatus: { exitCode: 0 },
+          });
+          const idleEvents = yield* opened.until(
+            (event) =>
+              event.type === "provider_thread.updated" &&
+              event.pendingBackgroundWork !== true &&
+              event.providerThread.status === "idle",
+          );
+          const completedRow = idleEvents.find(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.nativeItemRef?.nativeId === "acp-agent-terminal:term-standalone" &&
+              event.turnItem.status === "completed",
+          );
+          assert.isDefined(completedRow);
+        }
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 4 P2-4 an idle failed turn with a kept command whose terminal event is lost
+  // must emit the command failed row and clear pendingBackgroundWork once 30 minutes elapse.
+  it.effect(
+    "emits failed command cleanup and clears pendingBackgroundWork after 30 minutes while idle",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-idle-30m-expire-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        // Stay idle for 30 minutes with no follow-up turn.
+        yield* TestClock.adjust("30 minutes");
+        const cleanupEvents = yield* opened.until(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            event.pendingBackgroundWork !== true &&
+            event.providerThread.status === "idle",
+        );
+        const failedRow = cleanupEvents.find(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId &&
+            event.turnItem.status === "failed",
+        );
+        assert.isDefined(failedRow);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 5 P1-1 terminal output arriving BEFORE tool_call_content_chunk links the
+  // terminal to Turn 1's detached command must settle the orphaned Turn 2 synthetic terminal tool.
+  it.effect(
+    "reconciles a pre-existing Turn 2 synthetic terminal when linked later via tool_call_content_chunk",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-late-term-link-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply before reverse-ordered terminal link." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Reverse order: terminal_update + terminal_output_chunk arrive BEFORE the link chunk.
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-late-link",
+          command: "node fetch_throughput.mjs",
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-late-link",
+          data: Buffer.from("early terminal bytes\n").toString("base64"),
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: opened.command.toolCallId,
+          content: { type: "terminal", terminalId: "term-late-link" },
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-late-link",
+          exitStatus: { exitCode: 0 },
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* TestClock.adjust("10 seconds");
+
+        const turn2Events = yield* opened.throughTerminal;
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        // Turn 3 must start cleanly on a fresh runtime (Turn 2 was not blocked by synthetic tool).
+        yield* opened.startTurn(3, false);
+        assert.equal(opened.runtimeCount(), 2);
+        yield* opened.until(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+        );
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 3 succeeded." },
+        });
+        yield* opened.releaseSteer;
+        const turn3Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn3Terminal?.type === "turn.terminal" && turn3Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 5 P1-2 after a detached command expires at 30 minutes, a late non-empty
+  // chunk for that command must still route to Turn 1 (staying failed) and never pollute Turn 2.
+  it.effect(
+    "retains expired detached command ownership so a late chunk after 30 minutes cannot pollute Turn 2",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-expired-late-chunk-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        // Start Turn 2 at t=25m on the same runtime while Turn 1's command is still kept.
+        yield* TestClock.adjust("25 minutes");
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        assert.equal(opened.runtimeCount(), 1);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // At t=30m, Turn 1's silent command expires (marked failed) and arms Turn 2's 10s check.
+        yield* TestClock.adjust("5 minutes");
+        yield* TestClock.adjust("2 seconds");
+        // A late non-empty chunk arrives after expiry; tombstone keeps it on Turn 1 as failed.
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: opened.command.toolCallId,
+          content: {
+            type: "content",
+            content: { type: "text", text: "late output after 30m expiry\n" },
+          },
+        });
+        yield* TestClock.adjust("8 seconds");
+
+        const turn2Events = yield* opened.throughTerminal;
+        const pollutedTurn2Tool = turn2Events.find(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2"),
+        );
+        assert.isUndefined(
+          pollutedTurn2Tool,
+          "late chunk for an expired Turn 1 command must never create a Turn 2 tool",
+        );
+        const turn1LateUpdate = turn2Events.findLast(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId,
+        );
+        assert.isTrue(
+          turn1LateUpdate?.type === "turn_item.updated" &&
+            turn1LateUpdate.turnItem.runId === RunId.make("run-antigravity-wake-1") &&
+            turn1LateUpdate.turnItem.status === "failed",
+        );
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        // Turn 3 starts cleanly on a fresh runtime immediately after Turn 2 settles.
+        yield* opened.startTurn(3, false);
+        assert.equal(opened.runtimeCount(), 2);
+        yield* opened.until(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+        );
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 3 succeeded after late expired chunk." },
+        });
+        yield* opened.releaseSteer;
+        const turn3Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn3Terminal?.type === "turn.terminal" && turn3Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 5 P2-1 a late out-of-order in_progress update after a detached command
+  // already completed must not resurrect it back to running or delay Turn 2's 10s verification.
+  it.effect("ignores a late in_progress update after a detached command already completed", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-agy-late-inprogress-",
+      });
+      const conversations = path.join(profile, "antigravity-acp", "conversations");
+      yield* fileSystem.makeDirectory(conversations, { recursive: true });
+      const databasePath = path.join(conversations, "mock-session-1.db");
+      const writeInvalidArgumentError = Effect.sync(() => {
+        const payload = Buffer.concat([
+          Buffer.from([0x0a, 0x24]),
+          Buffer.from(
+            "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+          ),
+        ]);
+        const db = new NodeSqlite.DatabaseSync(databasePath);
+        try {
+          db.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+          );
+          db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+            1,
+            17,
+            3,
+            1,
+            payload,
+          );
+        } finally {
+          db.close();
+        }
+      });
+      const opened = yield* openSessionWithRunningCommand(
+        { WaitMsBeforeAsync: 500 },
+        undefined,
+        undefined,
+        {
+          profileDirectory: profile,
+          beforeFirstPromptEnds: writeInvalidArgumentError,
+        },
+      );
+      yield* opened.startTurn(1, false);
+      const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+      assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+      yield* opened.startTurn(2, false);
+      yield* Deferred.await(opened.steered);
+      yield* opened.send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Turn 2 reply." },
+      });
+      writePlannerStep(databasePath, 2, { status: 3 });
+      yield* opened.send(opened.usage);
+
+      yield* opened.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: opened.command.toolCallId,
+        status: "completed",
+      });
+      yield* TestClock.adjust("5 seconds");
+      // Late out-of-order in_progress must not resurrect the completed command.
+      yield* opened.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: opened.command.toolCallId,
+        status: "in_progress",
+      });
+      yield* TestClock.adjust("5 seconds");
+
+      const turn2Events = yield* opened.throughTerminal;
+      const keptCommandStatuses = turn2Events
+        .filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId,
+        )
+        .map((event) => (event.type === "turn_item.updated" ? event.turnItem.status : undefined));
+      assert.deepEqual(keptCommandStatuses, ["completed", "completed"]);
+      const turn2Terminal = turn2Events.at(-1);
+      assert.isTrue(
+        turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+      );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 6 P1 a late out-of-order pending update on a running detached command must
+  // not downgrade it from running to pending and allow 10s or 15m retirement to kill the runtime.
+  it.effect.each(["before_usage", "after_usage"] as const)(
+    "ignores a late pending update on a running detached command (%s)",
+    (timing) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: `t3-agy-late-pending-${timing}-`,
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+
+        if (timing === "before_usage") {
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: opened.command.toolCallId,
+            status: "pending",
+          });
+          yield* opened.send(opened.usage);
+        } else {
+          yield* opened.send(opened.usage);
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: opened.command.toolCallId,
+            status: "pending",
+          });
+        }
+
+        // Neither 10s silent probe nor 15m watchdog may retire Turn 2 or kill the live command.
+        yield* TestClock.adjust("10 seconds");
+        yield* TestClock.adjust("890 seconds");
+        assert.equal(opened.runtimeCount(), 1);
+        assert.isTrue(Exit.isFailure(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+
+        // Completing the real command now finishes Turn 2 cleanly on the same runtime.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const commandItems = turn2Events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId
+            ? [event.turnItem]
+            : [],
+        );
+        const commandStatuses = commandItems.map((item) => item.status);
+        assert.notInclude(commandStatuses, "pending");
+        assert.equal(commandStatuses.at(-1), "completed");
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 6 P2-1 when a synthetic Turn 2 terminal exits AFTER command completion
+  // and BEFORE linking (via chunk or tool_call_update), Turn 2 must still finish at 10s, not 15m.
+  it.effect.each(["chunk_link", "update_link"] as const)(
+    "arms 10s silent verification when a synthetic terminal exits after command completion (%s)",
+    (linkKind) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: `t3-agy-exit-then-link-${linkKind}-`,
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Sequence: terminal_update -> output -> command completed -> terminal exit -> link.
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-exit-first",
+          command: "node fetch_throughput.mjs",
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-exit-first",
+          data: Buffer.from("output before exit\n").toString("base64"),
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-exit-first",
+          exitStatus: { exitCode: 0 },
+        });
+        if (linkKind === "chunk_link") {
+          yield* opened.send({
+            sessionUpdate: "tool_call_content_chunk",
+            toolCallId: opened.command.toolCallId,
+            content: { type: "terminal", terminalId: "term-exit-first" },
+          });
+        } else {
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: opened.command.toolCallId,
+            content: [{ type: "terminal", terminalId: "term-exit-first" }],
+          });
+        }
+
+        // Must retire in 10 seconds, NOT wait 900 seconds for the 15m watchdog.
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 6 P2-2 once a detached command expires at 30 minutes and is marked failed,
+  // a late completed update must preserve its failed status instead of overwriting failed -> completed.
+  it.effect(
+    "preserves failed status on an expired detached command when a late completed update arrives",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-expired-late-completed-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* TestClock.adjust("25 minutes");
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Expire Turn 1's command at 30 minutes (marked failed), then send a late completed update.
+        yield* TestClock.adjust("5 minutes");
+        yield* TestClock.adjust("2 seconds");
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* TestClock.adjust("8 seconds");
+
+        const turn2Events = yield* opened.throughTerminal;
+        const turn1CommandStatuses = turn2Events
+          .filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId,
+          )
+          .map((event) =>
+            event.type === "turn_item.updated"
+              ? { runId: event.turnItem.runId, status: event.turnItem.status }
+              : undefined,
+          );
+        assert.isAbove(turn1CommandStatuses.length, 0);
+        for (const entry of turn1CommandStatuses) {
+          assert.deepEqual(entry, {
+            runId: RunId.make("run-antigravity-wake-1"),
+            status: "failed",
+          });
+        }
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 7 P1-1 a status: null update on a running detached command must not clear
+  // its status or let a subsequent pending update bypass 10s/15m runtime protection.
+  it.effect.each(["before_usage", "after_usage"] as const)(
+    "preserves running protection across status null then pending on a detached command (%s)",
+    (timing) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: `t3-agy-null-pending-${timing}-`,
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+
+        const sendNullThenPending = Effect.gen(function* () {
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: opened.command.toolCallId,
+            status: null,
+          });
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: opened.command.toolCallId,
+            status: "pending",
+          });
+        });
+
+        if (timing === "before_usage") {
+          yield* sendNullThenPending;
+          yield* opened.send(opened.usage);
+        } else {
+          yield* opened.send(opened.usage);
+          yield* sendNullThenPending;
+        }
+
+        // Neither 10s silent probe nor 15m watchdog may retire Turn 2 or kill the live command.
+        yield* TestClock.adjust("10 seconds");
+        yield* TestClock.adjust("890 seconds");
+        assert.equal(opened.runtimeCount(), 1);
+        assert.isTrue(Exit.isFailure(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+
+        // Completing the real command now finishes Turn 2 cleanly; a late status: null also cannot clear completed.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: null,
+        });
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const commandItems = turn2Events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId
+            ? [event.turnItem]
+            : [],
+        );
+        const commandStatuses = commandItems.map((item) => item.status);
+        assert.notInclude(commandStatuses, "pending");
+        assert.equal(commandStatuses.at(-1), "completed");
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 7 P1-2 a late metadata update changing kind to "other" on an already
+  // detached running command must not drop its outliving protection.
+  it.effect.each(["before_usage", "after_usage"] as const)(
+    "keeps detached command protection when a late update changes kind to other (%s)",
+    (timing) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: `t3-agy-kind-other-${timing}-`,
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+
+        const sendKindOther = opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          kind: "other",
+        });
+
+        if (timing === "before_usage") {
+          yield* sendKindOther;
+          yield* opened.send(opened.usage);
+        } else {
+          yield* opened.send(opened.usage);
+          yield* sendKindOther;
+        }
+
+        // Neither 10s silent probe nor 15m watchdog may retire Turn 2 or kill the live command.
+        yield* TestClock.adjust("10 seconds");
+        yield* TestClock.adjust("890 seconds");
+        assert.equal(opened.runtimeCount(), 1);
+        assert.isTrue(Exit.isFailure(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+
+        // Completing the real command now finishes Turn 2 cleanly on the same runtime.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const commandStatuses = turn2Events
+          .filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId,
+          )
+          .map((event) => (event.type === "turn_item.updated" ? event.turnItem.status : undefined));
+        assert.equal(commandStatuses.at(-1), "completed");
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 7 P2-1 when an extra terminal frame (duplicate exit or trailing output)
+  // lands between terminal exit and link, stale verification activitySeq must not stall Turn 2 to 15m.
+  it.effect.each([
+    { linkKind: "chunk_link", extraFrame: "duplicate_exit" },
+    { linkKind: "chunk_link", extraFrame: "trailing_output" },
+    { linkKind: "update_link", extraFrame: "duplicate_exit" },
+    { linkKind: "update_link", extraFrame: "trailing_output" },
+  ] as const)(
+    "re-arms 10s verification when extra terminal frames arrive between exit and link ($linkKind, $extraFrame)",
+    ({ linkKind, extraFrame }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: `t3-agy-extra-frame-${linkKind}-${extraFrame}-`,
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Sequence: terminal_update -> command completed -> terminal exit -> extra frame -> link.
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-extra-frame",
+          command: "node fetch_throughput.mjs",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-extra-frame",
+          exitStatus: { exitCode: 0 },
+        });
+        yield* TestClock.adjust("1 second");
+        if (extraFrame === "duplicate_exit") {
+          yield* opened.send({
+            sessionUpdate: "terminal_update",
+            terminalId: "term-extra-frame",
+            exitStatus: { exitCode: 0 },
+          });
+        } else {
+          yield* opened.send({
+            sessionUpdate: "terminal_output_chunk",
+            terminalId: "term-extra-frame",
+            data: Buffer.from("trailing line after exit\n").toString("base64"),
+          });
+        }
+        yield* TestClock.adjust("1 second");
+        if (linkKind === "chunk_link") {
+          yield* opened.send({
+            sessionUpdate: "tool_call_content_chunk",
+            toolCallId: opened.command.toolCallId,
+            content: { type: "terminal", terminalId: "term-extra-frame" },
+          });
+        } else {
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: opened.command.toolCallId,
+            content: [{ type: "terminal", terminalId: "term-extra-frame" }],
+          });
+        }
+
+        // Must retire 10 seconds after the extra frame (9s remaining), NOT wait 900 seconds.
+        yield* TestClock.adjust("9 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 8 P1-1 when buffered terminal output arrives at minute 29 and is linked to
+  // a running detached command afterward, backfilling that output must refresh lastActivityAt
+  // without letting duplicate links extend expiry further.
+  it.effect.each(["chunk_link", "update_link"] as const)(
+    "refreshes detached command activity when a late link backfills buffered terminal output (%s)",
+    (linkKind) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: `t3-agy-late-link-activity-${linkKind}-`,
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Output arrives at minute 29 before the terminal is linked to the detached command.
+        yield* TestClock.adjust("29 minutes");
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-late-activity",
+          command: "node fetch_throughput.mjs",
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-late-activity",
+          data: Buffer.from("minute 29 progress\n").toString("base64"),
+        });
+
+        const sendLink =
+          linkKind === "chunk_link"
+            ? opened.send({
+                sessionUpdate: "tool_call_content_chunk",
+                toolCallId: opened.command.toolCallId,
+                content: { type: "terminal", terminalId: "term-late-activity" },
+              })
+            : opened.send({
+                sessionUpdate: "tool_call_update",
+                toolCallId: opened.command.toolCallId,
+                content: [{ type: "terminal", terminalId: "term-late-activity" }],
+              });
+        yield* sendLink;
+
+        // Past original 30m (1800s and 1810s), the command must stay alive because of minute-29 output.
+        yield* TestClock.adjust("1 minute");
+        yield* TestClock.adjust("10 seconds");
+        assert.equal(opened.runtimeCount(), 1);
+        assert.isTrue(Exit.isFailure(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+
+        // Re-sending the same link with no new output must NOT push expiry past minute 59.
+        yield* TestClock.adjust("15 minutes");
+        yield* sendLink;
+        yield* TestClock.adjust("830 seconds");
+        yield* TestClock.adjust("10 seconds");
+
+        const turn2Events = yield* opened.throughTerminal;
+        const turn1CommandStatuses = turn2Events
+          .filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.nativeItemRef?.nativeId === opened.command.toolCallId,
+          )
+          .map((event) => (event.type === "turn_item.updated" ? event.turnItem.status : undefined));
+        assert.equal(turn1CommandStatuses.at(-1), "failed");
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 8 P1-2 a completed Turn 1 tool that shared a terminal with a detached
+  // running command must never be resurrected as a running tool on Turn 2.
+  it.effect.each(["output_before_exit", "exit_before_output"] as const)(
+    "does not resurrect a historical completed Turn 1 tool sharing a terminal into Turn 2 (%s)",
+    (order) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: `t3-agy-shared-term-history-${order}-`,
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        let sendNotification:
+          | ((update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>)
+          | undefined;
+        let commandToolCallId = "";
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: Effect.gen(function* () {
+              yield* writeInvalidArgumentError;
+              if (sendNotification !== undefined) {
+                // Historical completed tool and live command share the same terminal in Turn 1.
+                yield* sendNotification({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "old_done",
+                  title: "Previous check",
+                  kind: "execute",
+                  status: "completed",
+                  content: [{ type: "terminal", terminalId: "term-shared-history" }],
+                });
+                yield* sendNotification({
+                  sessionUpdate: "tool_call_content_chunk",
+                  toolCallId: commandToolCallId,
+                  content: { type: "terminal", terminalId: "term-shared-history" },
+                });
+              }
+            }),
+          },
+        );
+        sendNotification = (update) => opened.send(update).pipe(Effect.orDie);
+        commandToolCallId = opened.command.toolCallId;
+
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        const sendOutput = opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-shared-history",
+          data: Buffer.from("shared terminal output\n").toString("base64"),
+        });
+        const sendExit = opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-shared-history",
+          exitStatus: { exitCode: 0 },
+        });
+        if (order === "output_before_exit") {
+          yield* sendOutput;
+          yield* sendExit;
+        } else {
+          yield* sendExit;
+          yield* sendOutput;
+        }
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        // Turn 2 must complete in 10 seconds with no resurrected old_done row on run 2.
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const resurrectedOldDone = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "old_done",
+        );
+        assert.deepEqual(resurrectedOldDone, []);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        // Turn 3 must now be accepted cleanly.
+        assert.isTrue(Exit.isSuccess(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 8 P1-2 multi-tool shared terminal across turns routes to Turn 1 detached
+  // and Turn 2 active tools while skipping a historical completed Turn 1 tool.
+  it.effect(
+    "keeps Turn 2 tool live on a shared terminal without resurrecting a historical Turn 1 tool",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-shared-term-multi-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        let sendNotification:
+          | ((update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>)
+          | undefined;
+        let commandToolCallId = "";
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: Effect.gen(function* () {
+              yield* writeInvalidArgumentError;
+              if (sendNotification !== undefined) {
+                yield* sendNotification({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "old_done_multi",
+                  title: "Previous check",
+                  kind: "execute",
+                  status: "completed",
+                  content: [{ type: "terminal", terminalId: "term-shared-multi" }],
+                });
+                yield* sendNotification({
+                  sessionUpdate: "tool_call_content_chunk",
+                  toolCallId: commandToolCallId,
+                  content: { type: "terminal", terminalId: "term-shared-multi" },
+                });
+              }
+            }),
+          },
+        );
+        sendNotification = (update) => opened.send(update).pipe(Effect.orDie);
+        commandToolCallId = opened.command.toolCallId;
+
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "turn2_shared_tool",
+          title: "Turn 2 tail",
+          kind: "execute",
+          status: "in_progress",
+          content: [{ type: "terminal", terminalId: "term-shared-multi" }],
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-shared-multi",
+          data: Buffer.from("multi-tool output\n").toString("base64"),
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "turn2_shared_tool",
+          status: "completed",
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-shared-multi",
+          exitStatus: { exitCode: 0 },
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const resurrectedOldDone = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "old_done_multi",
+        );
+        assert.deepEqual(resurrectedOldDone, []);
+        const turn2ToolUpdated = turn2Events.some(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "turn2_shared_tool" &&
+            event.turnItem.status === "completed",
+        );
+        assert.isTrue(turn2ToolUpdated);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 9 P1-1 a late tool_call_content_chunk or tool_call_update re-linking a
+  // historical completed Turn 1 tool must be dropped instead of resurrecting it as running on Turn 2.
+  it.effect.each(["chunk_link", "update_link"] as const)(
+    "drops late terminal link replays for a historical completed Turn 1 tool (%s)",
+    (replayKind) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: `t3-agy-historical-replay-${replayKind}-`,
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        let sendNotification:
+          | ((update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>)
+          | undefined;
+        let commandToolCallId = "";
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: Effect.gen(function* () {
+              yield* writeInvalidArgumentError;
+              if (sendNotification !== undefined) {
+                yield* sendNotification({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "old_done_replay",
+                  title: "Previous check",
+                  kind: "execute",
+                  status: "completed",
+                  content: [{ type: "terminal", terminalId: "term-historical-replay" }],
+                });
+                yield* sendNotification({
+                  sessionUpdate: "tool_call_content_chunk",
+                  toolCallId: commandToolCallId,
+                  content: { type: "terminal", terminalId: "term-historical-replay" },
+                });
+              }
+            }),
+          },
+        );
+        sendNotification = (update) => opened.send(update).pipe(Effect.orDie);
+        commandToolCallId = opened.command.toolCallId;
+
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-historical-replay",
+          data: Buffer.from("output from shared terminal\n").toString("base64"),
+        });
+        if (replayKind === "chunk_link") {
+          yield* opened.send({
+            sessionUpdate: "tool_call_content_chunk",
+            toolCallId: "old_done_replay",
+            content: { type: "terminal", terminalId: "term-historical-replay" },
+          });
+        } else {
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "old_done_replay",
+            content: [{ type: "terminal", terminalId: "term-historical-replay" }],
+          });
+        }
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const resurrected = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "old_done_replay",
+        );
+        assert.deepEqual(resurrected, []);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+        assert.isTrue(Exit.isSuccess(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 9 P2-1 metadata-only terminal_update on one terminal of a multi-terminal
+  // detached command must not extend its 30m silence expiry when neither terminal emitted output.
+  it.effect(
+    "does not let metadata-only updates on a multi-terminal detached command extend its expiry",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-multi-term-metadata-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: opened.command.toolCallId,
+          content: { type: "terminal", terminalId: "term-multi-a" },
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: opened.command.toolCallId,
+          content: { type: "terminal", terminalId: "term-multi-b" },
+        });
+
+        // Minute 29: real output arrives on both terminals, setting lastActivityAt = 29m.
+        yield* TestClock.adjust("29 minutes");
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-multi-a",
+          data: Buffer.from("output from A\n").toString("base64"),
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-multi-b",
+          data: Buffer.from("output from B\n").toString("base64"),
+        });
+
+        // Minute 45:10: metadata-only terminal_update, duplicate link chunk on A, and full
+        // multi-terminal list re-report on tool_call_update (no new output).
+        yield* TestClock.adjust("970 seconds");
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-multi-a",
+          command: "node fetch_throughput.mjs",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: opened.command.toolCallId,
+          content: { type: "terminal", terminalId: "term-multi-a" },
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          content: [
+            { type: "terminal", terminalId: "term-multi-a" },
+            { type: "terminal", terminalId: "term-multi-b" },
+          ],
+        });
+
+        // Minute 59:00 (30m after minute-29 output): detached command expires, Turn 2 finishes at 59:10.
+        yield* TestClock.adjust("830 seconds");
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+        assert.isTrue(Exit.isSuccess(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 9 P2-2 embedded terminal cache eviction (>256 completed tools) must never
+  // evict an active detached outliving command's terminal mapping.
+  it.effect(
+    "protects an active detached command's terminal link from 256-entry cache eviction",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-cache-eviction-detached-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        let sendNotification:
+          | ((update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>)
+          | undefined;
+        let commandToolCallId = "";
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: Effect.gen(function* () {
+              yield* writeInvalidArgumentError;
+              if (sendNotification !== undefined) {
+                yield* sendNotification({
+                  sessionUpdate: "tool_call_content_chunk",
+                  toolCallId: commandToolCallId,
+                  content: { type: "terminal", terminalId: "term-eviction-protected" },
+                });
+              }
+            }),
+          },
+        );
+        sendNotification = (update) => opened.send(update).pipe(Effect.orDie);
+        commandToolCallId = opened.command.toolCallId;
+
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+
+        // Emit 260 completed terminal-linked tools in Turn 2 to exceed the 256-entry cache cap.
+        for (let index = 0; index < 260; index += 1) {
+          yield* opened.send({
+            sessionUpdate: "tool_call",
+            toolCallId: `turn2-completed-${index}`,
+            title: `Check ${index}`,
+            kind: "execute",
+            status: "completed",
+            content: [{ type: "terminal", terminalId: `term-turn2-${index}` }],
+          });
+        }
+
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Detached command's terminal mapping must survive eviction and NOT create a Turn 2 orphan.
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-eviction-protected",
+          data: Buffer.from("still owned by turn 1\n").toString("base64"),
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const syntheticOrphan = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "acp-agent-terminal:term-eviction-protected",
+        );
+        assert.deepEqual(syntheticOrphan, []);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+        assert.isTrue(Exit.isSuccess(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 10 P1-1 when Turn 2 completes >256 terminal tools, a historical Turn 1 tool
+  // sharing a terminal with a live detached command must keep its ownership so late replays drop.
+  it.effect(
+    "preserves historical shared-terminal ownership across 256-entry eviction so replays drop",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-eviction-historical-replay-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        let sendNotification:
+          | ((update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>)
+          | undefined;
+        let commandToolCallId = "";
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: Effect.gen(function* () {
+              yield* writeInvalidArgumentError;
+              if (sendNotification !== undefined) {
+                yield* sendNotification({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "old_eviction_shared",
+                  title: "Previous check",
+                  kind: "execute",
+                  status: "completed",
+                  content: [{ type: "terminal", terminalId: "term-eviction-shared" }],
+                });
+                yield* sendNotification({
+                  sessionUpdate: "tool_call_content_chunk",
+                  toolCallId: commandToolCallId,
+                  content: { type: "terminal", terminalId: "term-eviction-shared" },
+                });
+              }
+            }),
+          },
+        );
+        sendNotification = (update) => opened.send(update).pipe(Effect.orDie);
+        commandToolCallId = opened.command.toolCallId;
+
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+
+        for (let index = 0; index < 260; index += 1) {
+          yield* opened.send({
+            sessionUpdate: "tool_call",
+            toolCallId: `turn2-evict-${index}`,
+            title: `Check ${index}`,
+            kind: "execute",
+            status: "completed",
+            content: [{ type: "terminal", terminalId: `term-turn2-evict-${index}` }],
+          });
+        }
+
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-eviction-shared",
+          data: Buffer.from("shared output after eviction\n").toString("base64"),
+        });
+        // Replaying old_eviction_shared via chunk, update, or exact tool_call must all drop cleanly.
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "old_eviction_shared",
+          content: { type: "terminal", terminalId: "term-eviction-shared" },
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "old_eviction_shared",
+          kind: "execute",
+          status: "in_progress",
+          content: [{ type: "terminal", terminalId: "term-eviction-shared" }],
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "old_eviction_shared",
+          title: "Previous check",
+          kind: "execute",
+          status: "in_progress",
+          content: [{ type: "terminal", terminalId: "term-eviction-shared" }],
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const resurrected = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "old_eviction_shared",
+        );
+        assert.deepEqual(resurrected, []);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+        assert.isTrue(Exit.isSuccess(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 10 P1-2 dropped historical updates must never mutate terminal reverse
+  // mappings or prematurely settle an unrelated live Turn 2 synthetic terminal.
+  it.effect(
+    "drops historical terminal updates before mutating mappings or settling live Turn 2 terminals",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-historical-no-side-effects-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        let sendNotification:
+          | ((update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>)
+          | undefined;
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: Effect.gen(function* () {
+              yield* writeInvalidArgumentError;
+              if (sendNotification !== undefined) {
+                yield* sendNotification({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "old_two_terms",
+                  title: "Historical dual terminal",
+                  kind: "execute",
+                  status: "completed",
+                  content: [
+                    { type: "terminal", terminalId: "term-hist-a" },
+                    { type: "terminal", terminalId: "term-hist-b" },
+                  ],
+                });
+              }
+            }),
+          },
+        );
+        sendNotification = (update) => opened.send(update).pipe(Effect.orDie);
+
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Case A: late update for old_two_terms listing only term-hist-a must NOT drop term-hist-b's
+        // reverse mapping and cause subsequent term-hist-b output to spawn a Turn 2 orphan.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "old_two_terms",
+          content: [{ type: "terminal", terminalId: "term-hist-a" }],
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-hist-b",
+          data: Buffer.from("late historical b output\n").toString("base64"),
+        });
+
+        // Case B: live Turn 2 synthetic terminal term-live-t2 must NOT be prematurely completed when
+        // a dropped historical update tries to link term-live-t2 to old_two_terms.
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-live-t2",
+          command: "node live_turn2.mjs",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "old_two_terms",
+          content: [{ type: "terminal", terminalId: "term-live-t2" }],
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        // term-live-t2 is still running, so Turn 2 must NOT finish at 10s yet!
+        yield* TestClock.adjust("10 seconds");
+        assert.isTrue(Exit.isFailure(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+
+        // Subsequent output and real exit on term-live-t2 must still land on Turn 2 and finish in 10s.
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-live-t2",
+          data: Buffer.from("still receiving live output\n").toString("base64"),
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-live-t2",
+          exitStatus: { exitCode: 0 },
+        });
+        yield* TestClock.adjust("10 seconds");
+
+        const turn2Events = yield* opened.throughTerminal;
+        const orphanHistB = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "acp-agent-terminal:term-hist-b",
+        );
+        assert.deepEqual(orphanHistB, []);
+        const liveT2Statuses = turn2Events
+          .filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+              event.turnItem.nativeItemRef?.nativeId === "acp-agent-terminal:term-live-t2",
+          )
+          .map((event) => (event.type === "turn_item.updated" ? event.turnItem.status : undefined));
+        // Must stay running across the dropped historical link and only become completed at real exit.
+        assert.deepEqual(liveT2Statuses, ["running", "running", "completed"]);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 11 P1-1 when 260 completed terminal tools arrive in Turn 1 BEFORE Turn 1
+  // fails, a completed Turn 1 tool sharing a terminal with Turn 1's still-running command must
+  // keep its ownership so Turn 2 replays drop cleanly.
+  it.effect(
+    "preserves historical shared-terminal ownership when 256-entry eviction occurs before Turn 1 fails",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-eviction-before-fail-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        let sendNotification:
+          | ((update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>)
+          | undefined;
+        let commandToolCallId = "";
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: Effect.gen(function* () {
+              yield* writeInvalidArgumentError;
+              if (sendNotification !== undefined) {
+                yield* sendNotification({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "old_evict_pre_fail",
+                  title: "Previous check",
+                  kind: "execute",
+                  status: "completed",
+                  content: [{ type: "terminal", terminalId: "term-pre-fail-shared" }],
+                });
+                yield* sendNotification({
+                  sessionUpdate: "tool_call_content_chunk",
+                  toolCallId: commandToolCallId,
+                  content: { type: "terminal", terminalId: "term-pre-fail-shared" },
+                });
+                // Exceed the 256-entry cache cap BEFORE Turn 1 fails and detaches the command.
+                for (let index = 0; index < 260; index += 1) {
+                  yield* sendNotification({
+                    sessionUpdate: "tool_call",
+                    toolCallId: `turn1-evict-${index}`,
+                    title: `Check ${index}`,
+                    kind: "execute",
+                    status: "completed",
+                    content: [{ type: "terminal", terminalId: `term-turn1-evict-${index}` }],
+                  });
+                }
+              }
+            }),
+          },
+        );
+        sendNotification = (update) => opened.send(update).pipe(Effect.orDie);
+        commandToolCallId = opened.command.toolCallId;
+
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-pre-fail-shared",
+          data: Buffer.from("shared output\n").toString("base64"),
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "old_evict_pre_fail",
+          content: { type: "terminal", terminalId: "term-pre-fail-shared" },
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "old_evict_pre_fail",
+          kind: "execute",
+          status: "in_progress",
+          content: [{ type: "terminal", terminalId: "term-pre-fail-shared" }],
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const resurrected = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "old_evict_pre_fail",
+        );
+        assert.deepEqual(resurrected, []);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+        assert.isTrue(Exit.isSuccess(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 11 P1-2 a late update on an ALREADY-ENDED detached command referencing a
+  // live Turn 2 synthetic terminal must never steal or prematurely complete that Turn 2 terminal.
+  it.effect(
+    "does not let a late update on an ended detached command steal a live Turn 2 terminal",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-ended-detached-no-steal-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: writeInvalidArgumentError,
+          },
+        );
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Turn 1's detached command completes first, then Turn 2 spawns a fresh standalone terminal.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-fresh-t2",
+          command: "node live_turn2_work.mjs",
+        });
+
+        // Late in_progress update on the already-ended detached command tries to link term-fresh-t2.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "in_progress",
+          content: [{ type: "terminal", terminalId: "term-fresh-t2" }],
+        });
+
+        // term-fresh-t2 must remain running on Turn 2 (NOT prematurely completed or stolen).
+        yield* TestClock.adjust("10 seconds");
+        assert.isTrue(Exit.isFailure(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+
+        // Output and exit on term-fresh-t2 must land on Turn 2 and finish Turn 2 after 10s.
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-fresh-t2",
+          data: Buffer.from("live turn 2 output\n").toString("base64"),
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_update",
+          terminalId: "term-fresh-t2",
+          exitStatus: { exitCode: 0 },
+        });
+        yield* TestClock.adjust("10 seconds");
+
+        const turn2Events = yield* opened.throughTerminal;
+        const freshTerminalItems = turn2Events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+          event.turnItem.nativeItemRef?.nativeId === "acp-agent-terminal:term-fresh-t2"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.deepEqual(
+          freshTerminalItems.map((item) => item.status),
+          ["running", "running", "completed"],
+        );
+        const lastFresh = freshTerminalItems.at(-1);
+        assert.include(
+          lastFresh?.type === "command_execution" ? (lastFresh.output ?? "") : "",
+          "live turn 2 output",
+        );
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 12 P1 triggering the 257th cache entry right when the running command links
+  // terminal A (or evicting a completed historical tool on terminal C) must never let late output
+  // on historical terminals B or C spawn running synthetic orphans on Turn 2.
+  it.effect("does not let evicted historical terminal output spawn a Turn 2 orphan", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-agy-evicted-hist-terminal-",
+      });
+      const conversations = path.join(profile, "antigravity-acp", "conversations");
+      yield* fileSystem.makeDirectory(conversations, { recursive: true });
+      const databasePath = path.join(conversations, "mock-session-1.db");
+      const writeInvalidArgumentError = Effect.sync(() => {
+        const payload = Buffer.concat([
+          Buffer.from([0x0a, 0x24]),
+          Buffer.from(
+            "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+          ),
+        ]);
+        const db = new NodeSqlite.DatabaseSync(databasePath);
+        try {
+          db.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+          );
+          db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+            1,
+            17,
+            3,
+            1,
+            payload,
+          );
+        } finally {
+          db.close();
+        }
+      });
+      let sendNotification:
+        | ((update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>)
+        | undefined;
+      let commandToolCallId = "";
+      const opened = yield* openSessionWithRunningCommand(
+        { WaitMsBeforeAsync: 500 },
+        undefined,
+        undefined,
+        {
+          profileDirectory: profile,
+          beforeFirstPromptEnds: Effect.gen(function* () {
+            yield* writeInvalidArgumentError;
+            if (sendNotification !== undefined) {
+              // Historical completed tool `old_ab` links [A, B]; `old_c` links unrelated [C].
+              yield* sendNotification({
+                sessionUpdate: "tool_call",
+                toolCallId: "old_c",
+                title: "Historical C",
+                kind: "execute",
+                status: "completed",
+                content: [{ type: "terminal", terminalId: "term-hist-c" }],
+              });
+              yield* sendNotification({
+                sessionUpdate: "tool_call",
+                toolCallId: "old_ab",
+                title: "Historical AB",
+                kind: "execute",
+                status: "completed",
+                content: [
+                  { type: "terminal", terminalId: "term-hist-a" },
+                  { type: "terminal", terminalId: "term-hist-b" },
+                ],
+              });
+              // Push cache to 257 entries right when running command links term-hist-a.
+              for (let index = 0; index < 255; index += 1) {
+                yield* sendNotification({
+                  sessionUpdate: "tool_call",
+                  toolCallId: `turn1-pad-${index}`,
+                  title: `Pad ${index}`,
+                  kind: "execute",
+                  status: "completed",
+                  content: [{ type: "terminal", terminalId: `term-pad-${index}` }],
+                });
+              }
+              yield* sendNotification({
+                sessionUpdate: "tool_call_content_chunk",
+                toolCallId: commandToolCallId,
+                content: { type: "terminal", terminalId: "term-hist-a" },
+              });
+            }
+          }),
+        },
+      );
+      sendNotification = (update) => opened.send(update).pipe(Effect.orDie);
+      commandToolCallId = opened.command.toolCallId;
+
+      yield* opened.startTurn(1, false);
+      const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+      assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+      yield* opened.startTurn(2, false);
+      yield* Deferred.await(opened.steered);
+      yield* opened.send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Turn 2 reply." },
+      });
+      writePlannerStep(databasePath, 2, { status: 3 });
+      yield* opened.send(opened.usage);
+
+      // Late outputs arrive on historical term-hist-b AND evicted term-hist-c without exitStatus.
+      yield* opened.send({
+        sessionUpdate: "terminal_output_chunk",
+        terminalId: "term-hist-b",
+        data: Buffer.from("late output b\n").toString("base64"),
+      });
+      yield* opened.send({
+        sessionUpdate: "terminal_output_chunk",
+        terminalId: "term-hist-c",
+        data: Buffer.from("late output c\n").toString("base64"),
+      });
+      yield* opened.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: opened.command.toolCallId,
+        status: "completed",
+      });
+
+      yield* TestClock.adjust("10 seconds");
+      const turn2Events = yield* opened.throughTerminal;
+      const orphans = turn2Events.filter(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+          (event.turnItem.nativeItemRef?.nativeId === "acp-agent-terminal:term-hist-b" ||
+            event.turnItem.nativeItemRef?.nativeId === "acp-agent-terminal:term-hist-c"),
+      );
+      assert.deepEqual(orphans, []);
+      const turn2Terminal = turn2Events.at(-1);
+      assert.isTrue(
+        turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+      );
+      assert.isTrue(Exit.isSuccess(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 13 P1-1 & P1-2 replacing a Turn 1 tool's terminal list [A, B] -> [A] must
+  // retire B cleanly, and evicting a completed Turn 1 tool after 256 tools must still drop late
+  // unflagged terminal-link chunks/updates for that evicted tool without blocking new tools.
+  it.effect(
+    "retires unlinked terminals on list replacement and drops late links for evicted Turn 1 tools",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-agy-replace-and-evict-history-",
+        });
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const databasePath = path.join(conversations, "mock-session-1.db");
+        const writeInvalidArgumentError = Effect.sync(() => {
+          const payload = Buffer.concat([
+            Buffer.from([0x0a, 0x24]),
+            Buffer.from(
+              "Agent execution terminated due to error.\u0012agent executor error: Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
+            ),
+          ]);
+          const db = new NodeSqlite.DatabaseSync(databasePath);
+          try {
+            db.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)").run(
+              1,
+              17,
+              3,
+              1,
+              payload,
+            );
+          } finally {
+            db.close();
+          }
+        });
+        let sendNotification:
+          | ((update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>)
+          | undefined;
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            profileDirectory: profile,
+            beforeFirstPromptEnds: Effect.gen(function* () {
+              yield* writeInvalidArgumentError;
+              if (sendNotification !== undefined) {
+                // P1-1: running tool links [A, B], then completes with replaced list [A].
+                yield* sendNotification({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "shrink_tool",
+                  title: "Shrink terminals",
+                  kind: "execute",
+                  status: "in_progress",
+                  content: [
+                    { type: "terminal", terminalId: "term-shrink-a" },
+                    { type: "terminal", terminalId: "term-shrink-b" },
+                  ],
+                });
+                yield* sendNotification({
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "shrink_tool",
+                  status: "completed",
+                  content: [{ type: "terminal", terminalId: "term-shrink-a" }],
+                });
+                // P1-2: completed tool `old_evicted` links [E1, E2], then 256 tools evict it.
+                yield* sendNotification({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "old_evicted_tool",
+                  title: "Old evicted tool",
+                  kind: "execute",
+                  status: "completed",
+                  content: [
+                    { type: "terminal", terminalId: "term-evict-e1" },
+                    { type: "terminal", terminalId: "term-evict-e2" },
+                  ],
+                });
+                for (let index = 0; index < 256; index += 1) {
+                  yield* sendNotification({
+                    sessionUpdate: "tool_call",
+                    toolCallId: `turn1-evict-fill-${index}`,
+                    title: `Fill ${index}`,
+                    kind: "execute",
+                    status: "completed",
+                    content: [{ type: "terminal", terminalId: `term-fill-${index}` }],
+                  });
+                }
+              }
+            }),
+          },
+        );
+        sendNotification = (update) => opened.send(update).pipe(Effect.orDie);
+
+        yield* opened.startTurn(1, false);
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "failed");
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        writePlannerStep(databasePath, 2, { status: 3 });
+        yield* opened.send(opened.usage);
+
+        // Complete the detached command, then send late unflagged replays for BOTH P1-1 & P1-2.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-shrink-b",
+          data: Buffer.from("late shrink B output\n").toString("base64"),
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "old_evicted_tool",
+          content: { type: "terminal", terminalId: "term-evict-e2" },
+        });
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-evict-e2",
+          data: Buffer.from("late evicted E2 output\n").toString("base64"),
+        });
+
+        // Turn 2 must still finish in 10 seconds with zero orphans or resurrected tools.
+        yield* TestClock.adjust("10 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const badItems = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            (event.turnItem.nativeItemRef?.nativeId === "acp-agent-terminal:term-shrink-b" ||
+              event.turnItem.nativeItemRef?.nativeId === "old_evicted_tool" ||
+              event.turnItem.nativeItemRef?.nativeId === "acp-agent-terminal:term-evict-e2"),
+        );
+        assert.deepEqual(badItems, []);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+        assert.isTrue(Exit.isSuccess(yield* opened.startTurn(3, false).pipe(Effect.exit)));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 14 P1 & P2 on a normal postSettleCommandHold timeout (no Turn 1 failure /
+  // no detached outliving command), late real completion of a terminal-linked command must clear
+  // runningWireCommands so future turns recycle, and replayed original [A, B] tool_calls after
+  // list shrink must drop cleanly.
+  it.effect(
+    "clears runningWireCommands after command hold timeout and drops replayed shrunk [A, B] tool_calls",
+    () =>
+      Effect.gen(function* () {
+        let sendNotification:
+          | ((update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>)
+          | undefined;
+        let commandToolCallId = "";
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 500 },
+          undefined,
+          undefined,
+          {
+            beforeFirstPromptEnds: Effect.gen(function* () {
+              if (sendNotification !== undefined) {
+                yield* sendNotification({
+                  sessionUpdate: "tool_call_content_chunk",
+                  toolCallId: commandToolCallId,
+                  content: { type: "terminal", terminalId: "term-hold-cmd" },
+                });
+                yield* sendNotification({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "old_hold_shrink",
+                  title: "Shrink in hold turn",
+                  kind: "execute",
+                  status: "in_progress",
+                  content: [
+                    { type: "terminal", terminalId: "term-hold-a" },
+                    { type: "terminal", terminalId: "term-hold-b" },
+                  ],
+                });
+                yield* sendNotification({
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "old_hold_shrink",
+                  status: "completed",
+                  content: [{ type: "terminal", terminalId: "term-hold-a" }],
+                });
+              }
+            }),
+          },
+        );
+        sendNotification = (update) => opened.send(update).pipe(Effect.orDie);
+        commandToolCallId = opened.command.toolCallId;
+
+        // Turn 1 ends normally via prompt end_turn, then settles after the 30m postSettleCommandHold.
+        yield* opened.startTurn(1, false);
+        yield* TestClock.adjust("30 minutes");
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "completed",
+        );
+        assert.equal(opened.runtimeCount(), 1);
+
+        // Late real completion of Turn 1's timed-out command arrives after command hold timeout.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        // Advance past 50m runtime age threshold: Turn 2 must recycle cleanly (runtimeCount === 2),
+        // AND an unflagged Turn 2 replay of original [A, B] tool_call for old_hold_shrink must drop
+        // cleanly without holding Turn 2 open for 30 minutes.
+        yield* TestClock.adjust("21 minutes");
+        yield* opened.startTurn(2, false);
+        assert.equal(opened.runtimeCount(), 2);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "old_hold_shrink",
+          title: "Shrink in hold turn",
+          kind: "execute",
+          status: "in_progress",
+          content: [
+            { type: "terminal", terminalId: "term-hold-a" },
+            { type: "terminal", terminalId: "term-hold-b" },
+          ],
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 2 reply." },
+        });
+        yield* opened.send(opened.usage);
+        yield* opened.releaseSteer;
+        yield* TestClock.adjust("5 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const resurrected = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "old_hold_shrink",
+        );
+        assert.deepEqual(resurrected, []);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 16 P1 terminal-linked tools that arrive while idle and are drained by a
+  // continuation turn must adopt that continuation turn's ownership (including across 256-entry
+  // eviction) so a later turn's unflagged direct or contentless replay drops without a 30m hold
+  // or blocking runtime recycling.
+  it.effect.each(["direct_replay", "contentless_chunk_replay", "evicted_replay"] as const)(
+    "adopts embedded terminal ownership during continuation drain so later replays drop (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand({ IsDaemon: true });
+        // Turn 1 completes cleanly (daemon does not hold Turn 1 open).
+        yield* opened.startTurn(1, false);
+        yield* TestClock.adjust("5 seconds");
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "completed",
+        );
+
+        // Daemon completes, then idle wake traffic arrives BEFORE continuation Turn 2 starts.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "cont_exec_1",
+          title: "Continuation tool",
+          kind: "execute",
+          status: "in_progress",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "cont_exec_1",
+          content: { type: "terminal", terminalId: "term-cont-a" },
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "cont_exec_1",
+          status: "completed",
+        });
+        if (mode === "evicted_replay") {
+          for (let index = 0; index < 256; index += 1) {
+            yield* opened.send({
+              sessionUpdate: "tool_call",
+              toolCallId: `cont-pad-${index}`,
+              title: `Pad ${index}`,
+              kind: "execute",
+              status: "completed",
+              content: [{ type: "terminal", terminalId: `term-cont-pad-${index}` }],
+            });
+          }
+        }
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Continuation reply." },
+        });
+        yield* opened.send(opened.usage);
+
+        // Turn 2 (continuation turn) drains the buffered idle notifications and completes.
+        yield* opened.startTurn(2, true);
+        yield* TestClock.adjust("5 seconds");
+        const turn2Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        // Turn 3 replays the continuation tool unflagged; must drop cleanly in 5s (not 30m!).
+        yield* opened.startTurn(3, false);
+        yield* Deferred.await(opened.steered);
+        if (mode === "contentless_chunk_replay") {
+          yield* opened.send({
+            sessionUpdate: "tool_call",
+            toolCallId: "cont_exec_1",
+            title: "Continuation tool",
+            kind: "execute",
+            status: "in_progress",
+          });
+          yield* opened.send({
+            sessionUpdate: "tool_call_content_chunk",
+            toolCallId: "cont_exec_1",
+            content: { type: "terminal", terminalId: "term-cont-a" },
+          });
+        } else {
+          yield* opened.send({
+            sessionUpdate: "tool_call",
+            toolCallId: "cont_exec_1",
+            title: "Continuation tool",
+            kind: "execute",
+            status: "in_progress",
+            content: [{ type: "terminal", terminalId: "term-cont-a" }],
+          });
+        }
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Turn 3 reply." },
+        });
+        yield* opened.send(opened.usage);
+        yield* opened.releaseSteer;
+        yield* TestClock.adjust("5 seconds");
+
+        const turn3Events = yield* opened.throughTerminal;
+        const resurrected = turn3Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-3") &&
+            event.turnItem.nativeItemRef?.nativeId === "cont_exec_1",
+        );
+        assert.deepEqual(resurrected, []);
+        const turn3Terminal = turn3Events.at(-1);
+        assert.isTrue(
+          turn3Terminal?.type === "turn.terminal" && turn3Terminal.status === "completed",
+        );
+
+        // Advance past 50m age threshold: Turn 4 must recycle cleanly (runtimeCount === 2).
+        yield* TestClock.adjust("51 minutes");
+        yield* opened.startTurn(4, false);
+        assert.equal(opened.runtimeCount(), 2);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 17 P1-1 when an idle tool is evicted by 256 idle padding tools BEFORE its
+  // real completed/failed status arrives while still idle, that real terminal update must NOT be
+  // dropped as historical and must finish the continuation turn in 5s with the exact real status.
+  it.effect.each(["completed", "failed"] as const)(
+    "preserves real idle %s status after 256-entry idle eviction before continuation starts",
+    (terminalStatus) =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand({ IsDaemon: true });
+        yield* opened.startTurn(1, false);
+        yield* TestClock.adjust("5 seconds");
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "completed",
+        );
+
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        // Idle tool starts and links terminal, then 256 padding tools evict it BEFORE completion.
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "cont_evicted_before_done",
+          title: "Evicted before done",
+          kind: "execute",
+          status: "in_progress",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "cont_evicted_before_done",
+          content: { type: "terminal", terminalId: "term-idle-evict" },
+        });
+        for (let index = 0; index < 256; index += 1) {
+          yield* opened.send({
+            sessionUpdate: "tool_call",
+            toolCallId: `idle-evict-pad-${index}`,
+            title: `Pad ${index}`,
+            kind: "execute",
+            status: "completed",
+            content: [{ type: "terminal", terminalId: `term-idle-pad-${index}` }],
+          });
+        }
+        // Real terminal update arrives AFTER 256-entry idle eviction, while still idle.
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "cont_evicted_before_done",
+          status: terminalStatus,
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Continuation reply after eviction." },
+        });
+        yield* opened.send(opened.usage);
+
+        // Continuation Turn 2 must finish in 5s (not 30m) with the exact real status.
+        yield* opened.startTurn(2, true);
+        yield* TestClock.adjust("5 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const toolStatuses = turn2Events
+          .filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.nativeItemRef?.nativeId === "cont_evicted_before_done",
+          )
+          .map((event) => (event.type === "turn_item.updated" ? event.turnItem.status : undefined));
+        assert.equal(toolStatuses.at(-1), terminalStatus);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 17 P1-2 when a user turn preempts a preserved continuation wakeBuffer and
+  // the buffered tool's real completed/failed status arrives during the preempting user turn,
+  // that status must route to the preserved wakeBuffer (never leak onto the user turn) so the
+  // subsequent continuation turn finishes in 5s with the real status.
+  it.effect.each(["completed", "failed"] as const)(
+    "routes pending wakeBuffer tool %s status past a preempting user turn into continuation",
+    (terminalStatus) =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand({ IsDaemon: true });
+        yield* opened.startTurn(1, false);
+        yield* TestClock.adjust("5 seconds");
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "completed",
+        );
+
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        // Idle period: tool starts and links terminal + reply triggers continuation request.
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "cont_preempted_tool",
+          title: "Pending continuation tool",
+          kind: "execute",
+          status: "in_progress",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "cont_preempted_tool",
+          content: { type: "terminal", terminalId: "term-preempted-a" },
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Wake reply awaiting continuation." },
+        });
+        yield* opened.send(opened.usage);
+
+        // User Turn 2 preempts continuation Turn 3, preserving wakeBuffer.
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+
+        // Real terminal output + completion/failure + post-terminal rawOutput patch arrive DURING
+        // User Turn 2, followed by 256 padding tools and a late unflagged in_progress replay.
+        yield* opened.send({
+          sessionUpdate: "terminal_output_chunk",
+          terminalId: "term-preempted-a",
+          data: Buffer.from("hello from preempted terminal", "utf8").toString("base64"),
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "cont_preempted_tool",
+          status: terminalStatus,
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "cont_preempted_tool",
+          kind: "execute",
+          rawOutput: { output: "post-terminal patch output" },
+        });
+        for (let index = 0; index < 256; index += 1) {
+          yield* opened.send({
+            sessionUpdate: "tool_call",
+            toolCallId: `preempt-pad-${index}`,
+            title: `Preempt pad ${index}`,
+            kind: "execute",
+            status: "completed",
+            content: [{ type: "terminal", terminalId: `term-preempt-pad-${index}` }],
+          });
+        }
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "cont_preempted_tool",
+          title: "Pending continuation tool",
+          kind: "execute",
+          status: "in_progress",
+          content: [{ type: "terminal", terminalId: "term-preempted-a" }],
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "User turn 2 reply." },
+        });
+        yield* opened.send(opened.usage);
+        yield* opened.releaseSteer;
+        yield* TestClock.adjust("5 seconds");
+
+        const turn2Events = yield* opened.throughTerminal;
+        const leakedIntoUserTurn = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "cont_preempted_tool",
+        );
+        assert.deepEqual(leakedIntoUserTurn, []);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        // Continuation Turn 3 drains the preserved wakeBuffer (including the idle terminal link,
+        // buffered terminal output surviving 256 padding tools, and post-terminal patch) in 5s.
+        yield* opened.startTurn(3, true);
+        yield* TestClock.adjust("5 seconds");
+        const turn3Events = yield* opened.throughTerminal;
+        const turn3ToolItems = turn3Events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.runId === RunId.make("run-antigravity-wake-3") &&
+          event.turnItem.nativeItemRef?.nativeId === "cont_preempted_tool"
+            ? [event.turnItem]
+            : [],
+        );
+        const finalTurn3Tool = turn3ToolItems.at(-1);
+        assert.equal(finalTurn3Tool?.status, terminalStatus);
+        assert.isTrue(
+          turn3ToolItems.some((item) =>
+            JSON.stringify(item).includes("hello from preempted terminal"),
+          ),
+          "buffered terminal output received during preemption must survive 256 tools into Turn 3",
+        );
+        assert.isTrue(
+          JSON.stringify(finalTurn3Tool).includes("post-terminal patch output"),
+          "post-terminal rawOutput patch received during preemption must survive into Turn 3",
+        );
+        const turn3Terminal = turn3Events.at(-1);
+        assert.isTrue(
+          turn3Terminal?.type === "turn.terminal" && turn3Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 18 & 19 P1-1/P1-2 late unflagged in_progress/inProgress replays, status-less
+  // execute patches, or duplicate terminal updates arriving in either the post-preempt idle gap or
+  // inside Turn 3 after wakeBuffer drain must not regress failed status, stall 120s, or block recycle.
+  it.effect.each(["post_preempt_idle", "after_continuation_drain"] as const)(
+    "drops late in_progress replays for terminal wake tools without regressing failed status (%s)",
+    (window) =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand({ IsDaemon: true });
+        yield* opened.startTurn(1, false);
+        yield* TestClock.adjust("5 seconds");
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "completed",
+        );
+
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "cont_r18_failed",
+          title: "Wake failed tool",
+          kind: "execute",
+          status: "in_progress",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "cont_r18_failed",
+          content: { type: "terminal", terminalId: "term-r18-a" },
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Wake reply." },
+        });
+        yield* opened.send(opened.usage);
+
+        // Preempting User Turn 2 receives the real failed status with original stderr output.
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "cont_r18_failed",
+          status: "failed",
+          content: [{ type: "content", content: { type: "text", text: "stderr-original" } }],
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "User turn 2 reply." },
+        });
+        yield* opened.send(opened.usage);
+        yield* opened.releaseSteer;
+        yield* TestClock.adjust("5 seconds");
+        const turn2Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        const sendLateReplay = Effect.gen(function* () {
+          yield* opened.send({
+            sessionUpdate: "tool_call",
+            toolCallId: "cont_r18_failed",
+            title: "Wake failed tool",
+            kind: "execute",
+            status: "in_progress",
+            content: [{ type: "terminal", terminalId: "term-r18-a" }],
+          });
+          yield* opened.send({
+            sessionUpdate: "tool_call_content_chunk",
+            toolCallId: "cont_r18_failed",
+            content: { type: "terminal", terminalId: "term-r18-a" },
+          });
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r18_failed",
+            status: "in_progress",
+          });
+          // CamelCase inProgress replay (supported by normalizeToolCallStatus).
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r18_failed",
+            status: "inProgress" as unknown as "in_progress",
+          });
+          // Pure omitted-status terminal-link update replay must drop without wiping stderr-original.
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r18_failed",
+            content: [{ type: "terminal", terminalId: "term-r18-a" }],
+          });
+          // Status-less execute patch carrying BOTH locations AND known terminal link (Round 23
+          // P1: must preserve stderr-original, keep locations, and not re-register
+          // runningWireCommands), plus contradictory completed and duplicate failed updates.
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r18_failed",
+            kind: "execute",
+            locations: [{ path: "src/r18-check.ts" }],
+            content: [{ type: "terminal", terminalId: "term-r18-a" }],
+          });
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r18_failed",
+            status: "completed",
+          });
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r18_failed",
+            status: "completed",
+            rawOutput: { output: "stale completed output" },
+          });
+          yield* opened.send({
+            sessionUpdate: "tool_call",
+            toolCallId: "cont_r18_failed",
+            title: "Wake failed tool",
+            kind: "execute",
+            status: "completed",
+            content: [
+              { type: "terminal", terminalId: "term-r18-a" },
+              { type: "terminal", terminalId: "term-r22-new" },
+            ],
+            rawOutput: { output: "conflicting mixed-terminal output" },
+          });
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r18_failed",
+            status: "failed",
+          });
+        });
+
+        if (window === "post_preempt_idle") {
+          yield* sendLateReplay;
+        }
+
+        yield* opened.startTurn(3, true);
+        if (window === "after_continuation_drain") {
+          yield* sendLateReplay;
+        }
+        yield* TestClock.adjust("5 seconds");
+        const turn3Events = yield* opened.throughTerminal;
+        const turn3ToolItems = turn3Events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.runId === RunId.make("run-antigravity-wake-3") &&
+          event.turnItem.nativeItemRef?.nativeId === "cont_r18_failed"
+            ? [event.turnItem]
+            : [],
+        );
+        const finalTurn3Tool = turn3ToolItems.at(-1);
+        assert.equal(finalTurn3Tool?.status, "failed");
+        assert.isTrue(
+          JSON.stringify(finalTurn3Tool).includes("stderr-original"),
+          "terminal-link-only content alongside locations must not wipe original stderr content",
+        );
+        assert.isFalse(
+          JSON.stringify(finalTurn3Tool).includes("conflicting mixed-terminal output"),
+          "conflicting completed tool_call carrying a new terminal ID must be dropped",
+        );
+        const turn3Terminal = turn3Events.at(-1);
+        assert.isTrue(
+          turn3Terminal?.type === "turn.terminal" && turn3Terminal.status === "completed",
+        );
+
+        // Runtime must recycle cleanly after 51m (runningWireCommands not poisoned by replay/patch).
+        yield* TestClock.adjust("51 minutes");
+        yield* opened.startTurn(4, false);
+        assert.equal(opened.runtimeCount(), 2);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 18 P1-2, Round 19 P1-3 & Round 20 P1-1 when a pending wakeBuffer tool
+  // finishes either in the idle gap before Turn 3 OR inside Turn 3 after wakeBuffer drain (via
+  // tool_call_update or full tool_call with/without content), Turn 3 must settle in 5s (not 120s).
+  it.effect.each([
+    { window: "post_preempt_idle", status: "completed", shape: "update" },
+    { window: "post_preempt_idle", status: "failed", shape: "update" },
+    { window: "after_continuation_drain", status: "completed", shape: "update" },
+    { window: "after_continuation_drain", status: "failed", shape: "update" },
+    { window: "after_continuation_drain", status: "completed", shape: "full_tool_call_linked" },
+    { window: "after_continuation_drain", status: "failed", shape: "full_tool_call_contentless" },
+  ] as const)(
+    "settles continuation in 5s when pending wakeBuffer tool finishes $status ($window, $shape)",
+    ({ window, status: terminalStatus, shape }) =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand({ IsDaemon: true });
+        yield* opened.startTurn(1, false);
+        yield* TestClock.adjust("5 seconds");
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "completed",
+        );
+
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "cont_post_preempt_idle",
+          title: "Post preempt idle tool",
+          kind: "execute",
+          status: "in_progress",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "cont_post_preempt_idle",
+          content: { type: "terminal", terminalId: "term-ppi-a" },
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Wake reply." },
+        });
+        yield* opened.send(opened.usage);
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "User turn 2 reply." },
+        });
+        yield* opened.send(opened.usage);
+        yield* opened.releaseSteer;
+        yield* TestClock.adjust("5 seconds");
+        const turn2Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        const sendTerminal =
+          shape === "update"
+            ? opened.send({
+                sessionUpdate: "tool_call_update",
+                toolCallId: "cont_post_preempt_idle",
+                status: terminalStatus,
+              })
+            : shape === "full_tool_call_linked"
+              ? opened.send({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "cont_post_preempt_idle",
+                  title: "Post preempt idle tool",
+                  kind: "execute",
+                  status: terminalStatus,
+                  content: [{ type: "terminal", terminalId: "term-ppi-a" }],
+                })
+              : opened.send({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "cont_post_preempt_idle",
+                  title: "Post preempt idle tool",
+                  kind: "execute",
+                  status: terminalStatus,
+                });
+
+        if (window === "post_preempt_idle") {
+          yield* sendTerminal;
+        }
+
+        yield* opened.startTurn(3, true);
+        if (window === "after_continuation_drain") {
+          yield* sendTerminal;
+        }
+        yield* TestClock.adjust("5 seconds");
+        const turn3Events = yield* opened.throughTerminal;
+        const turn3Statuses = turn3Events
+          .filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.runId === RunId.make("run-antigravity-wake-3") &&
+              event.turnItem.nativeItemRef?.nativeId === "cont_post_preempt_idle",
+          )
+          .map((event) => (event.type === "turn_item.updated" ? event.turnItem.status : undefined));
+        assert.equal(turn3Statuses.at(-1), terminalStatus);
+        const turn3Terminal = turn3Events.at(-1);
+        assert.isTrue(
+          turn3Terminal?.type === "turn.terminal" && turn3Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 21 P1 full tool_call post-terminal output patches (both same-status and
+  // status-omitted, both terminal-linked and contentless) must preserve the existing failed status
+  // and deliver their rawOutput across all three windows without stalling or blocking recycling.
+  it.effect.each([
+    { window: "during_preempt", statusMode: "same_status", linked: true },
+    { window: "during_preempt", statusMode: "omitted_status", linked: false },
+    { window: "post_preempt_idle", statusMode: "omitted_status", linked: true },
+    { window: "after_continuation_drain", statusMode: "omitted_status", linked: false },
+  ] as const)(
+    "preserves failed status and delivers full tool_call output patch ($window, $statusMode, linked=$linked)",
+    ({ window, statusMode, linked }) =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand({ IsDaemon: true });
+        yield* opened.startTurn(1, false);
+        yield* TestClock.adjust("5 seconds");
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "completed",
+        );
+
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "cont_r21_patch",
+          title: "R21 failed tool",
+          kind: "execute",
+          status: "in_progress",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "cont_r21_patch",
+          content: { type: "terminal", terminalId: "term-r21-a" },
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Wake reply." },
+        });
+        yield* opened.send(opened.usage);
+
+        const marker = `r21-output-${window}-${statusMode}-${linked}`;
+        const sendOutputPatch = opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "cont_r21_patch",
+          title: "R21 failed tool",
+          kind: "execute",
+          ...(statusMode === "same_status" ? { status: "failed" as const } : {}),
+          ...(linked ? { content: [{ type: "terminal" as const, terminalId: "term-r21-a" }] } : {}),
+          rawOutput: { output: marker },
+        });
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "cont_r21_patch",
+          status: "failed",
+        });
+        if (window === "during_preempt") {
+          yield* sendOutputPatch;
+        }
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "User turn 2 reply." },
+        });
+        yield* opened.send(opened.usage);
+        yield* opened.releaseSteer;
+        yield* TestClock.adjust("5 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const leakedIntoTurn2 = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "cont_r21_patch",
+        );
+        assert.deepEqual(leakedIntoTurn2, []);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        if (window === "post_preempt_idle") {
+          yield* sendOutputPatch;
+        }
+
+        yield* opened.startTurn(3, true);
+        if (window === "after_continuation_drain") {
+          yield* sendOutputPatch;
+        }
+        yield* TestClock.adjust("5 seconds");
+        const turn3Events = yield* opened.throughTerminal;
+        const turn3Items = turn3Events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.runId === RunId.make("run-antigravity-wake-3") &&
+          event.turnItem.nativeItemRef?.nativeId === "cont_r21_patch"
+            ? [event.turnItem]
+            : [],
+        );
+        const finalTool = turn3Items.at(-1);
+        assert.equal(finalTool?.status, "failed");
+        assert.isTrue(
+          JSON.stringify(finalTool).includes(marker),
+          "full tool_call post-terminal output patch must survive into Turn 3",
+        );
+        const turn3Terminal = turn3Events.at(-1);
+        assert.isTrue(
+          turn3Terminal?.type === "turn.terminal" && turn3Terminal.status === "completed",
+        );
+
+        yield* TestClock.adjust("51 minutes");
+        yield* opened.startTurn(4, false);
+        assert.equal(opened.runtimeCount(), 2);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 22 P2 & Round 23 P2 file-emptying diffs (both full tool_call and
+  // tool_call_content_chunk, plus ACP v2 structured changes-only and changes+patch chunks) must
+  // preserve fileName, changes, and diffStr across all three windows.
+  it.effect.each([
+    { window: "during_preempt", mode: "full_v1_clear" },
+    { window: "post_preempt_idle", mode: "full_v1_clear" },
+    { window: "after_continuation_drain", mode: "full_v1_clear" },
+    { window: "during_preempt", mode: "chunk_v1_clear" },
+    { window: "post_preempt_idle", mode: "chunk_v1_clear" },
+    { window: "after_continuation_drain", mode: "chunk_v1_clear" },
+    { window: "after_continuation_drain", mode: "chunk_v2_changes_only" },
+    { window: "after_continuation_drain", mode: "chunk_v2_changes_and_patch" },
+  ] as const)(
+    "preserves structured diff patch on a completed edit tool ($window, $mode)",
+    ({ window, mode }) =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand({ IsDaemon: true });
+        yield* opened.startTurn(1, false);
+        yield* TestClock.adjust("5 seconds");
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "completed",
+        );
+
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "cont_r22_edit",
+          title: "Clear file",
+          kind: "edit",
+          status: "in_progress",
+          locations: [{ path: "src/previous.ts" }],
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Wake reply." },
+        });
+        yield* opened.send(opened.usage);
+
+        const sendDiffPatch =
+          mode === "full_v1_clear"
+            ? opened.send({
+                sessionUpdate: "tool_call",
+                toolCallId: "cont_r22_edit",
+                title: "Clear file",
+                kind: "edit",
+                content: [
+                  {
+                    type: "diff",
+                    path: "src/cleared.ts",
+                    oldText: "before",
+                    newText: "",
+                  },
+                ],
+              })
+            : mode === "chunk_v1_clear"
+              ? opened.send({
+                  sessionUpdate: "tool_call_content_chunk",
+                  toolCallId: "cont_r22_edit",
+                  content: {
+                    type: "diff",
+                    path: "src/cleared.ts",
+                    oldText: "before",
+                    newText: "",
+                  },
+                })
+              : mode === "chunk_v2_changes_only"
+                ? opened.send({
+                    sessionUpdate: "tool_call_content_chunk",
+                    toolCallId: "cont_r22_edit",
+                    content: {
+                      type: "diff",
+                      changes: [{ operation: "edit", path: "src/v2-only.ts" }],
+                    },
+                  })
+                : opened.send({
+                    sessionUpdate: "tool_call_content_chunk",
+                    toolCallId: "cont_r22_edit",
+                    content: {
+                      type: "diff",
+                      changes: [{ operation: "edit", path: "src/v2-patch.ts" }],
+                      patch: {
+                        format: "git_patch",
+                        text: "@@ -1 +1 @@\n-old line\n+new line\n",
+                      },
+                    },
+                  });
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "cont_r22_edit",
+          status: "completed",
+        });
+        if (window === "during_preempt") {
+          yield* sendDiffPatch;
+        }
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "User turn 2 reply." },
+        });
+        yield* opened.send(opened.usage);
+        yield* opened.releaseSteer;
+        yield* TestClock.adjust("5 seconds");
+        const turn2Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        if (window === "post_preempt_idle") {
+          yield* sendDiffPatch;
+        }
+
+        yield* opened.startTurn(3, true);
+        if (window === "after_continuation_drain") {
+          yield* sendDiffPatch;
+        }
+        yield* TestClock.adjust("5 seconds");
+        const turn3Events = yield* opened.throughTerminal;
+        const turn3Items = turn3Events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.runId === RunId.make("run-antigravity-wake-3") &&
+          event.turnItem.nativeItemRef?.nativeId === "cont_r22_edit"
+            ? [event.turnItem]
+            : [],
+        );
+        const finalTool = turn3Items.at(-1);
+        assert.equal(finalTool?.status, "completed");
+        assert.isTrue(finalTool?.type === "file_change");
+        if (finalTool?.type === "file_change") {
+          if (mode === "full_v1_clear" || mode === "chunk_v1_clear") {
+            assert.equal(finalTool.fileName, "src/cleared.ts");
+            assert.include(finalTool.diffStr ?? "", "-before");
+          } else if (mode === "chunk_v2_changes_only") {
+            assert.equal(finalTool.fileName, "src/v2-only.ts");
+            assert.equal(finalTool.changes?.[0]?.path, "src/v2-only.ts");
+          } else {
+            assert.equal(finalTool.fileName, "src/v2-patch.ts");
+            assert.equal(finalTool.changes?.[0]?.path, "src/v2-patch.ts");
+            assert.include(finalTool.diffStr ?? "", "+new line");
+          }
+        }
+        const turn3Terminal = turn3Events.at(-1);
+        assert.isTrue(
+          turn3Terminal?.type === "turn.terminal" && turn3Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 24 P1-1 on an already-failed wake tool linked to [A, B], shrinking to [A]
+  // must detach B so late B output cannot overwrite stderr-original, and explicit content: null / []
+  // must clear existing output and detach terminals across all three windows.
+  it.effect.each([
+    { window: "during_preempt", action: "shrink_AB_to_A" },
+    { window: "post_preempt_idle", action: "shrink_AB_to_A" },
+    { window: "after_continuation_drain", action: "shrink_AB_to_A" },
+    { window: "during_preempt", action: "clear_content_null" },
+    { window: "post_preempt_idle", action: "clear_content_null" },
+    { window: "after_continuation_drain", action: "clear_content_empty_array" },
+  ] as const)(
+    "honors terminal-list shrink and explicit content clear on a failed wake tool ($window, $action)",
+    ({ window, action }) =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand({ IsDaemon: true });
+        yield* opened.startTurn(1, false);
+        yield* TestClock.adjust("5 seconds");
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "completed",
+        );
+
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "cont_r24_ctrl",
+          title: "R24 terminal control",
+          kind: "execute",
+          status: "in_progress",
+          content: [
+            { type: "terminal", terminalId: "term-r24-a" },
+            { type: "terminal", terminalId: "term-r24-b" },
+          ],
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Wake reply." },
+        });
+        yield* opened.send(opened.usage);
+
+        const applyActionAndLateB = Effect.gen(function* () {
+          if (action === "shrink_AB_to_A") {
+            yield* opened.send({
+              sessionUpdate: "tool_call_update",
+              toolCallId: "cont_r24_ctrl",
+              content: [{ type: "terminal", terminalId: "term-r24-a" }],
+            });
+          } else if (action === "clear_content_null") {
+            yield* opened.send({
+              sessionUpdate: "tool_call_update",
+              toolCallId: "cont_r24_ctrl",
+              content: null,
+            });
+          } else {
+            yield* opened.send({
+              sessionUpdate: "tool_call_update",
+              toolCallId: "cont_r24_ctrl",
+              content: [],
+            });
+          }
+          // Round 25 P1: replaying historical locations + [A, B] after shrink/clear must NOT
+          // reactivate detached terminal B or erase its retirement marker.
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r24_ctrl",
+            locations: [{ path: "src/r25-replay.ts" }],
+            content: [
+              { type: "terminal", terminalId: "term-r24-a" },
+              { type: "terminal", terminalId: "term-r24-b" },
+            ],
+          });
+          // Late output on detached terminal B must be retired and never overwrite/repopulate.
+          yield* opened.send({
+            sessionUpdate: "terminal_output_chunk",
+            terminalId: "term-r24-b",
+            data: Buffer.from("stale-b-output", "utf8").toString("base64"),
+          });
+        });
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "cont_r24_ctrl",
+          status: "failed",
+          content: [{ type: "content", content: { type: "text", text: "stderr-original" } }],
+        });
+        if (window === "during_preempt") {
+          yield* applyActionAndLateB;
+        }
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "User turn 2 reply." },
+        });
+        yield* opened.send(opened.usage);
+        yield* opened.releaseSteer;
+        yield* TestClock.adjust("5 seconds");
+        const turn2Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        if (window === "post_preempt_idle") {
+          yield* applyActionAndLateB;
+        }
+
+        yield* opened.startTurn(3, true);
+        if (window === "after_continuation_drain") {
+          yield* applyActionAndLateB;
+        }
+        yield* TestClock.adjust("5 seconds");
+        const turn3Events = yield* opened.throughTerminal;
+        const turn3Items = turn3Events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.runId === RunId.make("run-antigravity-wake-3") &&
+          event.turnItem.nativeItemRef?.nativeId === "cont_r24_ctrl"
+            ? [event.turnItem]
+            : [],
+        );
+        const finalTool = turn3Items.at(-1);
+        assert.equal(finalTool?.status, "failed");
+        const serialized = JSON.stringify(finalTool);
+        assert.isFalse(
+          serialized.includes("stale-b-output"),
+          "detached terminal B output must not overwrite or repopulate after shrink/clear",
+        );
+        if (action === "shrink_AB_to_A") {
+          assert.isTrue(
+            serialized.includes("stderr-original"),
+            "shrinking [A, B] -> [A] must preserve existing stderr-original content",
+          );
+        } else {
+          assert.isFalse(
+            serialized.includes("stderr-original"),
+            "explicit content clear (null / []) must clear stderr-original",
+          );
+        }
+        const turn3Terminal = turn3Events.at(-1);
+        assert.isTrue(
+          turn3Terminal?.type === "turn.terminal" && turn3Terminal.status === "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  // regression: Round 26 P1 & P2 after [A, B] -> [A] shrink and adding a genuinely new terminal C
+  // (including via tool_call_content_chunk during preemption!), replaying stale [A, B] (with or
+  // without locations) must NOT unbind C or reactivate B, and C's real output must land on the tool.
+  it.effect.each(["during_preempt", "post_preempt_idle", "after_continuation_drain"] as const)(
+    "preserves newly added terminal C across stale [A, B] replays and preemption chunk links (%s)",
+    (window) =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand({ IsDaemon: true });
+        yield* opened.startTurn(1, false);
+        yield* TestClock.adjust("5 seconds");
+        const turn1Terminal = (yield* opened.throughTerminal).at(-1);
+        assert.isTrue(
+          turn1Terminal?.type === "turn.terminal" && turn1Terminal.status === "completed",
+        );
+
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "completed",
+        });
+
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "cont_r26_fresh",
+          title: "R26 terminal C",
+          kind: "execute",
+          status: "in_progress",
+          content: [
+            { type: "terminal", terminalId: "term-r26-a" },
+            { type: "terminal", terminalId: "term-r26-b" },
+          ],
+        });
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Wake reply." },
+        });
+        yield* opened.send(opened.usage);
+
+        const shrinkLinkCReplayABAndSendC = Effect.gen(function* () {
+          // 1. Shrink [A, B] -> [A]
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r26_fresh",
+            content: [{ type: "terminal", terminalId: "term-r26-a" }],
+          });
+          // 2. Link brand-new terminal C via tool_call_content_chunk -> [A, C]
+          yield* opened.send({
+            sessionUpdate: "tool_call_content_chunk",
+            toolCallId: "cont_r26_fresh",
+            content: { type: "terminal", terminalId: "term-r26-c" },
+          });
+          // 3. Replay stale [A, B] without locations, with empty text block, and with locations
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r26_fresh",
+            content: [
+              { type: "terminal", terminalId: "term-r26-a" },
+              { type: "terminal", terminalId: "term-r26-b" },
+            ],
+          });
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r26_fresh",
+            content: [
+              { type: "terminal", terminalId: "term-r26-a" },
+              { type: "terminal", terminalId: "term-r26-b" },
+              { type: "content", content: { type: "text", text: "" } },
+            ],
+          });
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cont_r26_fresh",
+            locations: [{ path: "src/r26-loc.ts" }],
+            content: [
+              { type: "terminal", terminalId: "term-r26-a" },
+              { type: "terminal", terminalId: "term-r26-b" },
+            ],
+          });
+          // 4. Stale output on B must drop; fresh output on C must land on cont_r26_fresh!
+          yield* opened.send({
+            sessionUpdate: "terminal_output_chunk",
+            terminalId: "term-r26-b",
+            data: Buffer.from("stale-r26-b", "utf8").toString("base64"),
+          });
+          yield* opened.send({
+            sessionUpdate: "terminal_output_chunk",
+            terminalId: "term-r26-c",
+            data: Buffer.from("r26-fresh-c", "utf8").toString("base64"),
+          });
+        });
+
+        yield* opened.startTurn(2, false);
+        yield* Deferred.await(opened.steered);
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "cont_r26_fresh",
+          status: "failed",
+          content: [{ type: "content", content: { type: "text", text: "stderr-original" } }],
+        });
+        if (window === "during_preempt") {
+          yield* shrinkLinkCReplayABAndSendC;
+        }
+        yield* opened.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "User turn 2 reply." },
+        });
+        yield* opened.send(opened.usage);
+        yield* opened.releaseSteer;
+        yield* TestClock.adjust("5 seconds");
+        const turn2Events = yield* opened.throughTerminal;
+        const orphanOnTurn2 = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === RunId.make("run-antigravity-wake-2") &&
+            event.turnItem.nativeItemRef?.nativeId === "acp-agent-terminal:term-r26-c",
+        );
+        assert.deepEqual(orphanOnTurn2, []);
+        const turn2Terminal = turn2Events.at(-1);
+        assert.isTrue(
+          turn2Terminal?.type === "turn.terminal" && turn2Terminal.status === "completed",
+        );
+
+        if (window === "post_preempt_idle") {
+          yield* shrinkLinkCReplayABAndSendC;
+        }
+
+        yield* opened.startTurn(3, true);
+        if (window === "after_continuation_drain") {
+          yield* shrinkLinkCReplayABAndSendC;
+        }
+        yield* TestClock.adjust("5 seconds");
+        const turn3Events = yield* opened.throughTerminal;
+        const turn3Items = turn3Events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.runId === RunId.make("run-antigravity-wake-3") &&
+          event.turnItem.nativeItemRef?.nativeId === "cont_r26_fresh"
+            ? [event.turnItem]
+            : [],
+        );
+        const finalTool = turn3Items.at(-1);
+        assert.equal(finalTool?.status, "failed");
+        const serialized = JSON.stringify(finalTool);
+        assert.include(serialized, "r26-fresh-c");
+        assert.isFalse(serialized.includes("stale-r26-b"));
+        const turn3Terminal = turn3Events.at(-1);
+        assert.isTrue(
+          turn3Terminal?.type === "turn.terminal" && turn3Terminal.status === "completed",
+        );
       }).pipe(Effect.provide(layerSession)),
   );
 });

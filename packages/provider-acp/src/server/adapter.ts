@@ -83,12 +83,16 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import {
   applyAcpAgentTerminalUpdate,
+  clampDetachedOutlivingToolStatus,
   MAX_AGENT_TERMINAL_OUTPUT_CHARS,
   acpContentBlockDisplayText,
   embeddedTerminalIdsFromSessionUpdate,
   extractMcpToolCallIdentity,
   findModelConfigOption,
+  isSyntheticTerminalPlaceholder,
+  markSyntheticTerminalPlaceholder,
   mergeToolCallState,
+  normalizeToolCallStatus,
   parsePermissionRequest,
   parseSessionUpdateEvent,
   sessionUpdateIsReplay,
@@ -1905,8 +1909,11 @@ interface ActiveAcpTurn {
   backgroundFinalizeGeneration: number;
   unsettledReplyVerifyGeneration: number;
   unsettledReplyVerifyFiber: Fiber.Fiber<void> | undefined;
+  unsettledReplyVerifyActivitySeq: number | undefined;
   /** `replyEndsWithUsageUpdate`: output arrived and its closing `usage_update` has not. */
   replyOpen: boolean;
+  /** `replyEndsWithUsageUpdate`: a closing `usage_update` was observed for the current reply. */
+  replyUsageReceived: boolean;
   /** The agent's own id for this turn's prompt, from `forkFromTurn.nativeTurnId`. */
   nativePromptId: string | undefined;
   /** Clock millis of the prompt's last progress, for `promptInactivityTimeout`. */
@@ -1928,6 +1935,19 @@ type AcpRuntimeTeardownState =
       readonly completed: Deferred.Deferred<void, ProviderAdapter.ProviderAdapterProtocolError>;
     }
   | { readonly _tag: "Failed"; readonly error: ProviderAdapter.ProviderAdapterProtocolError };
+
+function acpDiffBlockHasContent(
+  block: Extract<EffectAcpSchema.ToolCallContent, { readonly type: "diff" }>,
+): boolean {
+  if ("changes" in block) {
+    return (block.patch?.text.length ?? 0) > 0 || (block.changes?.length ?? 0) > 0;
+  }
+  return (
+    block.path.trim().length > 0 ||
+    block.newText.length > 0 ||
+    (typeof block.oldText === "string" && block.oldText.length > 0)
+  );
+}
 
 function acpRootSessionUpdateIngestsOutput(
   notification: EffectAcpSchema.SessionNotification,
@@ -1951,6 +1971,13 @@ function acpRootSessionUpdateIngestsOutput(
     case "compaction_summary_chunk":
       return parseSessionUpdateEvent(notification).events.some(
         (event) => event._tag === "ToolCallUpdated" || event._tag === "PlanUpdated",
+      );
+    case "tool_call_content_chunk":
+      return (
+        update.content.type === "terminal" ||
+        (update.content.type === "content" &&
+          (acpContentBlockDisplayText(update.content.content)?.length ?? 0) > 0) ||
+        (update.content.type === "diff" && acpDiffBlockHasContent(update.content))
       );
     default:
       return false;
@@ -2396,32 +2423,144 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           {
             readonly sessionId: string;
             readonly terminalIds: ReadonlyArray<string>;
+            readonly allTerminalIds: ReadonlyArray<string>;
             readonly toolCallId: string;
+            readonly owner?: ActiveAcpTurn;
           }
         >();
         const toolCallIdsByAgentTerminalId = new Map<string, Set<string>>();
         const agentTerminalsById = new Map<string, AcpAgentTerminalState>();
+        const agentTerminalMetaByKey = new Map<
+          string,
+          { readonly sessionId: string; readonly terminalId: string }
+        >();
+        const agentTerminalLastOutputAtById = new Map<string, number>();
+        // Terminal keys whose linked tools were unlinked (by list replacement or cache eviction)
+        // so late traffic is never mistaken for a brand-new unlinked synthetic terminal.
+        const retiredLinkedTerminalKeys = new Set<string>();
+        const RETIRED_LINKED_TERMINAL_KEY_LIMIT = 4_096;
+        const markRetiredLinkedTerminalKey = (terminalKey: string): void => {
+          retiredLinkedTerminalKeys.delete(terminalKey);
+          retiredLinkedTerminalKeys.add(terminalKey);
+          for (const oldest of retiredLinkedTerminalKeys) {
+            if (retiredLinkedTerminalKeys.size <= RETIRED_LINKED_TERMINAL_KEY_LIMIT) break;
+            retiredLinkedTerminalKeys.delete(oldest);
+          }
+        };
+        // Bounded lightweight tombstones for evicted terminal-linked tools (strings only, no turn
+        // retention) so late replays after >256 tools cannot reactivate an old tool or un-retire
+        // its terminals while genuinely new tools may still reuse terminal IDs.
+        const evictedEmbeddedToolHistory = new Map<
+          string,
+          {
+            readonly ownerTurnId: ActiveAcpTurn["providerTurnId"] | null;
+            readonly terminalIds: ReadonlyArray<string>;
+            readonly allTerminalIds: ReadonlyArray<string>;
+          }
+        >();
+        const EVICTED_EMBEDDED_TOOL_HISTORY_LIMIT = 4_096;
+        const rememberEvictedEmbeddedTool = (
+          toolCallKey: string,
+          entry: {
+            readonly ownerTurnId: ActiveAcpTurn["providerTurnId"] | null;
+            readonly terminalIds: ReadonlyArray<string>;
+            readonly allTerminalIds: ReadonlyArray<string>;
+          },
+        ): void => {
+          evictedEmbeddedToolHistory.delete(toolCallKey);
+          evictedEmbeddedToolHistory.set(toolCallKey, entry);
+          for (const oldest of evictedEmbeddedToolHistory.keys()) {
+            if (evictedEmbeddedToolHistory.size <= EVICTED_EMBEDDED_TOOL_HISTORY_LIMIT) break;
+            evictedEmbeddedToolHistory.delete(oldest);
+          }
+        };
+        const adoptEmbeddedTerminalOwner = (
+          sessionId: string,
+          toolCallId: string,
+          owner: ActiveAcpTurn,
+        ): void => {
+          const toolCallKey = sessionScopedId(sessionId, toolCallId);
+          const live = embeddedTerminalsByToolCallId.get(toolCallKey);
+          if (live !== undefined && live.owner === undefined) {
+            embeddedTerminalsByToolCallId.set(toolCallKey, { ...live, owner });
+          }
+          const evicted = evictedEmbeddedToolHistory.get(toolCallKey);
+          if (evicted !== undefined && evicted.ownerTurnId === null) {
+            evictedEmbeddedToolHistory.set(toolCallKey, {
+              ...evicted,
+              ownerTurnId: owner.providerTurnId,
+            });
+          }
+        };
+        const detachEmbeddedTerminalLink = (
+          sessionId: string,
+          terminalId: string,
+          toolCallId: string,
+        ): void => {
+          const terminalKey = sessionScopedId(sessionId, terminalId);
+          const toolCallIds = toolCallIdsByAgentTerminalId.get(terminalKey);
+          toolCallIds?.delete(toolCallId);
+          if (toolCallIds?.size === 0) {
+            toolCallIdsByAgentTerminalId.delete(terminalKey);
+            markRetiredLinkedTerminalKey(terminalKey);
+            agentTerminalsById.delete(terminalKey);
+            agentTerminalMetaByKey.delete(terminalKey);
+            agentTerminalLastOutputAtById.delete(terminalKey);
+          }
+        };
         const rememberEmbeddedTerminals = (input: {
           readonly sessionId: string;
           readonly toolCallId: string;
           readonly terminalIds: ReadonlyArray<string>;
-        }): void => {
+          readonly append?: boolean;
+          readonly owner?: ActiveAcpTurn;
+          readonly isProtected?: (entry: {
+            readonly sessionId: string;
+            readonly toolCallId: string;
+            readonly terminalIds: ReadonlyArray<string>;
+            readonly owner?: ActiveAcpTurn;
+          }) => boolean;
+        }): ReadonlyArray<string> => {
           const toolCallKey = sessionScopedId(input.sessionId, input.toolCallId);
-          for (const terminalId of embeddedTerminalsByToolCallId.get(toolCallKey)?.terminalIds ??
-            []) {
-            const terminalKey = sessionScopedId(input.sessionId, terminalId);
-            const toolCallIds = toolCallIdsByAgentTerminalId.get(terminalKey);
-            toolCallIds?.delete(input.toolCallId);
-            if (toolCallIds?.size === 0) toolCallIdsByAgentTerminalId.delete(terminalKey);
+          const evictedEntry = evictedEmbeddedToolHistory.get(toolCallKey);
+          evictedEmbeddedToolHistory.delete(toolCallKey);
+          const previousEntry = embeddedTerminalsByToolCallId.get(toolCallKey);
+          const previousIds = previousEntry?.terminalIds ?? [];
+          const previousIdSet = new Set(previousIds);
+          const nextTerminalIds =
+            input.append === true
+              ? [...new Set([...previousIds, ...input.terminalIds])]
+              : input.terminalIds;
+          const nextTerminalIdSet = new Set(nextTerminalIds);
+          const owner = input.owner ?? previousEntry?.owner;
+          const priorAllTerminalIds =
+            previousEntry?.allTerminalIds ??
+            (evictedEntry !== undefined &&
+            (owner === undefined
+              ? evictedEntry.ownerTurnId === null
+              : evictedEntry.ownerTurnId === owner.providerTurnId)
+              ? evictedEntry.allTerminalIds
+              : previousIds);
+          const allTerminalIds = [...new Set([...priorAllTerminalIds, ...nextTerminalIds])];
+          const newlyLinkedTerminalIds = nextTerminalIds.filter((id) => !previousIdSet.has(id));
+          if (input.append !== true) {
+            for (const terminalId of previousIds) {
+              if (!nextTerminalIdSet.has(terminalId)) {
+                detachEmbeddedTerminalLink(input.sessionId, terminalId, input.toolCallId);
+              }
+            }
           }
           embeddedTerminalsByToolCallId.delete(toolCallKey);
           embeddedTerminalsByToolCallId.set(toolCallKey, {
             sessionId: input.sessionId,
-            terminalIds: input.terminalIds,
+            terminalIds: nextTerminalIds,
+            allTerminalIds,
             toolCallId: input.toolCallId,
+            ...(owner === undefined ? {} : { owner }),
           });
-          for (const terminalId of input.terminalIds) {
+          for (const terminalId of nextTerminalIds) {
             const terminalKey = sessionScopedId(input.sessionId, terminalId);
+            retiredLinkedTerminalKeys.delete(terminalKey);
             const toolCallIds = toolCallIdsByAgentTerminalId.get(terminalKey) ?? new Set<string>();
             toolCallIds.add(input.toolCallId);
             toolCallIdsByAgentTerminalId.set(terminalKey, toolCallIds);
@@ -2430,14 +2569,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             if (embeddedTerminalsByToolCallId.size <= 256) break;
             const remembered = embeddedTerminalsByToolCallId.get(oldest);
             if (remembered === undefined) continue;
+            if (input.isProtected?.(remembered) === true) continue;
             for (const terminalId of remembered.terminalIds) {
-              const terminalKey = sessionScopedId(remembered.sessionId, terminalId);
-              const toolCallIds = toolCallIdsByAgentTerminalId.get(terminalKey);
-              toolCallIds?.delete(remembered.toolCallId);
-              if (toolCallIds?.size === 0) toolCallIdsByAgentTerminalId.delete(terminalKey);
+              detachEmbeddedTerminalLink(remembered.sessionId, terminalId, remembered.toolCallId);
             }
+            rememberEvictedEmbeddedTool(oldest, {
+              ownerTurnId: remembered.owner?.providerTurnId ?? null,
+              terminalIds: remembered.terminalIds,
+              allTerminalIds: remembered.allTerminalIds,
+            });
             embeddedTerminalsByToolCallId.delete(oldest);
           }
+          return newlyLinkedTerminalIds;
         };
         const embeddedTerminalCommands = (
           sessionId: string,
@@ -2871,6 +3014,96 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const detachedBackgroundCommands = yield* Ref.make<ReadonlyMap<string, ActiveAcpTurn>>(
           new Map(),
         );
+        // Running commands kept alive across a reusable turn failure, keyed by toolCallId.
+        // Eligibility is fixed at detach time; lifecycle moves strictly running (null) -> terminal.
+        // Bounded by postSettleCommandHold.timeout (default 30m) of silence so a lost terminal
+        // event cannot pin subsequent turns indefinitely.
+        interface DetachedOutlivingCommandEntry {
+          readonly owner: ActiveAcpTurn;
+          lastActivityAt: number;
+          terminalStatus: "completed" | "failed" | null;
+        }
+        const detachedOutlivingCommands = yield* Ref.make<
+          ReadonlyMap<string, DetachedOutlivingCommandEntry>
+        >(new Map());
+        const detachedOutlivingCommandHoldMillis = Duration.toMillis(
+          flavor.postSettleCommandHold?.timeout ?? Duration.minutes(30),
+        );
+        const isOutlivingCommandTool = (tool: AcpToolCallState): boolean =>
+          toolStatus(tool.status) === "running" &&
+          (flavor.postSettleCommandHold?.isCommand(tool) ??
+            flavor.toolOutlivesPrompt?.(tool) ??
+            false);
+        const isActiveDetachedOutlivingEntry = (
+          entry: DetachedOutlivingCommandEntry,
+          now: number,
+        ): boolean =>
+          entry.terminalStatus === null &&
+          now - entry.lastActivityAt < detachedOutlivingCommandHoldMillis;
+        const pruneEndedDetachedOutliving = (
+          map: Map<string, DetachedOutlivingCommandEntry>,
+        ): Map<string, DetachedOutlivingCommandEntry> => {
+          const ended = [...map].filter(([, entry]) => entry.terminalStatus !== null);
+          for (const [toolCallId] of ended.slice(0, -endedDetachedBackgroundCommandLimit)) {
+            map.delete(toolCallId);
+          }
+          return map;
+        };
+        const clampDetachedToolStatus = (
+          entry: DetachedOutlivingCommandEntry,
+          previous: AcpToolCallState | undefined,
+          next: AcpToolCallState,
+        ): AcpToolCallState =>
+          clampDetachedOutlivingToolStatus(entry.terminalStatus, previous, next);
+        let ensureDetachedOutlivingExpiryLoop: () => Effect.Effect<void> = () => Effect.void;
+        const detachOutlivingCommands = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          const now = yield* Clock.currentTimeMillis;
+          let addedActive = false;
+          yield* Ref.update(detachedOutlivingCommands, (current) => {
+            const next = new Map(current);
+            for (const tool of context.tools.values()) {
+              if (isOutlivingCommandTool(tool)) {
+                addedActive = true;
+                const existing = next.get(tool.toolCallId);
+                next.set(tool.toolCallId, {
+                  owner: context,
+                  lastActivityAt: existing?.owner === context ? existing.lastActivityAt : now,
+                  terminalStatus: null,
+                });
+              }
+            }
+            return pruneEndedDetachedOutliving(next);
+          });
+          if (addedActive) {
+            yield* ensureDetachedOutlivingExpiryLoop();
+          }
+        });
+        const hasRunningDetachedOutlivingCommands = Effect.fnUntraced(function* (
+          nativeThreadId: string,
+        ) {
+          const now = yield* Clock.currentTimeMillis;
+          const detached = yield* Ref.get(detachedOutlivingCommands);
+          return detached
+            .entries()
+            .some(
+              ([, entry]) =>
+                entry.owner.nativeThreadId === nativeThreadId &&
+                isActiveDetachedOutlivingEntry(entry, now),
+            );
+        });
+        const failedTurnKeepsCommand = (
+          detached: ReadonlyMap<string, DetachedOutlivingCommandEntry>,
+          nativeThreadId: string | undefined,
+          now: number,
+        ) =>
+          detached
+            .entries()
+            .some(
+              ([, entry]) =>
+                entry.owner.finalizedStatus === "failed" &&
+                entry.owner.nativeThreadId === nativeThreadId &&
+                isActiveDetachedOutlivingEntry(entry, now),
+            );
         const endedDetachedBackgroundCommandLimit = 16;
         const detachedBackgroundCommandTurn = (taskId: string) =>
           Ref.get(detachedBackgroundCommands).pipe(Effect.map((turns) => turns.get(taskId)));
@@ -2953,8 +3186,61 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
           });
 
-        const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) =>
-          Queue.offer(events, event).pipe(Effect.asVoid);
+        const emitProviderEvent = Effect.fnUntraced(function* (
+          event: ProviderAdapter.ProviderAdapterV2Event,
+        ) {
+          if (event.type !== "provider_thread.updated") {
+            yield* Queue.offer(events, event);
+            return;
+          }
+          // The failed run must keep reading until the last row of a command it left running arrives.
+          const keepsReading = failedTurnKeepsCommand(
+            yield* Ref.get(detachedOutlivingCommands),
+            event.providerThread.nativeThreadRef?.nativeId ?? undefined,
+            yield* Clock.currentTimeMillis,
+          );
+          yield* Queue.offer(events, {
+            ...event,
+            ...(keepsReading ? { pendingBackgroundWork: true } : {}),
+          });
+        });
+        /** Lets a failed run stop reading. Send it after the last row of the command it kept. */
+        const reportKeptCommandEnded = Effect.fnUntraced(function* (owner: ActiveAcpTurn) {
+          if (owner.finalizedStatus !== "failed") return;
+          const active = yield* Ref.get(activeTurn);
+          if (active !== null && !active.finalized) return;
+          const previous = (yield* Ref.get(providerThreadByNativeSessionId)).get(
+            owner.nativeThreadId,
+          );
+          if (previous === undefined) return;
+          const providerThread: OrchestrationV2ProviderThread = {
+            ...previous,
+            // The settled turn's snapshot is still cached as active; no turn runs now.
+            ...(previous.status === "active" ? { status: "idle" as const } : {}),
+            updatedAt: yield* DateTime.now,
+          };
+          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+            new Map(current).set(owner.nativeThreadId, providerThread),
+          );
+          yield* emitProviderEvent({ type: "provider_thread.updated", driver, providerThread });
+        });
+        const terminalizeDetachedOutlivingCommands = Effect.fnUntraced(function* (
+          terminalStatus: "failed" | "interrupted",
+        ) {
+          const detached = yield* Ref.getAndSet(detachedOutlivingCommands, new Map());
+          const owners = new Set<ActiveAcpTurn>();
+          for (const [toolCallId, entry] of detached) {
+            if (entry.terminalStatus !== null) continue;
+            entry.terminalStatus = "failed";
+            runningWireCommands.delete(sessionScopedId(entry.owner.nativeThreadId, toolCallId));
+            const tool = entry.owner.tools.get(toolCallId);
+            if (tool !== undefined) {
+              yield* emitTool(entry.owner, { ...tool, status: "failed" }, terminalStatus);
+              owners.add(entry.owner);
+            }
+          }
+          for (const owner of owners) yield* reportKeptCommandEnded(owner);
+        });
         let scheduleDeferredFinalize: (context: ActiveAcpTurn) => Effect.Effect<void> = () =>
           Effect.void;
         let scheduleUnsettledReplyVerification: (
@@ -2966,6 +3252,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           context.unsettledReplyVerifyGeneration += 1;
           const fiber = context.unsettledReplyVerifyFiber;
           context.unsettledReplyVerifyFiber = undefined;
+          context.unsettledReplyVerifyActivitySeq = undefined;
           if (fiber !== undefined) {
             yield* Fiber.interrupt(fiber).pipe(Effect.forkDetach, Effect.asVoid);
           }
@@ -3046,6 +3333,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             runtimeGeneration,
             Effect.gen(function* () {
               yield* Ref.set(runtimeRestartRequired, true);
+              yield* terminalizeDetachedOutlivingCommands("failed");
               if (!followsAgentWorkState) {
                 // An open prompt fails with its transport. A turn held open for a running tool
                 // has no prompt, so nothing else ends it.
@@ -4750,6 +5038,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? toolCall
               : { ...toolCall, backgroundCommandTaskId },
           );
+          adoptEmbeddedTerminalOwner(context.nativeThreadId, toolCall.toolCallId, context);
           // A failure racing Stop needs the provider's cancellation signal before relabeling it.
           const previousStatus = previous === undefined ? undefined : toolStatus(previous.status);
           if (
@@ -5663,23 +5952,976 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* rearmDeferredFinalize(context);
         });
 
+        const onDetachedOutlivingCommandEnded = Effect.fnUntraced(function* (
+          owner: ActiveAcpTurn,
+          active: ActiveAcpTurn | null,
+          reason: "completed" | "expired",
+        ) {
+          if (
+            active !== null &&
+            !active.finalized &&
+            active.nativeThreadId === owner.nativeThreadId
+          ) {
+            if (reason === "completed") {
+              yield* notePromptProgress();
+            }
+            if (!active.replyOpen && active.replyUsageReceived) {
+              yield* scheduleUnsettledReplyVerification(active);
+            }
+          } else {
+            yield* reportKeptCommandEnded(owner);
+          }
+        });
+        let detachedOutlivingExpiryFiber: Fiber.Fiber<void> | undefined;
+        let detachedOutlivingExpiryGeneration = -1;
+        ensureDetachedOutlivingExpiryLoop = Effect.fnUntraced(function* () {
+          const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
+          if (
+            detachedOutlivingExpiryFiber !== undefined &&
+            detachedOutlivingExpiryGeneration === runtimeGeneration
+          ) {
+            return;
+          }
+          const previousFiber = detachedOutlivingExpiryFiber;
+          detachedOutlivingExpiryFiber = undefined;
+          if (previousFiber !== undefined) {
+            yield* Fiber.interrupt(previousFiber).pipe(Effect.ignore);
+          }
+          detachedOutlivingExpiryGeneration = runtimeGeneration;
+          const fiber = yield* Effect.gen(function* () {
+            while (true) {
+              const now = yield* Clock.currentTimeMillis;
+              const detached = yield* Ref.get(detachedOutlivingCommands);
+              let earliestExpiry: number | undefined;
+              for (const [, entry] of detached) {
+                if (entry.terminalStatus !== null) continue;
+                const expiresAt = entry.lastActivityAt + detachedOutlivingCommandHoldMillis;
+                if (earliestExpiry === undefined || expiresAt < earliestExpiry) {
+                  earliestExpiry = expiresAt;
+                }
+              }
+              if (earliestExpiry === undefined) return;
+              const remaining = earliestExpiry - now;
+              if (remaining > 0) {
+                yield* Effect.sleep(Duration.millis(remaining));
+                continue;
+              }
+              const expired = yield* runRuntimeCallbackAtGeneration(
+                runtimeGeneration,
+                Effect.gen(function* () {
+                  const checkNow = yield* Clock.currentTimeMillis;
+                  const current = yield* Ref.get(detachedOutlivingCommands);
+                  const expiredOwners = new Set<ActiveAcpTurn>();
+                  const remainingMap = new Map(current);
+                  for (const [toolCallId, entry] of current) {
+                    if (entry.terminalStatus !== null) continue;
+                    if (checkNow - entry.lastActivityAt < detachedOutlivingCommandHoldMillis) {
+                      continue;
+                    }
+                    entry.terminalStatus = "failed";
+                    runningWireCommands.delete(
+                      sessionScopedId(entry.owner.nativeThreadId, toolCallId),
+                    );
+                    const tool = entry.owner.tools.get(toolCallId);
+                    if (tool !== undefined) {
+                      // Update stored tool status to failed and keep a bounded tombstone entry so
+                      // late chunks/updates for this expired command never leak into a later turn.
+                      yield* emitTool(entry.owner, { ...tool, status: "failed" }, "failed");
+                    }
+                    expiredOwners.add(entry.owner);
+                  }
+                  if (expiredOwners.size > 0) {
+                    yield* Ref.set(
+                      detachedOutlivingCommands,
+                      pruneEndedDetachedOutliving(remainingMap),
+                    );
+                    const active = yield* Ref.get(activeTurn);
+                    for (const owner of expiredOwners) {
+                      yield* onDetachedOutlivingCommandEnded(owner, active, "expired");
+                    }
+                  }
+                  return true;
+                }),
+              );
+              if (Option.isNone(expired)) return;
+            }
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (detachedOutlivingExpiryGeneration === runtimeGeneration) {
+                  detachedOutlivingExpiryFiber = undefined;
+                }
+              }),
+            ),
+            Effect.forkIn(sessionScope),
+          );
+          detachedOutlivingExpiryFiber = fiber;
+        });
+
+        const reconcileLinkedSyntheticTerminals = Effect.fnUntraced(function* (input: {
+          readonly sessionId: string;
+          readonly toolCallId: string;
+          readonly terminalIds: ReadonlyArray<string>;
+          readonly newlyLinkedTerminalIds: ReadonlySet<string>;
+        }) {
+          const active = yield* Ref.get(activeTurn);
+          const detachedOutliving = yield* Ref.get(detachedOutlivingCommands);
+          const rootSessionId = yield* Ref.get(activeSessionId);
+          const outlivingTarget =
+            input.sessionId === rootSessionId ? detachedOutliving.get(input.toolCallId) : undefined;
+          let settledActiveOrphan = false;
+          let matchedActiveOrphan = false;
+          for (const terminalId of input.terminalIds) {
+            const syntheticToolCallId = `acp-agent-terminal:${terminalId}`;
+            const terminalKey = sessionScopedId(input.sessionId, terminalId);
+            const terminalState = agentTerminalsById.get(terminalKey);
+            const resolvedStatus =
+              terminalState?.exitStatus !== undefined && terminalState.exitStatus.exitCode !== 0
+                ? ("failed" as const)
+                : ("completed" as const);
+            if (active !== null && !active.finalized && active.nativeThreadId === input.sessionId) {
+              const orphan = active.tools.get(syntheticToolCallId);
+              const orphanStatus = orphan === undefined ? undefined : toolStatus(orphan.status);
+              if (orphan !== undefined) {
+                matchedActiveOrphan = true;
+                if (orphanStatus === "pending" || orphanStatus === "running") {
+                  yield* emitTool(active, { ...orphan, status: resolvedStatus }, resolvedStatus);
+                  settledActiveOrphan = true;
+                }
+              }
+            }
+            if (input.sessionId === rootSessionId) {
+              const syntheticDetached = detachedOutliving.get(syntheticToolCallId);
+              if (syntheticDetached !== undefined && syntheticDetached.terminalStatus === null) {
+                syntheticDetached.terminalStatus = resolvedStatus;
+                const syntheticTool = syntheticDetached.owner.tools.get(syntheticToolCallId);
+                if (syntheticTool !== undefined) {
+                  yield* emitTool(
+                    syntheticDetached.owner,
+                    { ...syntheticTool, status: resolvedStatus },
+                    resolvedStatus,
+                  );
+                }
+                yield* onDetachedOutlivingCommandEnded(
+                  syntheticDetached.owner,
+                  active,
+                  "completed",
+                );
+              }
+            }
+            if (
+              outlivingTarget !== undefined &&
+              input.newlyLinkedTerminalIds.has(terminalId) &&
+              terminalState !== undefined &&
+              terminalState.output.length > 0
+            ) {
+              const previous = outlivingTarget.owner.tools.get(input.toolCallId);
+              if (previous !== undefined) {
+                const updated = clampDetachedToolStatus(
+                  outlivingTarget,
+                  previous,
+                  setToolOutputText(
+                    previous,
+                    terminalState.output.slice(-MAX_AGENT_TERMINAL_OUTPUT_CHARS),
+                  ),
+                );
+                yield* emitTool(outlivingTarget.owner, updated);
+                const current = outlivingTarget.owner.tools.get(input.toolCallId);
+                if (
+                  outlivingTarget.terminalStatus === null &&
+                  current !== undefined &&
+                  toolCallVisibleOutputChanged(previous, current)
+                ) {
+                  const outputAt =
+                    agentTerminalLastOutputAtById.get(terminalKey) ??
+                    (yield* Clock.currentTimeMillis);
+                  if (outputAt > outlivingTarget.lastActivityAt) {
+                    outlivingTarget.lastActivityAt = outputAt;
+                  }
+                }
+              }
+            }
+          }
+          const hasValidVerification =
+            active !== null &&
+            active.unsettledReplyVerifyFiber !== undefined &&
+            active.unsettledReplyVerifyActivitySeq === promptActivitySeq;
+          if (
+            (settledActiveOrphan || (matchedActiveOrphan && !hasValidVerification)) &&
+            active !== null &&
+            !active.finalized &&
+            !active.replyOpen &&
+            active.replyUsageReceived
+          ) {
+            yield* scheduleUnsettledReplyVerification(active);
+          }
+        });
+
+        const applyToolCallContentChunk = Effect.fnUntraced(function* (
+          owner: ActiveAcpTurn,
+          update: Extract<
+            EffectAcpSchema.SessionUpdate,
+            { readonly sessionUpdate: "tool_call_content_chunk" }
+          >,
+        ) {
+          if (update.content.type === "terminal") {
+            const existingTerminal = agentTerminalsById.get(
+              sessionScopedId(owner.nativeThreadId, update.content.terminalId),
+            );
+            if (existingTerminal !== undefined && existingTerminal.output.length > 0) {
+              const previous = owner.tools.get(update.toolCallId) ?? {
+                toolCallId: update.toolCallId,
+                kind: "execute" as const,
+                title: existingTerminal.command ?? "Terminal",
+                status: "inProgress" as const,
+                ...(existingTerminal.command === undefined
+                  ? {}
+                  : { command: existingTerminal.command }),
+                data: { toolCallId: update.toolCallId },
+              };
+              yield* emitTool(
+                owner,
+                setToolOutputText(
+                  previous,
+                  existingTerminal.output.slice(-MAX_AGENT_TERMINAL_OUTPUT_CHARS),
+                ),
+              );
+            }
+            return;
+          }
+          if (update.content.type === "diff") {
+            if (!acpDiffBlockHasContent(update.content)) return;
+            const previous = owner.tools.get(update.toolCallId) ?? {
+              toolCallId: update.toolCallId,
+              kind: "edit" as const,
+              status: "inProgress" as const,
+              data: { toolCallId: update.toolCallId },
+            };
+            const existingContent = Array.isArray(previous.data.content)
+              ? previous.data.content.filter((entry) => {
+                  const record = unknownRecord(entry);
+                  return !(
+                    record?.type === "diff" &&
+                    unknownRecord(record.patch)?.format === "omitted" &&
+                    !("path" in record) &&
+                    !("changes" in record)
+                  );
+                })
+              : [];
+            existingContent.push(update.content);
+            const diffPath =
+              !("changes" in update.content) && update.content.path.trim().length > 0
+                ? update.content.path.trim()
+                : undefined;
+            const existingLocations = Array.isArray(previous.data.locations)
+              ? [...previous.data.locations]
+              : [];
+            // Place the chunk diff's path first so fileName matches its patch header even when
+            // previous locations already held an earlier file path.
+            const nextLocations =
+              diffPath === undefined
+                ? previous.data.locations
+                : [
+                    { path: diffPath },
+                    ...existingLocations.filter((entry) => unknownRecord(entry)?.path !== diffPath),
+                  ];
+            yield* emitTool(owner, {
+              ...previous,
+              data: {
+                ...previous.data,
+                content: existingContent,
+                ...(nextLocations === undefined ? {} : { locations: nextLocations }),
+              },
+            });
+            return;
+          }
+          const text =
+            update.content.type === "content"
+              ? acpContentBlockDisplayText(update.content.content)
+              : undefined;
+          if (text === undefined || text.length === 0) return;
+          const previous = owner.tools.get(update.toolCallId) ?? {
+            toolCallId: update.toolCallId,
+            status: "inProgress" as const,
+            data: { toolCallId: update.toolCallId },
+          };
+          // Text chunks extend the content list so a later content replacement still shows.
+          yield* emitTool(
+            owner,
+            previous.data.rawOutput === undefined
+              ? {
+                  ...previous,
+                  data: {
+                    ...previous.data,
+                    content: appendToolContentText(previous.data.content, text),
+                  },
+                }
+              : appendToolOutputText(previous, text),
+          );
+        });
+
+        const hasDetachedBackgroundTool = (
+          detachedBackground: ReadonlyMap<string, ActiveAcpTurn>,
+          toolCallId: string,
+        ): boolean =>
+          [...detachedBackground.values()].some(
+            (turn) => turn.tools.get(toolCallId)?.backgroundCommandTaskId !== undefined,
+          );
+
+        const normalizedTerminalToolStatus = (
+          notification: EffectAcpSchema.SessionNotification,
+        ): "completed" | "failed" | undefined => {
+          const update = notification.update;
+          if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
+            return undefined;
+          }
+          const rawStatus = normalizeToolCallStatus(update.status);
+          if (rawStatus !== "completed" && rawStatus !== "failed") return undefined;
+          if (update.status === "cancelled" || flavor.normalizeToolCall === undefined) {
+            return rawStatus;
+          }
+          for (const event of parseSessionUpdateEvent(notification).events) {
+            if (event._tag !== "ToolCallUpdated") continue;
+            const normalized = flavor.normalizeToolCall(event.toolCall);
+            if (normalized.status === "completed" || normalized.status === "failed") {
+              return normalized.status;
+            }
+          }
+          return undefined;
+        };
+
+        const toolUpdateHasPatchPayload = (
+          update: Extract<
+            EffectAcpSchema.SessionUpdate,
+            { readonly sessionUpdate: "tool_call" | "tool_call_update" }
+          >,
+          knownTerminalIds: ReadonlyArray<string>,
+          currentTerminalIds: ReadonlyArray<string>,
+          appendTerminalsOnly = false,
+        ): boolean => {
+          if (update.rawOutput !== undefined) return true;
+          if (update.locations !== undefined) return true;
+          if (update.content === null) return true;
+          if (update.content === undefined) return false;
+          if (update.content.length === 0) return true;
+          const incomingTerminalIds = update.content
+            .filter((block) => block.type === "terminal")
+            .map((block) => block.terminalId);
+          if (
+            !appendTerminalsOnly &&
+            currentTerminalIds.some((id) => !incomingTerminalIds.includes(id))
+          ) {
+            return true;
+          }
+          return update.content.some((block) =>
+            block.type === "terminal"
+              ? !knownTerminalIds.includes(block.terminalId)
+              : block.type === "content"
+                ? (acpContentBlockDisplayText(block.content)?.length ?? 0) > 0
+                : block.type === "diff"
+                  ? acpDiffBlockHasContent(block)
+                  : true,
+          );
+        };
+
+        const isNonTerminalToolReplayUpdate = (
+          notification: EffectAcpSchema.SessionNotification,
+          knownTerminalIds: ReadonlyArray<string>,
+          currentTerminalIds: ReadonlyArray<string>,
+          appendTerminalsOnly = false,
+        ): boolean => {
+          const update = notification.update;
+          if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+            if (update.status === null) return true;
+            const normalized = normalizeToolCallStatus(update.status);
+            if (normalized === "pending" || normalized === "inProgress") return true;
+            if (normalized === "completed" || normalized === "failed") {
+              return normalizedTerminalToolStatus(notification) === undefined;
+            }
+            // Omitted status on an already-terminal tool is a replay unless it carries a real
+            // output/content/diff/locations patch, explicit clear, or terminal-list shrink.
+            return !toolUpdateHasPatchPayload(
+              update,
+              knownTerminalIds,
+              currentTerminalIds,
+              appendTerminalsOnly,
+            );
+          }
+          return (
+            update.sessionUpdate === "tool_call_content_chunk" &&
+            update.content.type === "terminal" &&
+            knownTerminalIds.includes(update.content.terminalId)
+          );
+        };
+
+        const isRedundantOrConflictingTerminalReplay = (
+          notification: EffectAcpSchema.SessionNotification,
+          currentTerminalStatus: "completed" | "failed",
+          knownTerminalIds: ReadonlyArray<string>,
+          currentTerminalIds: ReadonlyArray<string>,
+          appendTerminalsOnly = false,
+        ): boolean => {
+          if (
+            isNonTerminalToolReplayUpdate(
+              notification,
+              knownTerminalIds,
+              currentTerminalIds,
+              appendTerminalsOnly,
+            )
+          ) {
+            return true;
+          }
+          const update = notification.update;
+          if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
+            return false;
+          }
+          const incomingTerminal = normalizedTerminalToolStatus(notification);
+          if (incomingTerminal !== undefined && incomingTerminal !== currentTerminalStatus) {
+            return true;
+          }
+          // Once already terminal, drop no-payload duplicate status/terminal-link replays so they
+          // cannot emit duplicate events or overwrite existing content/output.
+          return !toolUpdateHasPatchPayload(
+            update,
+            knownTerminalIds,
+            currentTerminalIds,
+            appendTerminalsOnly,
+          );
+        };
+
+        const isPostTerminalWakePatch = (
+          notification: EffectAcpSchema.SessionNotification,
+          wakeState: "completed" | "failed",
+          knownTerminalIds: ReadonlyArray<string>,
+          currentTerminalIds: ReadonlyArray<string>,
+          appendTerminalsOnly = false,
+        ): boolean => {
+          if (
+            isRedundantOrConflictingTerminalReplay(
+              notification,
+              wakeState,
+              knownTerminalIds,
+              currentTerminalIds,
+              appendTerminalsOnly,
+            )
+          ) {
+            return false;
+          }
+          const update = notification.update;
+          if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+            return toolUpdateHasPatchPayload(
+              update,
+              knownTerminalIds,
+              currentTerminalIds,
+              appendTerminalsOnly,
+            );
+          }
+          if (update.sessionUpdate === "tool_call_content_chunk") {
+            return (
+              (update.content.type === "terminal" &&
+                !knownTerminalIds.includes(update.content.terminalId)) ||
+              (update.content.type === "content" &&
+                (acpContentBlockDisplayText(update.content.content)?.length ?? 0) > 0) ||
+              (update.content.type === "diff" && acpDiffBlockHasContent(update.content))
+            );
+          }
+          return false;
+        };
+
+        const matchesKnownTerminalsOrNone = (
+          sessionId: string,
+          update: EffectAcpSchema.SessionUpdate,
+          knownTerminalIds: ReadonlyArray<string>,
+        ): boolean => {
+          if (update.sessionUpdate !== "tool_call") return true;
+          const embedded = embeddedTerminalIdsFromSessionUpdate({ sessionId, update });
+          return (
+            embedded === undefined ||
+            embedded.terminalIds.length === 0 ||
+            embedded.terminalIds.every((id) => knownTerminalIds.includes(id))
+          );
+        };
+
+        const wakeBufferToolState = (
+          entries: ReadonlyArray<EffectAcpSchema.SessionNotification>,
+          sessionId: string,
+          toolCallId: string,
+        ): "none" | "open" | "completed" | "failed" => {
+          let state: "none" | "open" | "completed" | "failed" = "none";
+          for (const entry of entries) {
+            if (entry.sessionId !== sessionId) continue;
+            const update = entry.update;
+            if (
+              (update.sessionUpdate === "tool_call" ||
+                update.sessionUpdate === "tool_call_update" ||
+                update.sessionUpdate === "tool_call_content_chunk") &&
+              update.toolCallId === toolCallId
+            ) {
+              const terminal = normalizedTerminalToolStatus(entry);
+              if (terminal !== undefined) {
+                state = terminal;
+              } else if (state === "none") {
+                state = "open";
+              }
+            }
+          }
+          return state;
+        };
+
+        const appendWakeBufferNotification = (
+          current: ReadonlyArray<EffectAcpSchema.SessionNotification>,
+          notification: EffectAcpSchema.SessionNotification,
+        ): Array<EffectAcpSchema.SessionNotification> => {
+          const update = notification.update;
+          const isUpdateForExistingWakeTool =
+            (update.sessionUpdate === "tool_call" ||
+              update.sessionUpdate === "tool_call_update" ||
+              update.sessionUpdate === "tool_call_content_chunk") &&
+            wakeBufferToolState(current, notification.sessionId, update.toolCallId) !== "none";
+          if (!isUpdateForExistingWakeTool) {
+            return [...current, notification];
+          }
+          // Insert before any trailing usage_update that already closed the idle wake reply so
+          // asynchronous tool completions or post-terminal patches settle in 3 s instead of 120 s.
+          let insertAt = current.length;
+          while (
+            insertAt > 0 &&
+            current[insertAt - 1]?.sessionId === notification.sessionId &&
+            current[insertAt - 1]?.update.sessionUpdate === "usage_update"
+          ) {
+            insertAt -= 1;
+          }
+          return [...current.slice(0, insertAt), notification, ...current.slice(insertAt)];
+        };
+
+        const isAlreadyTerminalToolState = (
+          sessionId: string,
+          toolCallId: string,
+          active: ActiveAcpTurn | null,
+          rootSessionId: string | null,
+          detachedOutliving: ReadonlyMap<string, DetachedOutlivingCommandEntry>,
+          bufferedWake: ReadonlyArray<EffectAcpSchema.SessionNotification>,
+        ): boolean => {
+          if (active !== null && !active.finalized && active.nativeThreadId === sessionId) {
+            const activeTool = active.tools.get(toolCallId);
+            if (activeTool !== undefined) {
+              const status = toolStatus(activeTool.status);
+              return status === "completed" || status === "failed";
+            }
+          }
+          if (
+            sessionId === rootSessionId &&
+            (detachedOutliving.get(toolCallId)?.terminalStatus ?? null) !== null
+          ) {
+            return true;
+          }
+          const wakeState = wakeBufferToolState(bufferedWake, sessionId, toolCallId);
+          return wakeState === "completed" || wakeState === "failed";
+        };
+
+        const stripPreviouslyDetachedTerminals = (
+          notification: EffectAcpSchema.SessionNotification,
+          active: ActiveAcpTurn | null,
+          rootSessionId: string | null,
+          detachedOutliving: ReadonlyMap<string, DetachedOutlivingCommandEntry>,
+          bufferedWake: ReadonlyArray<EffectAcpSchema.SessionNotification>,
+        ): {
+          readonly notification: EffectAcpSchema.SessionNotification;
+          readonly appendTerminalsOnly: boolean;
+        } => {
+          const update = notification.update;
+          if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
+            return { notification, appendTerminalsOnly: false };
+          }
+          if (!Array.isArray(update.content) || update.content.length === 0) {
+            return { notification, appendTerminalsOnly: false };
+          }
+          if (
+            !isAlreadyTerminalToolState(
+              notification.sessionId,
+              update.toolCallId,
+              active,
+              rootSessionId,
+              detachedOutliving,
+              bufferedWake,
+            )
+          ) {
+            return { notification, appendTerminalsOnly: false };
+          }
+          const toolCallKey = sessionScopedId(notification.sessionId, update.toolCallId);
+          const remembered = embeddedTerminalsByToolCallId.get(toolCallKey);
+          const allTerminalIds =
+            remembered?.allTerminalIds ??
+            evictedEmbeddedToolHistory.get(toolCallKey)?.allTerminalIds ??
+            [];
+          if (allTerminalIds.length === 0) {
+            return { notification, appendTerminalsOnly: false };
+          }
+          const allTerminalIdSet = new Set(allTerminalIds);
+          const currentTerminalIdSet = new Set(remembered?.terminalIds ?? []);
+          const previouslyDetached = new Set(
+            allTerminalIds.filter((id) => !currentTerminalIdSet.has(id)),
+          );
+          if (previouslyDetached.size === 0) {
+            return { notification, appendTerminalsOnly: false };
+          }
+          if (
+            !update.content.some(
+              (entry) => entry.type === "terminal" && previouslyDetached.has(entry.terminalId),
+            )
+          ) {
+            return { notification, appendTerminalsOnly: false };
+          }
+          // A notification citing a previously detached terminal carries a stale terminal list;
+          // strip all already-known terminal blocks (and empty text/diff placeholders) so it
+          // neither reactivates retired terminals, shrinks away newer live links, nor wipes output.
+          const filteredContent = update.content.filter((entry) =>
+            entry.type === "terminal"
+              ? !allTerminalIdSet.has(entry.terminalId)
+              : entry.type === "content"
+                ? (acpContentBlockDisplayText(entry.content)?.length ?? 0) > 0
+                : entry.type === "diff"
+                  ? acpDiffBlockHasContent(entry)
+                  : true,
+          );
+          if (filteredContent.length === 0) {
+            const { content: _omitted, ...rest } = update;
+            return {
+              notification: { ...notification, update: rest },
+              appendTerminalsOnly: true,
+            };
+          }
+          return {
+            notification: {
+              ...notification,
+              update: { ...update, content: filteredContent },
+            },
+            appendTerminalsOnly: true,
+          };
+        };
+
+        const isPendingWakeBufferToolNotification = (
+          notification: EffectAcpSchema.SessionNotification,
+          active: ActiveAcpTurn | null,
+          rootSessionId: string | null,
+          detachedOutliving: ReadonlyMap<string, DetachedOutlivingCommandEntry>,
+          detachedBackground: ReadonlyMap<string, ActiveAcpTurn>,
+          bufferedWake: ReadonlyArray<EffectAcpSchema.SessionNotification>,
+          appendTerminalsOnly = false,
+        ): boolean => {
+          const update = notification.update;
+          if (notification.sessionId !== rootSessionId) return false;
+          if (active === null || active.finalized) return false;
+          if (
+            update.sessionUpdate !== "tool_call" &&
+            update.sessionUpdate !== "tool_call_update" &&
+            update.sessionUpdate !== "tool_call_content_chunk"
+          ) {
+            return false;
+          }
+          if (active.tools.has(update.toolCallId)) return false;
+          if (detachedOutliving.has(update.toolCallId)) return false;
+          if (hasDetachedBackgroundTool(detachedBackground, update.toolCallId)) return false;
+          const wakeState = wakeBufferToolState(
+            bufferedWake,
+            notification.sessionId,
+            update.toolCallId,
+          );
+          if (wakeState === "open") return true;
+          if (wakeState === "completed" || wakeState === "failed") {
+            const toolCallKey = sessionScopedId(notification.sessionId, update.toolCallId);
+            const remembered = embeddedTerminalsByToolCallId.get(toolCallKey);
+            const knownTerminalIds =
+              remembered?.allTerminalIds ??
+              evictedEmbeddedToolHistory.get(toolCallKey)?.allTerminalIds ??
+              [];
+            const currentTerminalIds = remembered?.terminalIds ?? [];
+            return isPostTerminalWakePatch(
+              notification,
+              wakeState,
+              knownTerminalIds,
+              currentTerminalIds,
+              appendTerminalsOnly,
+            );
+          }
+          return false;
+        };
+
+        const isHistoricalEmbeddedTool = (
+          sessionId: string,
+          toolCallId: string,
+          active: ActiveAcpTurn | null,
+          detachedOutliving: ReadonlyMap<string, DetachedOutlivingCommandEntry>,
+          bufferedWake: ReadonlyArray<EffectAcpSchema.SessionNotification>,
+          update: EffectAcpSchema.SessionUpdate,
+          appendTerminalsOnly = false,
+        ): boolean => {
+          const toolCallKey = sessionScopedId(sessionId, toolCallId);
+          const remembered = embeddedTerminalsByToolCallId.get(toolCallKey);
+          const evicted = evictedEmbeddedToolHistory.get(toolCallKey);
+          const knownTerminalIds = remembered?.allTerminalIds ?? evicted?.allTerminalIds ?? [];
+          const currentTerminalIds = remembered?.terminalIds ?? [];
+          const activeTool =
+            active !== null && !active.finalized && active.nativeThreadId === sessionId
+              ? active.tools.get(toolCallId)
+              : undefined;
+          if (activeTool !== undefined) {
+            const activeStatus = toolStatus(activeTool.status);
+            if (activeStatus !== "completed" && activeStatus !== "failed") {
+              return false;
+            }
+            // Once a tool on the active turn is already terminal, its status cannot be overturned
+            // or wiped by replays, contradictory terminals (even carrying new terminal IDs), or
+            // no-payload duplicate updates.
+            return isRedundantOrConflictingTerminalReplay(
+              { sessionId, update },
+              activeStatus,
+              knownTerminalIds,
+              currentTerminalIds,
+              appendTerminalsOnly,
+            );
+          }
+          // An open tool queued in wakeBuffer awaits continuation adoption; once already terminal
+          // in wakeBuffer, drop late replays and contradictory terminals both during a preempting
+          // turn and while idle.
+          const wakeState = wakeBufferToolState(bufferedWake, sessionId, toolCallId);
+          if (wakeState === "open") return false;
+          if (wakeState === "completed" || wakeState === "failed") {
+            if (active !== null) {
+              return true;
+            }
+            return isRedundantOrConflictingTerminalReplay(
+              { sessionId, update },
+              wakeState,
+              knownTerminalIds,
+              currentTerminalIds,
+              appendTerminalsOnly,
+            );
+          }
+          // Cross-turn unlinked tool IDs may be reused by providers/fixtures; only terminal-linked
+          // or detached-outliving prior-turn tools are treated as cross-turn history.
+          if (remembered !== undefined) {
+            const owner = remembered.owner;
+            const belongsToPriorTurn =
+              owner === undefined
+                ? active !== null
+                : owner !== active && owner.tools.has(toolCallId);
+            if (
+              belongsToPriorTurn &&
+              matchesKnownTerminalsOrNone(sessionId, update, remembered.allTerminalIds)
+            ) {
+              return true;
+            }
+          }
+          const evictedBelongsToPriorTurn =
+            evicted !== undefined &&
+            (evicted.ownerTurnId === null
+              ? active !== null
+              : evicted.ownerTurnId !== active?.providerTurnId);
+          if (
+            evictedBelongsToPriorTurn &&
+            matchesKnownTerminalsOrNone(sessionId, update, evicted.allTerminalIds)
+          ) {
+            return true;
+          }
+          // Fallback independent of the 256-entry terminal cache: if a prior turn still holds a
+          // detached outliving command, any already-recorded tool on that finalized turn belongs
+          // to that turn and must not resurrect onto a later active turn.
+          for (const entry of detachedOutliving.values()) {
+            const owner = entry.owner;
+            if (owner === active || !owner.finalized || owner.nativeThreadId !== sessionId) {
+              continue;
+            }
+            const priorTool = owner.tools.get(toolCallId);
+            if (priorTool === undefined) continue;
+            if (update.sessionUpdate !== "tool_call") return true;
+            const priorStatus = toolStatus(priorTool.status);
+            if (priorStatus === "completed" || priorStatus === "failed") {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        const isDroppedHistoricalToolNotification = (
+          notification: EffectAcpSchema.SessionNotification,
+          active: ActiveAcpTurn | null,
+          rootSessionId: string | null,
+          detachedOutliving: ReadonlyMap<string, DetachedOutlivingCommandEntry>,
+          detachedBackground: ReadonlyMap<string, ActiveAcpTurn>,
+          bufferedWake: ReadonlyArray<EffectAcpSchema.SessionNotification>,
+          appendTerminalsOnly = false,
+        ): boolean => {
+          const update = notification.update;
+          if (notification.sessionId !== rootSessionId) return false;
+          if (
+            update.sessionUpdate !== "tool_call" &&
+            update.sessionUpdate !== "tool_call_update" &&
+            update.sessionUpdate !== "tool_call_content_chunk"
+          ) {
+            return false;
+          }
+          const activeOwnsTool =
+            active !== null &&
+            !active.finalized &&
+            active.nativeThreadId === notification.sessionId &&
+            active.tools.has(update.toolCallId);
+          if (!activeOwnsTool && detachedOutliving.has(update.toolCallId)) return false;
+          if (!activeOwnsTool && hasDetachedBackgroundTool(detachedBackground, update.toolCallId)) {
+            return false;
+          }
+          return isHistoricalEmbeddedTool(
+            notification.sessionId,
+            update.toolCallId,
+            active,
+            detachedOutliving,
+            bufferedWake,
+            update,
+            appendTerminalsOnly,
+          );
+        };
+
+        const isDetachedCommandNotification = (
+          notification: EffectAcpSchema.SessionNotification,
+          active: ActiveAcpTurn | null,
+          rootSessionId: string | null,
+          detachedOutliving: ReadonlyMap<string, DetachedOutlivingCommandEntry>,
+          detachedBackground: ReadonlyMap<string, ActiveAcpTurn>,
+          bufferedWake: ReadonlyArray<EffectAcpSchema.SessionNotification>,
+          appendTerminalsOnly = false,
+        ): boolean => {
+          const update = notification.update;
+          if (notification.sessionId !== rootSessionId) return false;
+          if (
+            update.sessionUpdate === "terminal_update" ||
+            update.sessionUpdate === "terminal_output_chunk"
+          ) {
+            const terminalKey = sessionScopedId(notification.sessionId, update.terminalId);
+            const embeddedToolCallIds = toolCallIdsByAgentTerminalId.get(terminalKey);
+            if (embeddedToolCallIds !== undefined && embeddedToolCallIds.size > 0) {
+              const hasActiveTarget = [...embeddedToolCallIds].some((toolCallId) => {
+                if (active === null || active.finalized) return false;
+                if (active.tools.has(toolCallId)) return true;
+                return (
+                  embeddedTerminalsByToolCallId.get(
+                    sessionScopedId(notification.sessionId, toolCallId),
+                  )?.owner === active
+                );
+              });
+              if (hasActiveTarget) return false;
+              return [...embeddedToolCallIds].some((toolCallId) => {
+                if (detachedOutliving.has(toolCallId)) return true;
+                const rememberedOwner = embeddedTerminalsByToolCallId.get(
+                  sessionScopedId(notification.sessionId, toolCallId),
+                )?.owner;
+                return rememberedOwner !== active;
+              });
+            }
+            if (retiredLinkedTerminalKeys.has(terminalKey)) return true;
+            const syntheticToolCallId = `acp-agent-terminal:${update.terminalId}`;
+            return (
+              !(active?.finalized === false && active.tools.has(syntheticToolCallId)) &&
+              detachedOutliving.has(syntheticToolCallId)
+            );
+          }
+          if (
+            update.sessionUpdate !== "tool_call" &&
+            update.sessionUpdate !== "tool_call_update" &&
+            update.sessionUpdate !== "tool_call_content_chunk"
+          ) {
+            return false;
+          }
+          if (active?.finalized === false && active.tools.has(update.toolCallId)) return false;
+          if (detachedOutliving.has(update.toolCallId)) return true;
+          if (
+            isHistoricalEmbeddedTool(
+              notification.sessionId,
+              update.toolCallId,
+              active,
+              detachedOutliving,
+              bufferedWake,
+              update,
+              appendTerminalsOnly,
+            )
+          ) {
+            return true;
+          }
+          return hasDetachedBackgroundTool(detachedBackground, update.toolCallId);
+        };
+
         // Output and replays for a detached command land on its row, not in the wake buffer.
         const projectDetachedBackgroundCommand = Effect.fnUntraced(function* (
           notification: EffectAcpSchema.SessionNotification,
           active: ActiveAcpTurn | null,
         ) {
           const update = notification.update;
-          if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
+          if (
+            update.sessionUpdate !== "tool_call" &&
+            update.sessionUpdate !== "tool_call_update" &&
+            update.sessionUpdate !== "tool_call_content_chunk"
+          ) {
             return false;
           }
           if (active?.finalized === false && active.tools.has(update.toolCallId)) return false;
           if (notification.sessionId !== (yield* Ref.get(activeSessionId))) return false;
+          const outlivingEntry = (yield* Ref.get(detachedOutlivingCommands)).get(update.toolCallId);
+          if (outlivingEntry !== undefined) {
+            const outlivingOwner = outlivingEntry.owner;
+            const previousTool = outlivingOwner.tools.get(update.toolCallId);
+            const wasActive = outlivingEntry.terminalStatus === null;
+            const isTerminalLinkChunk =
+              update.sessionUpdate === "tool_call_content_chunk" &&
+              update.content.type === "terminal";
+            if (!isTerminalLinkChunk) {
+              if (update.sessionUpdate === "tool_call_content_chunk") {
+                yield* applyToolCallContentChunk(outlivingOwner, update);
+              } else {
+                for (const event of parseSessionUpdateEvent(notification).events) {
+                  if (event._tag === "ToolCallUpdated") {
+                    yield* emitTool(
+                      outlivingOwner,
+                      clampDetachedToolStatus(
+                        outlivingEntry,
+                        outlivingOwner.tools.get(update.toolCallId),
+                        event.toolCall,
+                      ),
+                    );
+                  }
+                }
+              }
+            }
+            const updatedTool = outlivingOwner.tools.get(update.toolCallId);
+            const updatedStatus =
+              updatedTool === undefined ? "completed" : toolStatus(updatedTool.status);
+            if (updatedStatus === "pending" || updatedStatus === "running") {
+              if (
+                !isTerminalLinkChunk &&
+                wasActive &&
+                updatedTool !== undefined &&
+                (previousTool === undefined ||
+                  toolCallVisibleOutputChanged(previousTool, updatedTool))
+              ) {
+                outlivingEntry.lastActivityAt = yield* Clock.currentTimeMillis;
+              }
+            } else if (wasActive) {
+              outlivingEntry.terminalStatus =
+                updatedStatus === "completed" ? "completed" : "failed";
+              // Trigger active-turn verification or idle cleanup only on the first transition
+              // out of running so repeated terminal updates cannot reset timers.
+              yield* onDetachedOutlivingCommandEnded(outlivingOwner, active, "completed");
+            }
+            return true;
+          }
           const owner = [...(yield* Ref.get(detachedBackgroundCommands)).values()].find(
             (turn) => turn.tools.get(update.toolCallId)?.backgroundCommandTaskId !== undefined,
           );
           if (owner === undefined) return false;
-          for (const event of parseSessionUpdateEvent(notification).events) {
-            if (event._tag === "ToolCallUpdated") yield* emitTool(owner, event.toolCall);
+          if (update.sessionUpdate === "tool_call_content_chunk") {
+            yield* applyToolCallContentChunk(owner, update);
+          } else {
+            for (const event of parseSessionUpdateEvent(notification).events) {
+              if (event._tag === "ToolCallUpdated") yield* emitTool(owner, event.toolCall);
+            }
           }
           return true;
         });
@@ -5760,7 +7002,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             !isInTurnHandledAgentChatter &&
             acpPostSettleWakeShouldBuffer(notification, backgroundWorkRunning)
           ) {
-            yield* Ref.update(wakeBuffer, (current) => [...current, notification]);
+            yield* Ref.update(wakeBuffer, (current) =>
+              appendWakeBufferNotification(current, notification),
+            );
             buffered = true;
           }
           if (!acpPostSettleContinuationOfferEvidence(notification, flavor)) {
@@ -5819,23 +7063,74 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return false;
           }
           const terminalKey = sessionScopedId(notification.sessionId, update.terminalId);
-          const next = applyAcpAgentTerminalUpdate(agentTerminalsById.get(terminalKey), update);
+          const embeddedToolCallIds = toolCallIdsByAgentTerminalId.get(terminalKey);
+          const linked = embeddedToolCallIds !== undefined && embeddedToolCallIds.size > 0;
+          // Retired historical linked terminals must never resurrect as unlinked Turn 2 orphans or
+          // repopulate agentTerminalsById without an exitStatus.
+          if (!linked && retiredLinkedTerminalKeys.has(terminalKey)) {
+            return true;
+          }
+          const previousTerminal = agentTerminalsById.get(terminalKey);
+          const next = applyAcpAgentTerminalUpdate(previousTerminal, update);
           agentTerminalsById.set(terminalKey, next);
-          if (context === null || notification.sessionId !== context.nativeThreadId) return true;
+          agentTerminalMetaByKey.set(terminalKey, {
+            sessionId: notification.sessionId,
+            terminalId: update.terminalId,
+          });
+          const terminalOutputChanged =
+            next.output.length > 0 &&
+            (next.output !== (previousTerminal?.output ?? "") ||
+              next.outputBytes !== (previousTerminal?.outputBytes ?? 0));
+          if (terminalOutputChanged) {
+            agentTerminalLastOutputAtById.set(terminalKey, yield* Clock.currentTimeMillis);
+          }
           const status =
             next.exitStatus === undefined
               ? ("inProgress" as const)
               : next.exitStatus.exitCode === 0
                 ? ("completed" as const)
                 : ("failed" as const);
-          const embeddedToolCallIds = toolCallIdsByAgentTerminalId.get(terminalKey);
-          const linked = embeddedToolCallIds !== undefined && embeddedToolCallIds.size > 0;
           const projectedToolCallIds = linked
             ? [...embeddedToolCallIds]
             : [`acp-agent-terminal:${update.terminalId}`];
           const output = next.output.slice(-MAX_AGENT_TERMINAL_OUTPUT_CHARS);
+          const rootSessionId = yield* Ref.get(activeSessionId);
+          const detachedOutliving = yield* Ref.get(detachedOutlivingCommands);
+          let touchedActiveTurn = false;
+          let activeToolEnded = false;
           for (const toolCallId of projectedToolCallIds) {
-            const existing = context.tools.get(toolCallId);
+            const activeOwnsTool =
+              context !== null &&
+              notification.sessionId === context.nativeThreadId &&
+              context.tools.has(toolCallId);
+            const outlivingEntry =
+              !activeOwnsTool && notification.sessionId === rootSessionId
+                ? detachedOutliving.get(toolCallId)
+                : undefined;
+            const rememberedOwner = linked
+              ? embeddedTerminalsByToolCallId.get(
+                  sessionScopedId(notification.sessionId, toolCallId),
+                )?.owner
+              : undefined;
+            // Historical linked tools from prior finalized turns never fall back to the active turn.
+            const targetTurn = activeOwnsTool
+              ? context
+              : outlivingEntry !== undefined
+                ? outlivingEntry.owner
+                : linked
+                  ? rememberedOwner === context && context !== null
+                    ? context
+                    : null
+                  : context;
+            if (targetTurn === null || notification.sessionId !== targetTurn.nativeThreadId) {
+              continue;
+            }
+            const existing = targetTurn.tools.get(toolCallId);
+            const previousStatus = existing === undefined ? undefined : toolStatus(existing.status);
+            const wasActive =
+              outlivingEntry !== undefined
+                ? outlivingEntry.terminalStatus === null
+                : previousStatus === "pending" || previousStatus === "running";
             const seeded: AcpToolCallState =
               existing ??
               ({
@@ -5846,18 +7141,57 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 ...(next.command === undefined ? {} : { command: next.command }),
                 data: { toolCallId },
               } satisfies AcpToolCallState);
-            yield* emitTool(
-              context,
-              setToolOutputText(
-                {
-                  ...seeded,
-                  // An agent-reported tool owns its status; terminal state only drives the synthetic one.
-                  status: (linked ? existing?.status : undefined) ?? status,
-                  ...(next.command === undefined ? {} : { command: next.command }),
-                },
-                output,
-              ),
-            );
+            const toolWithCommand: AcpToolCallState = {
+              ...seeded,
+              // An agent-reported tool owns its status; terminal state only drives the synthetic one.
+              status: (linked ? existing?.status : undefined) ?? status,
+              ...(next.command === undefined ? {} : { command: next.command }),
+            };
+            const shouldApplyOutput =
+              terminalOutputChanged ||
+              existing === undefined ||
+              (update.sessionUpdate === "terminal_update" && update.output !== undefined);
+            const rawUpdatedTool = shouldApplyOutput
+              ? setToolOutputText(toolWithCommand, output)
+              : toolWithCommand;
+            const updatedTool =
+              outlivingEntry !== undefined
+                ? clampDetachedToolStatus(outlivingEntry, existing, rawUpdatedTool)
+                : rawUpdatedTool;
+            yield* emitTool(targetTurn, updatedTool);
+            const updatedStatus = toolStatus(updatedTool.status);
+            if (outlivingEntry !== undefined) {
+              if (updatedStatus === "pending" || updatedStatus === "running") {
+                if (wasActive && terminalOutputChanged) {
+                  outlivingEntry.lastActivityAt = yield* Clock.currentTimeMillis;
+                }
+              } else if (wasActive) {
+                outlivingEntry.terminalStatus =
+                  updatedStatus === "completed" ? "completed" : "failed";
+                yield* onDetachedOutlivingCommandEnded(outlivingEntry.owner, context, "completed");
+              }
+            } else {
+              touchedActiveTurn = true;
+              if (wasActive && updatedStatus !== "pending" && updatedStatus !== "running") {
+                activeToolEnded = true;
+              }
+            }
+          }
+          if (touchedActiveTurn) {
+            yield* notePromptProgress(notification);
+            const hasValidVerification =
+              context !== null &&
+              context.unsettledReplyVerifyFiber !== undefined &&
+              context.unsettledReplyVerifyActivitySeq === promptActivitySeq;
+            if (
+              (activeToolEnded || !hasValidVerification) &&
+              context !== null &&
+              !context.finalized &&
+              !context.replyOpen &&
+              context.replyUsageReceived
+            ) {
+              yield* scheduleUnsettledReplyVerification(context);
+            }
           }
           return true;
         });
@@ -5970,6 +7304,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             // The agent goes on with its reply once the request is answered.
                             if (flavor.replyEndsWithUsageUpdate === true) {
                               context.replyOpen = true;
+                              context.replyUsageReceived = false;
                               yield* cancelUnsettledReplyVerification(context);
                             }
                             yield* rearmDeferredFinalize(context);
@@ -6067,6 +7402,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return;
           if (yield* projectAgentTerminalUpdate(notification, context)) return;
           if (yield* projectDetachedBackgroundCommand(notification, context)) return;
+          yield* notePromptProgress(notification);
           if (flavor.replyEndsWithUsageUpdate === true) {
             if (context === null) {
               // A reply can end before its continuation run starts; replay its end with its output.
@@ -6079,14 +7415,36 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             } else if (context.nativeThreadId === notification.sessionId) {
               if (update.sessionUpdate === "usage_update") {
                 context.replyOpen = false;
+                context.replyUsageReceived = true;
                 if (context.promptSettled || unsettledReplyVerifyGraceMillis !== undefined) {
                   yield* idleReportedSubagents(context);
                 }
                 yield* rearmDeferredFinalize(context);
                 yield* scheduleUnsettledReplyVerification(context);
               } else if (acpRootSessionUpdateIngestsOutput(notification)) {
-                context.replyOpen = true;
-                yield* cancelUnsettledReplyVerification(context);
+                const existingTool =
+                  update.sessionUpdate === "tool_call" ||
+                  update.sessionUpdate === "tool_call_update" ||
+                  update.sessionUpdate === "tool_call_content_chunk"
+                    ? context.tools.get(update.toolCallId)
+                    : undefined;
+                const existingStatus =
+                  existingTool === undefined ? undefined : toolStatus(existingTool.status);
+                // After usage_update already closed a reply, duplicate terminal statuses,
+                // post-terminal output patches, or asynchronous completions of an already-drained
+                // continuation tool must not reopen the 120 s open-reply wait window.
+                const keepClosedReply =
+                  !context.replyOpen &&
+                  context.replyUsageReceived &&
+                  existingTool !== undefined &&
+                  (existingStatus === "completed" ||
+                    existingStatus === "failed" ||
+                    acpIsProviderContinuationMessage(context.input.message));
+                if (!keepClosedReply) {
+                  context.replyOpen = true;
+                  context.replyUsageReceived = false;
+                  yield* cancelUnsettledReplyVerification(context);
+                }
               }
             }
           }
@@ -6182,7 +7540,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 update.sessionUpdate === "user_message_chunk" ||
                 (update.sessionUpdate === "state_update" && update.state === "running"))
             ) {
-              yield* Ref.update(wakeBuffer, (current) => [...current, notification]);
+              yield* Ref.update(wakeBuffer, (current) =>
+                appendWakeBufferNotification(current, notification),
+              );
               yield* offerContinuationRun(notification.sessionId);
               return;
             }
@@ -6491,39 +7851,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               break;
             }
             case "tool_call_content_chunk": {
-              const text =
-                update.content.type === "content"
-                  ? acpContentBlockDisplayText(update.content.content)
-                  : update.content.type === "diff"
-                    ? "changes" in update.content
-                      ? update.content.patch?.text
-                      : update.content.newText
-                    : undefined;
-              if (text !== undefined) {
-                const previous = context.tools.get(update.toolCallId) ?? {
-                  toolCallId: update.toolCallId,
-                  status: "inProgress" as const,
-                  data: { toolCallId: update.toolCallId },
-                };
-                // Text chunks extend the content list so a later content replacement still shows.
-                yield* emitTool(
-                  context,
-                  update.content.type === "content" && previous.data.rawOutput === undefined
-                    ? {
-                        ...previous,
-                        data: {
-                          ...previous.data,
-                          content: appendToolContentText(previous.data.content, text),
-                        },
-                      }
-                    : previous.data.rawOutput === undefined
-                      ? setToolOutputText(
-                          previous,
-                          `${textFromUnknown(previous.data.content) ?? ""}${text}`,
-                        )
-                      : appendToolOutputText(previous, text),
-                );
-              }
+              yield* applyToolCallContentChunk(context, update);
               break;
             }
             case "compaction_summary_chunk": {
@@ -6612,7 +7940,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const parsed = parseSessionUpdateEvent(notification);
               for (const event of parsed.events) {
                 if (event._tag === "ToolCallUpdated") {
-                  yield* emitTool(context, event.toolCall, undefined, event.rawPayload);
+                  const previousTool = context.tools.get(event.toolCall.toolCallId);
+                  // A status-less full tool_call carrying post-terminal output gets fallbackStatus
+                  // "pending" from parseSessionUpdateEvent; preserve the existing terminal status.
+                  const toolCall =
+                    update.sessionUpdate === "tool_call" &&
+                    update.status === undefined &&
+                    (previousTool?.status === "completed" || previousTool?.status === "failed")
+                      ? { ...event.toolCall, status: previousTool.status }
+                      : event.toolCall;
+                  yield* emitTool(context, toolCall, undefined, event.rawPayload);
                 } else if (event._tag === "PlanUpdated") {
                   yield* emitPlan(context, event.payload, update.sessionUpdate !== "plan");
                 } else if (event._tag === "NoticeReceived") {
@@ -7371,7 +8708,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 );
                 return;
               }
-              yield* notePromptProgress(rawNotification);
               const nativePromptId = flavor.forkFromTurn?.nativeTurnId(rawNotification);
               if (nativePromptId !== undefined) {
                 const context = yield* Ref.get(activeTurn);
@@ -7383,23 +8719,332 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (injectedSteerId !== undefined) {
                 yield* Deferred.succeed(steerInjection(injectedSteerId), undefined);
               }
-              yield* markPromptStarted(rawNotification);
-              const embedded = embeddedTerminalIdsFromSessionUpdate(rawNotification);
+              const activeBeforeProjection = yield* Ref.get(activeTurn);
+              const detachedOutlivingBeforeProjection = yield* Ref.get(detachedOutlivingCommands);
+              const detachedBackgroundBeforeProjection = yield* Ref.get(detachedBackgroundCommands);
+              const wakeBufferBeforeProjection = yield* Ref.get(wakeBuffer);
+              const rootSessionIdBeforeProjection = yield* Ref.get(activeSessionId);
+              const makeEmbeddedTerminalProtection = (incoming: {
+                readonly toolCallId: string;
+                readonly terminalIds: ReadonlyArray<string>;
+                readonly detachedOwner: ActiveAcpTurn | undefined;
+                readonly isPendingWake: boolean;
+              }) => {
+                const active = activeBeforeProjection;
+                const detachedOutliving = detachedOutlivingBeforeProjection;
+                const rootSessionId = rootSessionIdBeforeProjection;
+                const activeDetachedOwners = new Set<ActiveAcpTurn>();
+                const protectedDetachedTerminalIds = new Set<string>();
+                for (const [toolCallId, entry] of detachedOutliving) {
+                  if (entry.terminalStatus === null) {
+                    activeDetachedOwners.add(entry.owner);
+                  }
+                  if (rootSessionId !== null) {
+                    const remembered = embeddedTerminalsByToolCallId.get(
+                      sessionScopedId(rootSessionId, toolCallId),
+                    );
+                    if (remembered !== undefined) {
+                      for (const terminalId of remembered.terminalIds) {
+                        protectedDetachedTerminalIds.add(terminalId);
+                      }
+                    }
+                  }
+                }
+                if (incoming.detachedOwner !== undefined) {
+                  for (const terminalId of incoming.terminalIds) {
+                    protectedDetachedTerminalIds.add(terminalId);
+                  }
+                }
+                const activeRunningTerminalIds = new Set<string>();
+                if (active !== null && !active.finalized) {
+                  for (const [toolCallId, tool] of active.tools) {
+                    const status = toolStatus(tool.status);
+                    if (status !== "pending" && status !== "running" && status !== "waiting") {
+                      continue;
+                    }
+                    const remembered = embeddedTerminalsByToolCallId.get(
+                      sessionScopedId(active.nativeThreadId, toolCallId),
+                    );
+                    if (remembered !== undefined) {
+                      for (const terminalId of remembered.terminalIds) {
+                        activeRunningTerminalIds.add(terminalId);
+                      }
+                    }
+                  }
+                  if (
+                    !incoming.isPendingWake &&
+                    rawNotification.sessionId === active.nativeThreadId &&
+                    incoming.detachedOwner === undefined
+                  ) {
+                    const incomingTool = active.tools.get(incoming.toolCallId);
+                    const incomingStatus =
+                      incomingTool === undefined ? undefined : toolStatus(incomingTool.status);
+                    if (
+                      incomingStatus === undefined ||
+                      incomingStatus === "pending" ||
+                      incomingStatus === "running" ||
+                      incomingStatus === "waiting"
+                    ) {
+                      for (const terminalId of incoming.terminalIds) {
+                        activeRunningTerminalIds.add(terminalId);
+                      }
+                    }
+                  }
+                }
+                return (entry: {
+                  readonly sessionId: string;
+                  readonly toolCallId: string;
+                  readonly terminalIds: ReadonlyArray<string>;
+                  readonly owner?: ActiveAcpTurn;
+                }): boolean => {
+                  const entryWakeState = wakeBufferToolState(
+                    wakeBufferBeforeProjection,
+                    entry.sessionId,
+                    entry.toolCallId,
+                  );
+                  if (entryWakeState === "open") {
+                    return true;
+                  }
+                  if (
+                    (entryWakeState === "completed" || entryWakeState === "failed") &&
+                    entry.terminalIds.some(
+                      (terminalId) =>
+                        (agentTerminalsById.get(sessionScopedId(entry.sessionId, terminalId))
+                          ?.output.length ?? 0) > 0,
+                    )
+                  ) {
+                    return true;
+                  }
+                  if (entry.sessionId === rootSessionId) {
+                    if (detachedOutliving.has(entry.toolCallId)) return true;
+                    if (entry.owner !== undefined && activeDetachedOwners.has(entry.owner)) {
+                      return true;
+                    }
+                    if (
+                      entry.owner !== undefined &&
+                      entry.owner !== active &&
+                      entry.terminalIds.some((id) => protectedDetachedTerminalIds.has(id))
+                    ) {
+                      return true;
+                    }
+                  }
+                  if (
+                    active !== null &&
+                    !active.finalized &&
+                    entry.owner === active &&
+                    entry.sessionId === active.nativeThreadId
+                  ) {
+                    if (entry.terminalIds.some((id) => activeRunningTerminalIds.has(id))) {
+                      return true;
+                    }
+                    const activeTool = active.tools.get(entry.toolCallId);
+                    if (activeTool === undefined) return true;
+                    const status = toolStatus(activeTool.status);
+                    return status === "pending" || status === "running" || status === "waiting";
+                  }
+                  return false;
+                };
+              };
+              const preserveSyntheticTerminalPlaceholders = (
+                resolved: EffectAcpSchema.SessionNotification,
+                normalized: EffectAcpSchema.SessionNotification,
+              ): EffectAcpSchema.SessionNotification => {
+                const resolvedUpdate = resolved.update;
+                const normalizedUpdate = normalized.update;
+                if (
+                  (resolvedUpdate.sessionUpdate !== "tool_call" &&
+                    resolvedUpdate.sessionUpdate !== "tool_call_update") ||
+                  (normalizedUpdate.sessionUpdate !== "tool_call" &&
+                    normalizedUpdate.sessionUpdate !== "tool_call_update") ||
+                  !Array.isArray(resolvedUpdate.content) ||
+                  !Array.isArray(normalizedUpdate.content) ||
+                  resolvedUpdate.content.length !== normalizedUpdate.content.length
+                ) {
+                  return normalized;
+                }
+                for (let index = 0; index < resolvedUpdate.content.length; index += 1) {
+                  const source = resolvedUpdate.content[index];
+                  const target = normalizedUpdate.content[index];
+                  if (
+                    isSyntheticTerminalPlaceholder(source) &&
+                    target !== undefined &&
+                    target.type === "content"
+                  ) {
+                    markSyntheticTerminalPlaceholder(target);
+                  }
+                }
+                return normalized;
+              };
+              const { notification: effectiveNotification, appendTerminalsOnly } =
+                stripPreviouslyDetachedTerminals(
+                  rawNotification,
+                  activeBeforeProjection,
+                  rootSessionIdBeforeProjection,
+                  detachedOutlivingBeforeProjection,
+                  wakeBufferBeforeProjection,
+                );
+              const embeddedOrClearedFromNotification = (
+                notification: EffectAcpSchema.SessionNotification,
+              ):
+                | {
+                    readonly toolCallId: string;
+                    readonly terminalIds: ReadonlyArray<string>;
+                  }
+                | undefined => {
+                const direct = embeddedTerminalIdsFromSessionUpdate(notification);
+                if (direct !== undefined) return direct;
+                const update = notification.update;
+                if (
+                  (update.sessionUpdate === "tool_call" ||
+                    update.sessionUpdate === "tool_call_update") &&
+                  (update.content === null ||
+                    (Array.isArray(update.content) && update.content.length === 0)) &&
+                  embeddedTerminalsByToolCallId.has(
+                    sessionScopedId(notification.sessionId, update.toolCallId),
+                  )
+                ) {
+                  return { toolCallId: update.toolCallId, terminalIds: [] };
+                }
+                return undefined;
+              };
+              // Updates for an open tool still sitting in a preserved wakeBuffer while a preempting
+              // user turn runs belong to the pending continuation turn, never the preempting turn.
+              if (
+                isPendingWakeBufferToolNotification(
+                  effectiveNotification,
+                  activeBeforeProjection,
+                  rootSessionIdBeforeProjection,
+                  detachedOutlivingBeforeProjection,
+                  detachedBackgroundBeforeProjection,
+                  wakeBufferBeforeProjection,
+                  appendTerminalsOnly,
+                )
+              ) {
+                const pendingEmbedded = embeddedOrClearedFromNotification(effectiveNotification);
+                if (pendingEmbedded !== undefined) {
+                  const newlyLinkedTerminalIds = rememberEmbeddedTerminals({
+                    ...pendingEmbedded,
+                    sessionId: effectiveNotification.sessionId,
+                    append:
+                      appendTerminalsOnly ||
+                      effectiveNotification.update.sessionUpdate === "tool_call_content_chunk",
+                    isProtected: makeEmbeddedTerminalProtection({
+                      toolCallId: pendingEmbedded.toolCallId,
+                      terminalIds: pendingEmbedded.terminalIds,
+                      detachedOwner: undefined,
+                      isPendingWake: true,
+                    }),
+                  });
+                  if (pendingEmbedded.terminalIds.length > 0) {
+                    yield* reconcileLinkedSyntheticTerminals({
+                      ...pendingEmbedded,
+                      sessionId: effectiveNotification.sessionId,
+                      newlyLinkedTerminalIds: new Set(newlyLinkedTerminalIds),
+                    });
+                  }
+                }
+                const pendingNotification =
+                  clientTerminals === undefined
+                    ? effectiveNotification
+                    : resolveEmbeddedTerminalContent(
+                        effectiveNotification,
+                        clientTerminals.readOutputSnapshot,
+                      );
+                const pendingNormalized = preserveSyntheticTerminalPlaceholders(
+                  pendingNotification,
+                  flavor.normalizeSessionUpdate?.(pendingNotification) ?? pendingNotification,
+                );
+                yield* Ref.update(wakeBuffer, (current) =>
+                  appendWakeBufferNotification(current, pendingNormalized),
+                );
+                return;
+              }
+              // Drop late replays for historical terminal-linked tools before mutating embedded
+              // terminal mappings, reconciling live Turn 2 synthetic terminals, or rewriting
+              // client terminal blocks into text.
+              if (
+                isDroppedHistoricalToolNotification(
+                  effectiveNotification,
+                  activeBeforeProjection,
+                  rootSessionIdBeforeProjection,
+                  detachedOutlivingBeforeProjection,
+                  detachedBackgroundBeforeProjection,
+                  wakeBufferBeforeProjection,
+                  appendTerminalsOnly,
+                )
+              ) {
+                return;
+              }
+              const isEndedDetachedOutliving =
+                effectiveNotification.sessionId === rootSessionIdBeforeProjection &&
+                (effectiveNotification.update.sessionUpdate === "tool_call" ||
+                  effectiveNotification.update.sessionUpdate === "tool_call_update" ||
+                  effectiveNotification.update.sessionUpdate === "tool_call_content_chunk") &&
+                !(
+                  activeBeforeProjection?.finalized === false &&
+                  activeBeforeProjection.tools.has(effectiveNotification.update.toolCallId)
+                ) &&
+                (detachedOutlivingBeforeProjection.get(effectiveNotification.update.toolCallId)
+                  ?.terminalStatus ?? null) !== null;
+              if (!isEndedDetachedOutliving) {
+                yield* markPromptStarted(effectiveNotification);
+              }
+              const embedded = isEndedDetachedOutliving
+                ? undefined
+                : embeddedOrClearedFromNotification(effectiveNotification);
               if (embedded !== undefined) {
-                rememberEmbeddedTerminals({
+                const active = activeBeforeProjection;
+                const detachedOutliving = detachedOutlivingBeforeProjection;
+                const rootSessionId = rootSessionIdBeforeProjection;
+                const activeOwnsTool =
+                  active !== null &&
+                  !active.finalized &&
+                  active.nativeThreadId === effectiveNotification.sessionId &&
+                  active.tools.has(embedded.toolCallId);
+                const detachedOwner =
+                  !activeOwnsTool && effectiveNotification.sessionId === rootSessionId
+                    ? detachedOutliving.get(embedded.toolCallId)?.owner
+                    : undefined;
+                const owner = activeOwnsTool
+                  ? active
+                  : detachedOwner !== undefined
+                    ? detachedOwner
+                    : active !== null &&
+                        !active.finalized &&
+                        active.nativeThreadId === effectiveNotification.sessionId
+                      ? active
+                      : undefined;
+                const newlyLinkedTerminalIds = rememberEmbeddedTerminals({
                   ...embedded,
-                  sessionId: rawNotification.sessionId,
+                  sessionId: effectiveNotification.sessionId,
+                  append:
+                    appendTerminalsOnly ||
+                    effectiveNotification.update.sessionUpdate === "tool_call_content_chunk",
+                  ...(owner === undefined ? {} : { owner }),
+                  isProtected: makeEmbeddedTerminalProtection({
+                    toolCallId: embedded.toolCallId,
+                    terminalIds: embedded.terminalIds,
+                    detachedOwner,
+                    isPendingWake: false,
+                  }),
                 });
+                if (embedded.terminalIds.length > 0) {
+                  yield* reconcileLinkedSyntheticTerminals({
+                    ...embedded,
+                    sessionId: effectiveNotification.sessionId,
+                    newlyLinkedTerminalIds: new Set(newlyLinkedTerminalIds),
+                  });
+                }
               }
               const notification =
                 clientTerminals === undefined
-                  ? rawNotification
+                  ? effectiveNotification
                   : resolveEmbeddedTerminalContent(
-                      rawNotification,
+                      effectiveNotification,
                       clientTerminals.readOutputSnapshot,
                     );
               if (notification.update.sessionUpdate === "available_commands_update") {
-                const sessionId = rawNotification.sessionId;
+                const sessionId = effectiveNotification.sessionId;
                 const advertisedCommands = notification.update.availableCommands;
                 yield* SubscriptionRef.update(advertisedCommandNames, (current) => {
                   const updated = new Map(current);
@@ -7423,7 +9068,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   ) ?? Effect.void
                 );
               }
-              const normalized = flavor.normalizeSessionUpdate?.(notification) ?? notification;
+              const normalized = preserveSyntheticTerminalPlaceholders(
+                notification,
+                flavor.normalizeSessionUpdate?.(notification) ?? notification,
+              );
               // Turn projection misses compactions that finish while idle or after settlement.
               if (
                 normalized.update.sessionUpdate === "compaction_update" &&
@@ -7448,11 +9096,81 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           rawNotification: EffectAcpSchema.SessionNotification,
         ) =>
           Effect.suspend(() => {
-            if (ACP_PROMPT_ACTIVITY_UPDATES.has(rawNotification.update.sessionUpdate)) {
+            const isIgnoredOrReplay =
+              flavor.ignoreSessionUpdate?.(rawNotification) === true ||
+              sessionUpdateIsReplay(rawNotification);
+            const activeUnsafe = Ref.getUnsafe(activeTurn);
+            const rootSessionIdUnsafe = Ref.getUnsafe(activeSessionId);
+            const detachedOutlivingUnsafe = Ref.getUnsafe(detachedOutlivingCommands);
+            const detachedBackgroundUnsafe = Ref.getUnsafe(detachedBackgroundCommands);
+            const wakeBufferUnsafe = Ref.getUnsafe(wakeBuffer);
+            const {
+              notification: effectiveUnsafe,
+              appendTerminalsOnly: appendTerminalsOnlyUnsafe,
+            } = stripPreviouslyDetachedTerminals(
+              rawNotification,
+              activeUnsafe,
+              rootSessionIdUnsafe,
+              detachedOutlivingUnsafe,
+              wakeBufferUnsafe,
+            );
+            const isPendingWakeTool =
+              !isIgnoredOrReplay &&
+              isPendingWakeBufferToolNotification(
+                effectiveUnsafe,
+                activeUnsafe,
+                rootSessionIdUnsafe,
+                detachedOutlivingUnsafe,
+                detachedBackgroundUnsafe,
+                wakeBufferUnsafe,
+                appendTerminalsOnlyUnsafe,
+              );
+            const isDroppedHistoricalTool =
+              !isIgnoredOrReplay &&
+              !isPendingWakeTool &&
+              isDroppedHistoricalToolNotification(
+                effectiveUnsafe,
+                activeUnsafe,
+                rootSessionIdUnsafe,
+                detachedOutlivingUnsafe,
+                detachedBackgroundUnsafe,
+                wakeBufferUnsafe,
+                appendTerminalsOnlyUnsafe,
+              );
+            if (
+              ACP_PROMPT_ACTIVITY_UPDATES.has(effectiveUnsafe.update.sessionUpdate) &&
+              !isIgnoredOrReplay &&
+              !isPendingWakeTool &&
+              !isDroppedHistoricalTool &&
+              !isDetachedCommandNotification(
+                effectiveUnsafe,
+                activeUnsafe,
+                rootSessionIdUnsafe,
+                detachedOutlivingUnsafe,
+                detachedBackgroundUnsafe,
+                wakeBufferUnsafe,
+                appendTerminalsOnlyUnsafe,
+              )
+            ) {
               promptActivitySeq += 1;
             }
             const isCurrentRuntime = handlerGeneration === Ref.getUnsafe(runtimeCallbackGeneration);
-            const update = rawNotification.update;
+            const update = effectiveUnsafe.update;
+            const isEndedDetachedOutlivingTool =
+              effectiveUnsafe.sessionId === rootSessionIdUnsafe &&
+              (update.sessionUpdate === "tool_call" ||
+                update.sessionUpdate === "tool_call_update") &&
+              !(activeUnsafe?.finalized === false && activeUnsafe.tools.has(update.toolCallId)) &&
+              (detachedOutlivingUnsafe.get(update.toolCallId)?.terminalStatus ?? null) !== null;
+            const isRetiredHistoricalTerminal =
+              (update.sessionUpdate === "terminal_update" ||
+                update.sessionUpdate === "terminal_output_chunk") &&
+              !toolCallIdsByAgentTerminalId.has(
+                sessionScopedId(effectiveUnsafe.sessionId, update.terminalId),
+              ) &&
+              retiredLinkedTerminalKeys.has(
+                sessionScopedId(effectiveUnsafe.sessionId, update.terminalId),
+              );
             // A replacement can replay user history during session activation.
             const isReplacementUserHistory =
               isCurrentRuntime &&
@@ -7460,10 +9178,50 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               handlerGeneration !== recoveringEmptyReply.generation &&
               (update.sessionUpdate === "user_message_chunk" ||
                 update.sessionUpdate === "user_message");
+            const isTerminalWireToolStatus =
+              (update.sessionUpdate === "tool_call" ||
+                update.sessionUpdate === "tool_call_update") &&
+              (() => {
+                const normalized = normalizeToolCallStatus(update.status);
+                return normalized === "completed" || normalized === "failed";
+              })();
+            const isAlreadyTerminalTool =
+              (update.sessionUpdate === "tool_call" ||
+                update.sessionUpdate === "tool_call_update") &&
+              isAlreadyTerminalToolState(
+                effectiveUnsafe.sessionId,
+                update.toolCallId,
+                activeUnsafe,
+                rootSessionIdUnsafe,
+                detachedOutlivingUnsafe,
+                wakeBufferUnsafe,
+              );
+            // Real (non-replay) terminal wire statuses always clear runningWireCommands even when
+            // UI projection drops a late historical or already-ended detached notification, without
+            // clearing an active same-ID command currently owned by the live turn.
+            if (
+              tracksRuntimeRecycling &&
+              isCurrentRuntime &&
+              !isIgnoredOrReplay &&
+              isTerminalWireToolStatus &&
+              !(
+                activeUnsafe?.finalized === false &&
+                activeUnsafe.tools.has(update.toolCallId) &&
+                (isDroppedHistoricalTool || isEndedDetachedOutlivingTool)
+              )
+            ) {
+              runningWireCommands.delete(
+                sessionScopedId(rawNotification.sessionId, update.toolCallId),
+              );
+            }
             if (
               tracksRuntimeRecycling &&
               (isCurrentRuntime || handlerGeneration === recoveringEmptyReply?.generation) &&
+              !isIgnoredOrReplay &&
               !isReplacementUserHistory &&
+              !isDroppedHistoricalTool &&
+              !isEndedDetachedOutlivingTool &&
+              !isRetiredHistoricalTerminal &&
               !ACP_SESSION_METADATA_UPDATES.has(update.sessionUpdate) &&
               !(
                 update.sessionUpdate === "state_update" &&
@@ -7474,19 +9232,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               runtimeActivitySequence += 1;
               if (
                 isCurrentRuntime &&
+                !isPendingWakeTool &&
+                !isAlreadyTerminalTool &&
                 (update.sessionUpdate === "tool_call" ||
-                  update.sessionUpdate === "tool_call_update")
+                  update.sessionUpdate === "tool_call_update") &&
+                !isTerminalWireToolStatus &&
+                update.kind === "execute"
               ) {
-                const key = sessionScopedId(rawNotification.sessionId, update.toolCallId);
-                if (
-                  update.status === "completed" ||
-                  update.status === "failed" ||
-                  update.status === "cancelled"
-                ) {
-                  runningWireCommands.delete(key);
-                } else if (update.kind === "execute") {
-                  runningWireCommands.add(key);
-                }
+                runningWireCommands.add(
+                  sessionScopedId(rawNotification.sessionId, update.toolCallId),
+                );
               }
             }
             return runRuntimeCallbackAtGeneration(
@@ -8366,6 +10121,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 yield* Ref.set(continuationRequested, false);
                 yield* Ref.set(runningBackgroundTaskIds, new Set());
                 yield* Ref.set(detachedBackgroundCommands, new Map());
+                yield* Ref.set(detachedOutlivingCommands, new Map());
                 yield* Ref.set(endedBackgroundTaskIds, new Set());
                 yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
                 yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());
@@ -8904,9 +10660,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const terminalizeOpenForegroundTools = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           status: "completed" | "failed" = "completed",
-          options?: { readonly unstartedOnly?: boolean },
+          options?: {
+            readonly unstartedOnly?: boolean;
+            readonly keepsRunningCommands?: boolean;
+          },
         ) {
           for (const tool of context.tools.values()) {
+            if (options?.keepsRunningCommands === true && isOutlivingCommandTool(tool)) {
+              continue;
+            }
             if (!acpCompletedTurnShouldTerminalizeTool(tool, { ...flavor, extractSubagentUpdate }))
               continue;
             if (options?.unstartedOnly === true && tool.status !== "pending") continue;
@@ -8948,6 +10710,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               yield* Ref.set(continuationRequested, false);
               yield* Ref.set(runningBackgroundTaskIds, new Set());
               yield* Ref.set(detachedBackgroundCommands, new Map());
+              yield* terminalizeDetachedOutlivingCommands("interrupted");
               yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
               yield* Ref.set(carryoverSubagents, null);
               yield* Ref.set(lastTurnRoute, null);
@@ -9223,6 +10986,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             if (!stillCurrent()) return;
             if (pendingReply) {
               context.replyOpen = true;
+              context.replyUsageReceived = false;
               yield* scheduleDeferredFinalize(context);
               return;
             }
@@ -9326,6 +11090,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 yield* quarantineNativeTransportAtGeneration(runtimeGeneration);
                 yield* advanceRuntimeCallbackGeneration;
                 yield* Ref.set(runtimeRestartRequired, true);
+                yield* terminalizeDetachedOutlivingCommands("failed");
                 yield* cancelPendingRuntimeRequests();
                 if (context.undeliveredSteerCount > 0) {
                   yield* terminalizeOpenForegroundTools(context, "failed", {
@@ -9372,6 +11137,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
           const dispatched = context.promptDispatched;
           const activitySeq = promptActivitySeq;
+          context.unsettledReplyVerifyActivitySeq = activitySeq;
           context.unsettledReplyVerifyFiber = yield* Effect.gen(function* () {
             yield* Effect.sleep(Duration.millis(unsettledReplyVerifyGraceMillis));
             yield* runtimeTransitionPermit.withPermit(
@@ -9388,6 +11154,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               Effect.sync(() => {
                 if (context.unsettledReplyVerifyGeneration === verifyGeneration) {
                   context.unsettledReplyVerifyFiber = undefined;
+                  context.unsettledReplyVerifyActivitySeq = undefined;
                 }
               }),
             ),
@@ -9433,6 +11200,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ) {
           if (openAgentRequests.size > 0) return true;
           if ((yield* Ref.get(pendingRuntimeRequests)).size > 0) return true;
+          if (yield* hasRunningDetachedOutlivingCommands(context.nativeThreadId)) return true;
           for (const tool of context.tools.values()) {
             const status = toolStatus(tool.status);
             if (status === "pending" || status === "running" || status === "waiting") return true;
@@ -9504,6 +11272,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               yield* quarantineNativeTransportAtGeneration(generation);
               yield* advanceRuntimeCallbackGeneration;
               yield* Ref.set(runtimeRestartRequired, true);
+              yield* terminalizeDetachedOutlivingCommands("failed");
               yield* cancelPendingRuntimeRequests();
               if (recorded === "completed" && context.undeliveredSteerCount === 0) {
                 yield* finalizeTurn(context, "completed");
@@ -9832,11 +11601,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
         });
 
-        const hasPendingBackgroundWork = Effect.gen(function* () {
+        const pendingBackgroundWork = Effect.fnUntraced(function* (options?: {
+          readonly forNewSession?: boolean;
+        }) {
           const active = yield* Ref.get(activeTurn);
           const activeForegroundTurn = active !== null && !active.finalized;
+          const rootSessionId = yield* Ref.get(activeSessionId);
           // The caller's open prompt can end with a handoff; prompts that outlive their turn pin it.
           for (const owner of pendingWirePrompts.values()) {
+            // A rewind dropped that prompt's session, so a new session replaces nothing of it.
+            // The prompt still holds the process, which its command runs in.
+            if (options?.forNewSession === true && owner.nativeThreadId !== rootSessionId) continue;
             if (!owner.interrupted && (owner !== active || owner.finalized)) return true;
           }
           if (activeForegroundTurn && (yield* Ref.get(pendingRuntimeRequests)).size > 0)
@@ -9847,8 +11622,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           ) {
             return true;
           }
+          if (
+            rootSessionId !== null &&
+            (yield* hasRunningDetachedOutlivingCommands(rootSessionId))
+          ) {
+            return true;
+          }
           if (!postSettleContinuationEnabled && !followsAgentWorkState) return false;
-          const rootSessionId = yield* Ref.get(activeSessionId);
           if (
             followsAgentWorkState &&
             rootSessionId !== null &&
@@ -9870,6 +11650,58 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return (
             carryover !== null && carryover.subagents.some(acpSubagentHasPendingBackgroundWork)
           );
+        });
+        const hasPendingBackgroundWork = pendingBackgroundWork();
+
+        const hasLiveAgentTerminal = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn | null,
+          rootSessionId: string,
+        ) {
+          const detachedOutliving = yield* Ref.get(detachedOutlivingCommands);
+          const detachedBackground = yield* Ref.get(detachedBackgroundCommands);
+          const now = yield* Clock.currentTimeMillis;
+          const isToolLive = (tool: AcpToolCallState | undefined): boolean => {
+            if (tool === undefined) return false;
+            const status = toolStatus(tool.status);
+            return status === "pending" || status === "running" || status === "waiting";
+          };
+          for (const [terminalKey, terminal] of agentTerminalsById) {
+            if (terminal.exitStatus !== undefined) continue;
+            const embeddedToolCallIds = toolCallIdsByAgentTerminalId.get(terminalKey);
+            if (embeddedToolCallIds !== undefined && embeddedToolCallIds.size > 0) {
+              const hasLiveLinkedOwner = [...embeddedToolCallIds].some((toolCallId) => {
+                if (context !== null && !context.finalized) {
+                  if (isToolLive(context.tools.get(toolCallId))) return true;
+                  const remembered = embeddedTerminalsByToolCallId.get(
+                    sessionScopedId(context.nativeThreadId, toolCallId),
+                  );
+                  if (remembered?.owner === context && !context.tools.has(toolCallId)) return true;
+                }
+                const outliving = detachedOutliving.get(toolCallId);
+                if (outliving !== undefined && isActiveDetachedOutlivingEntry(outliving, now)) {
+                  return true;
+                }
+                return [...detachedBackground.values()].some((turn) => {
+                  const tool = turn.tools.get(toolCallId);
+                  return tool?.backgroundCommandTaskId !== undefined && isToolLive(tool);
+                });
+              });
+              if (hasLiveLinkedOwner) return true;
+              continue;
+            }
+            const meta = agentTerminalMetaByKey.get(terminalKey);
+            if (meta !== undefined && meta.sessionId === rootSessionId) {
+              const detachedSynthetic = detachedOutliving.get(
+                `acp-agent-terminal:${meta.terminalId}`,
+              );
+              if (detachedSynthetic !== undefined) {
+                if (isActiveDetachedOutlivingEntry(detachedSynthetic, now)) return true;
+                continue;
+              }
+            }
+            return true;
+          }
+          return false;
         });
 
         // Call under the transition permit. Seal the old callbacks only after checking the wire
@@ -9903,9 +11735,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 (yield* Ref.get(nativeResponseAcknowledgements)).size > 0 ||
                 (yield* Ref.get(pendingRuntimeRequests)).size > 0 ||
                 (yield* Ref.get(runningBackgroundTaskIds)).size > 0 ||
-                [...agentTerminalsById.values()].some(
-                  (terminal) => terminal.exitStatus === undefined,
-                ) ||
+                (yield* hasLiveAgentTerminal(context, sessionId)) ||
                 (context !== null && hasDeferredBackgroundWork(context)) ||
                 (yield* hasPendingBackgroundWork) ||
                 (yield* hasPendingReplyOnDisk(sessionId)) ||
@@ -10155,7 +11985,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     );
                     return;
                   }
-                  if (hiddenFailure !== undefined) {
+                  // The agent still takes prompts after these errors, and a restart ends its commands.
+                  const keepsRunningCommands =
+                    hiddenFailure?.threadDisposition === "reusable" &&
+                    (context.tools.values().some(isOutlivingCommandTool) ||
+                      (yield* hasRunningDetachedOutlivingCommands(context.nativeThreadId)));
+                  if (hiddenFailure !== undefined && !keepsRunningCommands) {
                     yield* Ref.set(runtimeRestartRequired, true);
                   }
                   const failure =
@@ -10180,7 +12015,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     }
                   }
                   if (failure !== undefined) {
-                    yield* terminalizeOpenForegroundTools(context, "failed");
+                    if (keepsRunningCommands) {
+                      yield* detachOutlivingCommands(context);
+                    }
+                    yield* terminalizeOpenForegroundTools(context, "failed", {
+                      keepsRunningCommands,
+                    });
                     // Unlike an RPC failure, the agent survives an idle error, so its
                     // background tools and subagents keep reporting to this run.
                     yield* finalizeTurn(context, "failed", failure, {
@@ -10211,6 +12051,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     yield* schedulePostSettleHoldExpiry(context);
                     if (pendingReply) {
                       context.replyOpen = true;
+                      context.replyUsageReceived = false;
                       yield* scheduleDeferredFinalize(context);
                     }
                     yield* (
@@ -10730,7 +12571,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               backgroundFinalizeGeneration: 0,
               unsettledReplyVerifyGeneration: 0,
               unsettledReplyVerifyFiber: undefined,
+              unsettledReplyVerifyActivitySeq: undefined,
               replyOpen: false,
+              replyUsageReceived: false,
               nativePromptId: undefined,
               lastProgressAt: 0,
               inactivityWatchdog: undefined,
@@ -10818,11 +12661,49 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   next,
                 ] as const;
               });
+              const drainWakeNotification = Effect.fnUntraced(function* (
+                notification: EffectAcpSchema.SessionNotification,
+              ) {
+                const update = notification.update;
+                if (
+                  update.sessionUpdate === "tool_call" ||
+                  update.sessionUpdate === "tool_call_update" ||
+                  update.sessionUpdate === "tool_call_content_chunk"
+                ) {
+                  adoptEmbeddedTerminalOwner(notification.sessionId, update.toolCallId, context);
+                }
+                yield* handleSessionUpdate(notification);
+                if (
+                  update.sessionUpdate === "tool_call" ||
+                  update.sessionUpdate === "tool_call_update"
+                ) {
+                  const embedded = embeddedTerminalIdsFromSessionUpdate(notification);
+                  if (embedded !== undefined) {
+                    const currentTool = context.tools.get(update.toolCallId);
+                    if (currentTool !== undefined && currentTool.data.rawOutput === undefined) {
+                      for (const terminalId of embedded.terminalIds) {
+                        const existingTerminal = agentTerminalsById.get(
+                          sessionScopedId(notification.sessionId, terminalId),
+                        );
+                        if (existingTerminal !== undefined && existingTerminal.output.length > 0) {
+                          yield* emitTool(
+                            context,
+                            setToolOutputText(
+                              currentTool,
+                              existingTerminal.output.slice(-MAX_AGENT_TERMINAL_OUTPUT_CHARS),
+                            ),
+                          );
+                        }
+                      }
+                    }
+                  }
+                }
+              });
               if (followsAgentWorkState) {
                 yield* runtimeCallbackPermit.withPermit(
                   Effect.gen(function* () {
                     const liveWork = agentWork;
-                    yield* Effect.forEach(yield* takeWakeBuffer, handleSessionUpdate, {
+                    yield* Effect.forEach(yield* takeWakeBuffer, drainWakeNotification, {
                       discard: true,
                     });
                     agentWork = liveWork;
@@ -10834,7 +12715,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
               const drainedWakeCount = yield* takeWakeBuffer.pipe(
                 Effect.tap((drained) =>
-                  Effect.forEach(drained, handleSessionUpdate, {
+                  Effect.forEach(drained, drainWakeNotification, {
                     concurrency: 1,
                     discard: true,
                   }),
@@ -11332,9 +13213,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 Effect.gen(function* () {
                   if (threadInput.forceNewNativeThread) {
                     const currentTurn = yield* Ref.get(activeTurn);
-                    const pendingWork = yield* (
-                      sessionRuntime.hasPendingBackgroundWork ?? Effect.succeed(false)
-                    );
+                    const pendingWork = yield* pendingBackgroundWork({ forNewSession: true });
                     if (currentTurn !== null || pendingWork)
                       return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                         driver,

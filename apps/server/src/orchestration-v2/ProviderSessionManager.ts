@@ -158,6 +158,29 @@ export const delegatedTaskWillWake = (records: {
     );
   });
 
+/** True while an active or undelivered app-owned delegated task will still wake this thread. */
+const hasPendingDelegatedWake = (records: {
+  readonly thread: Pick<OrchestrationV2AppThread, "archivedAt" | "deletedAt">;
+  readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "delegatedCompletion">>;
+  readonly subagents: ReadonlyArray<
+    Pick<OrchestrationV2Subagent, "origin" | "status" | "runId" | "completionDelivery">
+  >;
+}): boolean =>
+  records.thread.archivedAt === null &&
+  records.thread.deletedAt === null &&
+  records.subagents.some((task) => {
+    const run = records.runs.find((candidate) => candidate.id === task.runId);
+    const delivery = task.completionDelivery?.state;
+    return (
+      task.origin === "app_owned" &&
+      run !== undefined &&
+      (run.delegatedCompletion?.disposition ?? "open") === "open" &&
+      (isOrchestrationV2WorkActive(task.status)
+        ? delivery !== "acknowledged" && delivery !== "delivered" && delivery !== "disposed"
+        : delivery === "pending" || delivery === "claimed")
+    );
+  });
+
 export const ProviderSessionReleaseReason = Schema.Literals([
   "idle_timeout",
   "runtime_error",
@@ -1937,7 +1960,18 @@ export const layerWithOptions = (
                   Effect.map((child) => child === "awaiting_delivery"),
                 ),
               ),
-            );
+            ) ||
+            // Non-native-resume sessions (e.g. Antigravity ACP) lose in-memory context on idle
+            // close; keep the session alive while an attached thread awaits a delegated task wake.
+            (probedRuntime.providerSession.capabilities.turns.supportsNativeResume !== true &&
+              Option.isSome(
+                yield* Effect.findFirst(entry.attachedThreadIds, (threadId) =>
+                  projectionStore.getThreadRecords(threadId, ["runs", "subagents"]).pipe(
+                    Effect.map(hasPendingDelegatedWake),
+                    Effect.orElseSucceed(() => false),
+                  ),
+                ),
+              ));
           if (hasPendingWork) {
             const now = yield* Clock.currentTimeMillis;
             const pinnedSinceMs = entry.pinnedSinceMs ?? now;

@@ -130,4 +130,23 @@ describe("T3 device instructions", () => {
     assert.include(parent, "## T3 Code browser");
     assert.include(parent, "## T3 Code devices");
   });
+
+  it("places the user request before ACP instructions so compaction checkpoints keep it", () => {
+    const wrapped = t3AcpPromptWithInstructions({
+      prompt: "PR #123 checks failed.\nPlease fix them.",
+      state: {
+        interactionMode: "default",
+        hasT3Mcp: true,
+        hasDeviceTools: true,
+        hasBrowserTools: true,
+      },
+    });
+    // Antigravity checkpoints have kept as little as about 1.1 KB of each message.
+    assert.include(wrapped.slice(0, 1_000), "Please fix them.");
+    assert.isTrue(
+      wrapped.startsWith(
+        "<user_request>\nPR #123 checks failed.\nPlease fix them.\n</user_request>\n\n<t3_code_instructions>\n",
+      ),
+    );
+  });
 });

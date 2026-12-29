@@ -540,7 +540,9 @@ it("routes only exact same-thread background items inherited from settled runs",
   };
   const initial = RunExecutionService.makeProviderEventRoutingState({
     identity,
-    inheritedBackgroundTurnItems: [{ id: itemId, runId: priorRunId }],
+    inheritedBackgroundTurnItems: [
+      { id: itemId, runId: priorRunId, nodeId: NodeId.make(`node:${itemId}`) },
+    ],
     providerTurnId: null,
   });
   const inheritedRunning = {
@@ -600,10 +602,55 @@ it("routes only exact same-thread background items inherited from settled runs",
   );
   assert.isFalse(RunExecutionService.routeProviderEvent(ordinaryItem, identity, afterRunning)[0]);
 
+  const nodeCompleted = (
+    id: string,
+    runId = priorRunId,
+  ): ProviderAdapter.ProviderAdapterV2Event => ({
+    type: "node.updated",
+    driver,
+    node: {
+      id: NodeId.make(id),
+      threadId,
+      runId,
+      parentNodeId: null,
+      rootNodeId: NodeId.make("node:inherited-background-routing:root"),
+      kind: "tool_call",
+      status: "completed",
+      countsForRun: true,
+      providerThreadId: identity.providerThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      runtimeRequestId: null,
+      checkpointScopeId: null,
+      startedAt: DateTime.makeUnsafe(0),
+      completedAt: DateTime.makeUnsafe(0),
+    },
+  });
+  const [nodeAccepted, afterNode] = RunExecutionService.routeProviderEvent(
+    nodeCompleted(`node:${itemId}`),
+    identity,
+    afterRunning,
+  );
+  assert.isTrue(nodeAccepted, "the item's node must not stay running after the item ends");
+  assert.isFalse(
+    RunExecutionService.routeProviderEvent(
+      nodeCompleted("node:unlisted"),
+      identity,
+      afterRunning,
+    )[0],
+  );
+  assert.isFalse(
+    RunExecutionService.routeProviderEvent(
+      nodeCompleted(`node:${itemId}`, RunId.make("run:inherited-background-routing:other")),
+      identity,
+      afterRunning,
+    )[0],
+  );
+
   const [terminalAccepted, afterTerminal] = RunExecutionService.routeProviderEvent(
     inheritedTerminal,
     identity,
-    afterRunning,
+    afterNode,
   );
   assert.isTrue(terminalAccepted);
   assert.isFalse(
@@ -721,6 +768,7 @@ it("selects only live background items from non-completed settled prior runs", (
       id,
       threadId: itemThreadId,
       runId,
+      nodeId: NodeId.make(`node:${id}`),
       providerThreadId,
       type,
       status,
@@ -788,9 +836,13 @@ it("selects only live background items from non-completed settled prior runs", (
   });
 
   assert.deepEqual(selected, [
-    { id: inheritedItemId, runId: interruptedRunId },
-    { id: failedItemId, runId: failedRunId },
-    { id: cancelledItemId, runId: cancelledRunId },
+    {
+      id: inheritedItemId,
+      runId: interruptedRunId,
+      nodeId: NodeId.make(`node:${inheritedItemId}`),
+    },
+    { id: failedItemId, runId: failedRunId, nodeId: NodeId.make(`node:${failedItemId}`) },
+    { id: cancelledItemId, runId: cancelledRunId, nodeId: NodeId.make(`node:${cancelledItemId}`) },
   ]);
 });
 
@@ -2421,7 +2473,9 @@ it.effect("seeds inherited background items before their next update", () =>
       ],
       {
         loadInheritedBackgroundTurnItems: () =>
-          Effect.succeed([{ id: TurnItemId.make(`turn-item:${key}`), runId: priorRunId }]),
+          Effect.succeed([
+            { id: TurnItemId.make(`turn-item:${key}`), runId: priorRunId, nodeId: null },
+          ]),
       },
     );
 
@@ -4699,7 +4753,7 @@ function runBackgroundItemScenario(
       providerThread: OrchestrationV2ProviderThread,
     ) => Effect.Effect<boolean>;
     readonly loadInheritedBackgroundTurnItems?: () => Effect.Effect<
-      ReadonlyArray<{ readonly id: TurnItemId; readonly runId: RunId }>
+      ReadonlyArray<RunExecutionService.InheritedBackgroundTurnItemRoute>
     >;
     readonly onSubscribe?: Effect.Effect<void>;
     readonly onEventsConsumed?: Effect.Effect<void>;

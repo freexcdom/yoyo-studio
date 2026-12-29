@@ -1242,6 +1242,1428 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  // regression: Round 10 P2-2 & P2-3 a replayed historical execute tool_call with a terminal link
+  // must drop before clientTerminals rewrites terminal content blocks AND must not re-add the
+  // completed command into runningWireCommands (blocking runtime age recycling).
+  it.effect(
+    "drops historical execute terminal replays under clientTerminals without blocking runtime recycling",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-test-historical-client-terminal");
+        const threadId = ThreadId.make("thread-acp-historical-client-terminal");
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* bundledMockAgentPath;
+        let runtimeCount = 0;
+        let promptOrdinal = 0;
+        let notify:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          clientTerminals: {},
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            maxRuntimeAgeBeforeTurn: "50 minutes",
+            makeRuntime: (input) =>
+              Effect.sync(() => {
+                runtimeCount += 1;
+              }).pipe(
+                Effect.andThen(
+                  makeMockRuntime({
+                    childProcessSpawner,
+                    mockAgentPath,
+                    wrapRuntime: (runtime) => ({
+                      ...runtime,
+                      handleSessionUpdate: (handler) =>
+                        Effect.sync(() => {
+                          notify = (notification) => handler(notification).pipe(Effect.orDie);
+                        }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                      prompt: () =>
+                        Effect.gen(function* () {
+                          promptOrdinal += 1;
+                          const send = (update: EffectAcpSchema.SessionUpdate) =>
+                            notify!({ sessionId: "mock-session-1", update });
+                          if (promptOrdinal === 1) {
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "hist-exec-1",
+                              title: "Run check",
+                              kind: "execute",
+                              status: "in_progress",
+                              content: [{ type: "terminal", terminalId: "client-term-1" }],
+                            });
+                            yield* send({
+                              sessionUpdate: "tool_call_update",
+                              toolCallId: "hist-exec-1",
+                              status: "completed",
+                            });
+                          } else if (promptOrdinal === 2) {
+                            // Exact historical execute tool_call replay under clientTerminals.
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "hist-exec-1",
+                              title: "Run check",
+                              kind: "execute",
+                              status: "in_progress",
+                              content: [{ type: "terminal", terminalId: "client-term-1" }],
+                            });
+                          }
+                          yield* send({
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text: `reply ${promptOrdinal}` },
+                          });
+                          return { stopReason: "end_turn" as const };
+                        }),
+                    }),
+                  })(input),
+                ),
+              ),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(
+            "provider-session-acp-historical-client-terminal",
+          ),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        // Turn 1: creates & completes hist-exec-1 linked to client-term-1.
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 1,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+
+        // Turn 2: replays hist-exec-1 (in_progress execute) under clientTerminals; must drop cleanly.
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 2,
+          }),
+        );
+        const turn2Events = Array.from(
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const resurrected = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "hist-exec-1",
+        );
+        assert.deepEqual(resurrected, []);
+        assert.equal(runtimeCount, 1);
+
+        // Advance past maxRuntimeAgeBeforeTurn (50m): Turn 3 must recycle runtime cleanly.
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 3,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 2);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  // regression: Round 11 P2-3 & P2-4 explicit _meta.isReplay execute frames and late output on
+  // a historical completed tool's terminal (with no exitStatus) must never block runtime recycling.
+  it.effect(
+    "ignores _meta.isReplay execute updates and historical terminal output during runtime recycling",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-test-replay-and-hist-terminal-recycle");
+        const threadId = ThreadId.make("thread-acp-replay-and-hist-terminal-recycle");
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* bundledMockAgentPath;
+        let runtimeCount = 0;
+        let promptOrdinal = 0;
+        let notify:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            maxRuntimeAgeBeforeTurn: "50 minutes",
+            makeRuntime: (input) =>
+              Effect.sync(() => {
+                runtimeCount += 1;
+              }).pipe(
+                Effect.andThen(
+                  makeMockRuntime({
+                    childProcessSpawner,
+                    mockAgentPath,
+                    wrapRuntime: (runtime) => ({
+                      ...runtime,
+                      handleSessionUpdate: (handler) =>
+                        Effect.sync(() => {
+                          notify = (notification) => handler(notification).pipe(Effect.orDie);
+                        }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                      prompt: () =>
+                        Effect.gen(function* () {
+                          promptOrdinal += 1;
+                          const send = (update: EffectAcpSchema.SessionUpdate) =>
+                            notify!({ sessionId: "mock-session-1", update });
+                          if (promptOrdinal === 1) {
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "hist-two-terms",
+                              title: "Run check",
+                              kind: "execute",
+                              status: "completed",
+                              content: [
+                                { type: "terminal", terminalId: "term-hist-only-a" },
+                                { type: "terminal", terminalId: "term-hist-only-b" },
+                              ],
+                            });
+                          } else if (promptOrdinal === 2) {
+                            // Unregistered execute/in_progress marked _meta.isReplay: true.
+                            yield* notify!({
+                              sessionId: "mock-session-1",
+                              _meta: { isReplay: true },
+                              update: {
+                                sessionUpdate: "tool_call",
+                                toolCallId: "replayed-unseen-exec",
+                                title: "Replayed command",
+                                kind: "execute",
+                                status: "in_progress",
+                              },
+                            });
+                            // Late output on historical term-hist-only-b with NO exitStatus.
+                            yield* send({
+                              sessionUpdate: "terminal_output_chunk",
+                              terminalId: "term-hist-only-b",
+                              data: Buffer.from("late trailing log\n").toString("base64"),
+                            });
+                          }
+                          yield* send({
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text: `reply ${promptOrdinal}` },
+                          });
+                          return { stopReason: "end_turn" as const };
+                        }),
+                    }),
+                  })(input),
+                ),
+              ),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(
+            "provider-session-acp-replay-and-hist-terminal-recycle",
+          ),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        for (const ordinal of [1, 2] as const) {
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              now: yield* DateTime.now,
+              ordinal,
+            }),
+          );
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+        }
+        assert.equal(runtimeCount, 1);
+
+        // Two consecutive 51m advances must recycle on both Turn 3 (count=2) and Turn 4 (count=3).
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 3,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 2);
+
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 4,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 3);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  // regression: Round 12 P2 evicting a completed historical tool's terminal link after >256 tools
+  // must clean up its stale agentTerminalsById entry and never block runtime recycling even if
+  // no exitStatus ever arrives or more late output lands after eviction.
+  it.effect(
+    "allows runtime recycling after 256 completed tools evict a historical un-exited terminal link",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-test-evicted-hist-terminal-recycle");
+        const threadId = ThreadId.make("thread-acp-evicted-hist-terminal-recycle");
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* bundledMockAgentPath;
+        let runtimeCount = 0;
+        let promptOrdinal = 0;
+        let notify:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            maxRuntimeAgeBeforeTurn: "50 minutes",
+            makeRuntime: (input) =>
+              Effect.sync(() => {
+                runtimeCount += 1;
+              }).pipe(
+                Effect.andThen(
+                  makeMockRuntime({
+                    childProcessSpawner,
+                    mockAgentPath,
+                    wrapRuntime: (runtime) => ({
+                      ...runtime,
+                      handleSessionUpdate: (handler) =>
+                        Effect.sync(() => {
+                          notify = (notification) => handler(notification).pipe(Effect.orDie);
+                        }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                      prompt: () =>
+                        Effect.gen(function* () {
+                          promptOrdinal += 1;
+                          const send = (update: EffectAcpSchema.SessionUpdate) =>
+                            notify!({ sessionId: "mock-session-1", update });
+                          if (promptOrdinal === 1) {
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "hist-evicted-recycle",
+                              title: "Run check",
+                              kind: "execute",
+                              status: "completed",
+                              content: [
+                                { type: "terminal", terminalId: "term-evict-rec-a" },
+                                { type: "terminal", terminalId: "term-evict-rec-b" },
+                              ],
+                            });
+                          } else if (promptOrdinal === 2) {
+                            // Un-exited output BEFORE eviction on B.
+                            yield* send({
+                              sessionUpdate: "terminal_output_chunk",
+                              terminalId: "term-evict-rec-b",
+                              data: Buffer.from("output before eviction\n").toString("base64"),
+                            });
+                            // 256 completed tools evict hist-evicted-recycle from the 256-entry cap.
+                            for (let index = 0; index < 256; index += 1) {
+                              yield* send({
+                                sessionUpdate: "tool_call",
+                                toolCallId: `turn2-rec-pad-${index}`,
+                                title: `Pad ${index}`,
+                                kind: "execute",
+                                status: "completed",
+                                content: [
+                                  { type: "terminal", terminalId: `term-rec-pad-${index}` },
+                                ],
+                              });
+                            }
+                            // Un-exited output AFTER eviction on A.
+                            yield* send({
+                              sessionUpdate: "terminal_output_chunk",
+                              terminalId: "term-evict-rec-a",
+                              data: Buffer.from("output after eviction\n").toString("base64"),
+                            });
+                          }
+                          yield* send({
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text: `reply ${promptOrdinal}` },
+                          });
+                          return { stopReason: "end_turn" as const };
+                        }),
+                    }),
+                  })(input),
+                ),
+              ),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(
+            "provider-session-acp-evicted-hist-terminal-recycle",
+          ),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        for (const ordinal of [1, 2] as const) {
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              now: yield* DateTime.now,
+              ordinal,
+            }),
+          );
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+        }
+        assert.equal(runtimeCount, 1);
+
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 3,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 2);
+
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 4,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 3);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  // regression: Round 13 P2 replacing a tool's terminal list [A, B] -> [A] after B emitted
+  // un-exited output must clean up B's stale state so runtime recycling still runs cleanly, while
+  // allowing a brand-new Turn 2 tool to reuse a retired terminal ID if needed.
+  it.effect(
+    "allows runtime recycling after replacing a tool terminal list removes an un-exited terminal",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-test-replace-list-terminal-recycle");
+        const threadId = ThreadId.make("thread-acp-replace-list-terminal-recycle");
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* bundledMockAgentPath;
+        let runtimeCount = 0;
+        let promptOrdinal = 0;
+        let notify:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            maxRuntimeAgeBeforeTurn: "50 minutes",
+            makeRuntime: (input) =>
+              Effect.sync(() => {
+                runtimeCount += 1;
+              }).pipe(
+                Effect.andThen(
+                  makeMockRuntime({
+                    childProcessSpawner,
+                    mockAgentPath,
+                    wrapRuntime: (runtime) => ({
+                      ...runtime,
+                      handleSessionUpdate: (handler) =>
+                        Effect.sync(() => {
+                          notify = (notification) => handler(notification).pipe(Effect.orDie);
+                        }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                      prompt: () =>
+                        Effect.gen(function* () {
+                          promptOrdinal += 1;
+                          const send = (update: EffectAcpSchema.SessionUpdate) =>
+                            notify!({ sessionId: "mock-session-1", update });
+                          if (promptOrdinal === 1) {
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "replace-list-tool",
+                              title: "Run dual",
+                              kind: "execute",
+                              status: "in_progress",
+                              content: [
+                                { type: "terminal", terminalId: "term-rep-a" },
+                                { type: "terminal", terminalId: "term-rep-b" },
+                              ],
+                            });
+                            // Un-exited output on B BEFORE list replacement removes B.
+                            yield* send({
+                              sessionUpdate: "terminal_output_chunk",
+                              terminalId: "term-rep-b",
+                              data: Buffer.from("output before list replace\n").toString("base64"),
+                            });
+                            yield* send({
+                              sessionUpdate: "tool_call_update",
+                              toolCallId: "replace-list-tool",
+                              status: "completed",
+                              content: [{ type: "terminal", terminalId: "term-rep-a" }],
+                            });
+                          }
+                          yield* send({
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text: `reply ${promptOrdinal}` },
+                          });
+                          return { stopReason: "end_turn" as const };
+                        }),
+                    }),
+                  })(input),
+                ),
+              ),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(
+            "provider-session-acp-replace-list-terminal-recycle",
+          ),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        for (const ordinal of [1, 2] as const) {
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              now: yield* DateTime.now,
+              ordinal,
+            }),
+          );
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+        }
+        assert.equal(runtimeCount, 1);
+
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 3,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 2);
+
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 4,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 3);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  // regression: Round 14 P1 (on a normal successful Turn 1 with NO detached commands) replaying
+  // an original [A, B] tool_call after list replacement shrunk it to [A] must drop both while
+  // still in the 256-entry cache and after 256-entry eviction.
+  it.effect(
+    "drops replayed original [A, B] tool_call after list shrink both before and after 256-entry eviction",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-test-shrink-replay-no-detached");
+        const threadId = ThreadId.make("thread-acp-shrink-replay-no-detached");
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* bundledMockAgentPath;
+        let promptOrdinal = 0;
+        let notify:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    notify = (notification) => handler(notification).pipe(Effect.orDie);
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                prompt: () =>
+                  Effect.gen(function* () {
+                    promptOrdinal += 1;
+                    const send = (update: EffectAcpSchema.SessionUpdate) =>
+                      notify!({ sessionId: "mock-session-1", update });
+                    if (promptOrdinal === 1) {
+                      // Tool 1: [E1, E2] -> shrunk to [E1] -> evicted by 256 tools below.
+                      yield* send({
+                        sessionUpdate: "tool_call",
+                        toolCallId: "old_shrunk_evicted",
+                        title: "Shrunk evicted",
+                        kind: "execute",
+                        status: "in_progress",
+                        content: [
+                          { type: "terminal", terminalId: "term-se-1" },
+                          { type: "terminal", terminalId: "term-se-2" },
+                        ],
+                      });
+                      yield* send({
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: "old_shrunk_evicted",
+                        status: "completed",
+                        content: [{ type: "terminal", terminalId: "term-se-1" }],
+                      });
+                      for (let index = 0; index < 256; index += 1) {
+                        yield* send({
+                          sessionUpdate: "tool_call",
+                          toolCallId: `t1-pad-${index}`,
+                          title: `Pad ${index}`,
+                          kind: "execute",
+                          status: "completed",
+                          content: [{ type: "terminal", terminalId: `term-t1-pad-${index}` }],
+                        });
+                      }
+                      // Tool 2: [C1, C2] -> shrunk to [C1] -> remains in 256-entry cache.
+                      yield* send({
+                        sessionUpdate: "tool_call",
+                        toolCallId: "old_shrunk_cached",
+                        title: "Shrunk cached",
+                        kind: "execute",
+                        status: "in_progress",
+                        content: [
+                          { type: "terminal", terminalId: "term-sc-1" },
+                          { type: "terminal", terminalId: "term-sc-2" },
+                        ],
+                      });
+                      yield* send({
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: "old_shrunk_cached",
+                        status: "completed",
+                        content: [{ type: "terminal", terminalId: "term-sc-1" }],
+                      });
+                    } else if (promptOrdinal === 2) {
+                      // Unflagged replay of original [A, B] tool_calls for BOTH evicted & cached.
+                      yield* send({
+                        sessionUpdate: "tool_call",
+                        toolCallId: "old_shrunk_evicted",
+                        title: "Shrunk evicted",
+                        kind: "execute",
+                        status: "in_progress",
+                        content: [
+                          { type: "terminal", terminalId: "term-se-1" },
+                          { type: "terminal", terminalId: "term-se-2" },
+                        ],
+                      });
+                      yield* send({
+                        sessionUpdate: "tool_call",
+                        toolCallId: "old_shrunk_cached",
+                        title: "Shrunk cached",
+                        kind: "execute",
+                        status: "in_progress",
+                        content: [
+                          { type: "terminal", terminalId: "term-sc-1" },
+                          { type: "terminal", terminalId: "term-sc-2" },
+                        ],
+                      });
+                    }
+                    yield* send({
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: `reply ${promptOrdinal}` },
+                    });
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-shrink-replay"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 1,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 2,
+          }),
+        );
+        const turn2Events = Array.from(
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const resurrected = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            (event.turnItem.nativeItemRef?.nativeId === "old_shrunk_evicted" ||
+              event.turnItem.nativeItemRef?.nativeId === "old_shrunk_cached"),
+        );
+        assert.deepEqual(resurrected, []);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  // regression: Round 15 P1-1 & P1-2 re-linking an evicted same-turn tool must preserve its
+  // cumulative allTerminalIds, and replaying a contentless tool_call + terminal chunk for a
+  // previously chunk-linked Turn 1 tool must drop both cached and evicted without blocking recycle.
+  it.effect(
+    "preserves evicted cumulative terminal history on re-link and drops contentless chunk-linked replays",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-test-relink-and-contentless-replay");
+        const threadId = ThreadId.make("thread-acp-relink-and-contentless-replay");
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* bundledMockAgentPath;
+        let runtimeCount = 0;
+        let promptOrdinal = 0;
+        let notify:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            maxRuntimeAgeBeforeTurn: "50 minutes",
+            makeRuntime: (input) =>
+              Effect.sync(() => {
+                runtimeCount += 1;
+              }).pipe(
+                Effect.andThen(
+                  makeMockRuntime({
+                    childProcessSpawner,
+                    mockAgentPath,
+                    wrapRuntime: (runtime) => ({
+                      ...runtime,
+                      handleSessionUpdate: (handler) =>
+                        Effect.sync(() => {
+                          notify = (notification) => handler(notification).pipe(Effect.orDie);
+                        }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                      prompt: () =>
+                        Effect.gen(function* () {
+                          promptOrdinal += 1;
+                          const send = (update: EffectAcpSchema.SessionUpdate) =>
+                            notify!({ sessionId: "mock-session-1", update });
+                          if (promptOrdinal === 1) {
+                            // P1-1: [A, B] -> [A], then evicted by 256 tools, then re-linked to [A] in same turn.
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "old_relink_evicted",
+                              title: "Relink after eviction",
+                              kind: "execute",
+                              status: "in_progress",
+                              content: [
+                                { type: "terminal", terminalId: "term-rl-a" },
+                                { type: "terminal", terminalId: "term-rl-b" },
+                              ],
+                            });
+                            yield* send({
+                              sessionUpdate: "tool_call_update",
+                              toolCallId: "old_relink_evicted",
+                              status: "completed",
+                              content: [{ type: "terminal", terminalId: "term-rl-a" }],
+                            });
+                            // P1-2 (evicted): contentless tool_call -> chunk link -> completed.
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "old_chunk_evicted",
+                              title: "Chunk linked evicted",
+                              kind: "execute",
+                              status: "in_progress",
+                            });
+                            yield* send({
+                              sessionUpdate: "tool_call_content_chunk",
+                              toolCallId: "old_chunk_evicted",
+                              content: { type: "terminal", terminalId: "term-ce-1" },
+                            });
+                            yield* send({
+                              sessionUpdate: "tool_call_update",
+                              toolCallId: "old_chunk_evicted",
+                              status: "completed",
+                            });
+                            for (let index = 0; index < 256; index += 1) {
+                              yield* send({
+                                sessionUpdate: "tool_call",
+                                toolCallId: `r15-pad-${index}`,
+                                title: `Pad ${index}`,
+                                kind: "execute",
+                                status: "completed",
+                                content: [
+                                  { type: "terminal", terminalId: `term-r15-pad-${index}` },
+                                ],
+                              });
+                            }
+                            // Same-turn re-link of evicted old_relink_evicted to [A] only.
+                            yield* send({
+                              sessionUpdate: "tool_call_update",
+                              toolCallId: "old_relink_evicted",
+                              status: "completed",
+                              content: [{ type: "terminal", terminalId: "term-rl-a" }],
+                            });
+                            // P1-2 (cached): contentless tool_call -> chunk link -> completed.
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "old_chunk_cached",
+                              title: "Chunk linked cached",
+                              kind: "execute",
+                              status: "in_progress",
+                            });
+                            yield* send({
+                              sessionUpdate: "tool_call_content_chunk",
+                              toolCallId: "old_chunk_cached",
+                              content: { type: "terminal", terminalId: "term-cc-1" },
+                            });
+                            yield* send({
+                              sessionUpdate: "tool_call_update",
+                              toolCallId: "old_chunk_cached",
+                              status: "completed",
+                            });
+                          } else if (promptOrdinal === 2) {
+                            // Unflagged P1-1 replay: original [A, B] in_progress.
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "old_relink_evicted",
+                              title: "Relink after eviction",
+                              kind: "execute",
+                              status: "in_progress",
+                              content: [
+                                { type: "terminal", terminalId: "term-rl-a" },
+                                { type: "terminal", terminalId: "term-rl-b" },
+                              ],
+                            });
+                            // Unflagged P1-2 replays (evicted & cached): contentless tool_call + chunk.
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "old_chunk_evicted",
+                              title: "Chunk linked evicted",
+                              kind: "execute",
+                              status: "in_progress",
+                            });
+                            yield* send({
+                              sessionUpdate: "tool_call_content_chunk",
+                              toolCallId: "old_chunk_evicted",
+                              content: { type: "terminal", terminalId: "term-ce-1" },
+                            });
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "old_chunk_cached",
+                              title: "Chunk linked cached",
+                              kind: "execute",
+                              status: "in_progress",
+                            });
+                            yield* send({
+                              sessionUpdate: "tool_call_content_chunk",
+                              toolCallId: "old_chunk_cached",
+                              content: { type: "terminal", terminalId: "term-cc-1" },
+                            });
+                          }
+                          yield* send({
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text: `reply ${promptOrdinal}` },
+                          });
+                          return { stopReason: "end_turn" as const };
+                        }),
+                    }),
+                  })(input),
+                ),
+              ),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(
+            "provider-session-acp-relink-and-contentless-replay",
+          ),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 1,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 2,
+          }),
+        );
+        const turn2Events = Array.from(
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const resurrected = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            (event.turnItem.nativeItemRef?.nativeId === "old_relink_evicted" ||
+              event.turnItem.nativeItemRef?.nativeId === "old_chunk_evicted" ||
+              event.turnItem.nativeItemRef?.nativeId === "old_chunk_cached"),
+        );
+        assert.deepEqual(resurrected, []);
+        assert.equal(runtimeCount, 1);
+
+        // Two consecutive 51m advances must recycle cleanly (runtimeCount: 1 -> 2 -> 3).
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 3,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 2);
+
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 4,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 3);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  // regression: Round 18 P2-3 real eviction of an unbuffered idle tool (ownerTurnId === null)
+  // before its real idle completed/failed status arrives must preserve cumulative terminal history,
+  // clear runningWireCommands, and still drop a Turn 2 unflagged replay of the original terminals.
+  it.effect.each(["completed", "failed"] as const)(
+    "preserves cumulative terminal history and clears recycling after real unbuffered idle eviction (%s)",
+    (terminalStatus) =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make(`acp-test-real-idle-eviction-${terminalStatus}`);
+        const threadId = ThreadId.make(`thread-acp-real-idle-eviction-${terminalStatus}`);
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* bundledMockAgentPath;
+        let runtimeCount = 0;
+        let promptOrdinal = 0;
+        let notify:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            maxRuntimeAgeBeforeTurn: "50 minutes",
+            makeRuntime: (runtimeInput) =>
+              Effect.sync(() => {
+                runtimeCount += 1;
+              }).pipe(
+                Effect.andThen(
+                  makeMockRuntime({
+                    childProcessSpawner,
+                    mockAgentPath,
+                    wrapRuntime: (runtime) => ({
+                      ...runtime,
+                      handleSessionUpdate: (handler) =>
+                        Effect.sync(() => {
+                          notify = (notification) => handler(notification).pipe(Effect.orDie);
+                        }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                      prompt: () =>
+                        Effect.gen(function* () {
+                          promptOrdinal += 1;
+                          const send = (update: EffectAcpSchema.SessionUpdate) =>
+                            notify!({ sessionId: "mock-session-1", update });
+                          if (promptOrdinal === 2) {
+                            // Unflagged replay of original [A, B] must drop after idle shrink+eviction.
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "idle_real_evicted",
+                              title: "Idle evicted tool",
+                              kind: "execute",
+                              status: "in_progress",
+                              content: [
+                                { type: "terminal", terminalId: "term-ie-a" },
+                                { type: "terminal", terminalId: "term-ie-b" },
+                              ],
+                            });
+                          }
+                          yield* send({
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text: `Turn ${promptOrdinal}` },
+                          });
+                          return { stopReason: "end_turn" as const };
+                        }),
+                    }),
+                  })(runtimeInput),
+                ),
+              ),
+          },
+        });
+
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(
+            `provider-session-acp-real-idle-eviction-${terminalStatus}`,
+          ),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 1,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+
+        const sendIdle = (update: EffectAcpSchema.SessionUpdate) =>
+          notify!({ sessionId: "mock-session-1", update });
+        // Without postSettleContinuationEnabled, wakeBuffer stays empty so 256 idle padding tools
+        // genuinely evict idle_real_evicted into evictedEmbeddedToolHistory (ownerTurnId: null).
+        yield* sendIdle({
+          sessionUpdate: "tool_call",
+          toolCallId: "idle_real_evicted",
+          title: "Idle evicted tool",
+          kind: "execute",
+          status: "in_progress",
+          content: [
+            { type: "terminal", terminalId: "term-ie-a" },
+            { type: "terminal", terminalId: "term-ie-b" },
+          ],
+        });
+        for (let index = 0; index < 256; index += 1) {
+          yield* sendIdle({
+            sessionUpdate: "tool_call",
+            toolCallId: `idle-real-pad-${index}`,
+            title: `Pad ${index}`,
+            kind: "execute",
+            status: "completed",
+            content: [{ type: "terminal", terminalId: `term-ie-pad-${index}` }],
+          });
+        }
+        // Real idle terminal update shrinks list to [A] and clears runningWireCommands.
+        yield* sendIdle({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "idle_real_evicted",
+          status: terminalStatus,
+          content: [{ type: "terminal", terminalId: "term-ie-a" }],
+        });
+
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 2,
+          }),
+        );
+        const turn2Events = Array.from(
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const resurrected = turn2Events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "idle_real_evicted",
+        );
+        assert.deepEqual(resurrected, []);
+        assert.equal(runtimeCount, 1);
+
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 3,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 2);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  // regression: Round 14 P2 real late completion arriving after end_turn or after 256-entry
+  // eviction must still clear runningWireCommands so runtime recycling proceeds cleanly.
+  it.effect.each(["after_end_turn", "after_eviction"] as const)(
+    "clears runningWireCommands on late real completion (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make(`acp-test-late-complete-recycle-${mode}`);
+        const threadId = ThreadId.make(`thread-acp-late-complete-recycle-${mode}`);
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* bundledMockAgentPath;
+        let runtimeCount = 0;
+        let promptOrdinal = 0;
+        let notify:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            maxRuntimeAgeBeforeTurn: "50 minutes",
+            makeRuntime: (input) =>
+              Effect.sync(() => {
+                runtimeCount += 1;
+              }).pipe(
+                Effect.andThen(
+                  makeMockRuntime({
+                    childProcessSpawner,
+                    mockAgentPath,
+                    wrapRuntime: (runtime) => ({
+                      ...runtime,
+                      handleSessionUpdate: (handler) =>
+                        Effect.sync(() => {
+                          notify = (notification) => handler(notification).pipe(Effect.orDie);
+                        }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                      prompt: () =>
+                        Effect.gen(function* () {
+                          promptOrdinal += 1;
+                          const send = (update: EffectAcpSchema.SessionUpdate) =>
+                            notify!({ sessionId: "mock-session-1", update });
+                          if (promptOrdinal === 1) {
+                            // Command starts in Turn 1, Turn 1 settles with end_turn BEFORE completed arrives.
+                            yield* send({
+                              sessionUpdate: "tool_call",
+                              toolCallId: "late-wire-exec",
+                              title: "Slow check",
+                              kind: "execute",
+                              status: "in_progress",
+                              content: [{ type: "terminal", terminalId: "term-late-wire" }],
+                            });
+                          } else if (promptOrdinal === 2) {
+                            if (mode === "after_eviction") {
+                              for (let index = 0; index < 256; index += 1) {
+                                yield* send({
+                                  sessionUpdate: "tool_call",
+                                  toolCallId: `evict-wire-${index}`,
+                                  title: `Evict ${index}`,
+                                  kind: "execute",
+                                  status: "completed",
+                                  content: [
+                                    { type: "terminal", terminalId: `term-evict-wire-${index}` },
+                                  ],
+                                });
+                              }
+                            }
+                            // Real late completion arrives after end_turn (or after 256 eviction).
+                            yield* send({
+                              sessionUpdate: "tool_call_update",
+                              toolCallId: "late-wire-exec",
+                              status: "completed",
+                            });
+                          }
+                          yield* send({
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text: `reply ${promptOrdinal}` },
+                          });
+                          return { stopReason: "end_turn" as const };
+                        }),
+                    }),
+                  })(input),
+                ),
+              ),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(
+            `provider-session-acp-late-complete-recycle-${mode}`,
+          ),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        for (const ordinal of [1, 2] as const) {
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              now: yield* DateTime.now,
+              ordinal,
+            }),
+          );
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+        }
+        assert.equal(runtimeCount, 1);
+
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 3,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 2);
+
+        yield* TestClock.adjust("51 minutes");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 4,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(runtimeCount, 3);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live("reports per-turn usage unavailable on a continuation turn that never prompts", () =>
     Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make("acp-test-usage-continuation");

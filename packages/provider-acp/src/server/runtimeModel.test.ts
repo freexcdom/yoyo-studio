@@ -2,10 +2,12 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import { resolveEmbeddedTerminalContent } from "./clientTerminals.ts";
 import {
   decideToolCallUpdateEmission,
   applyAcpAgentTerminalUpdate,
   acpContentBlockDisplayText,
+  clampDetachedOutlivingToolStatus,
   embeddedTerminalIdsFromSessionUpdate,
   extractMcpToolCallIdentity,
   mergeToolCallState,
@@ -77,6 +79,84 @@ describe("AcpRuntimeModel", () => {
         },
       } satisfies EffectAcpSchema.SessionNotification),
     ).toBe(false);
+    expect(
+      sessionUpdateCountsAsLoadReplayActivity({
+        _meta: { isReplay: true },
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "" },
+        },
+      } satisfies EffectAcpSchema.SessionNotification),
+    ).toBe(false);
+    expect(
+      sessionUpdateCountsAsLoadReplayActivity({
+        _meta: { isReplay: true },
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "user_message",
+          messageId: "replay-empty-user",
+          content: [{ type: "text", text: "" }],
+        },
+      } satisfies EffectAcpSchema.SessionNotification),
+    ).toBe(false);
+    expect(
+      sessionUpdateCountsAsLoadReplayActivity({
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "user_message_chunk",
+          content: { type: "text", text: "replayed prompt" },
+        },
+      } satisfies EffectAcpSchema.SessionNotification),
+    ).toBe(true);
+    expect(
+      sessionUpdateCountsAsLoadReplayActivity({
+        _meta: { isReplay: true },
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "compaction_summary_chunk",
+          compactionId: "compact-1",
+          content: { type: "text", text: "" },
+        },
+      } satisfies EffectAcpSchema.SessionNotification),
+    ).toBe(false);
+    expect(
+      sessionUpdateCountsAsLoadReplayActivity({
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "compaction_summary_chunk",
+          compactionId: "compact-1",
+          content: { type: "text", text: "Compacted summary" },
+        },
+      } satisfies EffectAcpSchema.SessionNotification),
+    ).toBe(true);
+    expect(
+      sessionUpdateCountsAsLoadReplayActivity({
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "session_info_update",
+        },
+      } satisfies EffectAcpSchema.SessionNotification),
+    ).toBe(false);
+    expect(
+      sessionUpdateCountsAsLoadReplayActivity({
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "session_info_update",
+          title: "   ",
+          updatedAt: null,
+        },
+      } satisfies EffectAcpSchema.SessionNotification),
+    ).toBe(false);
+    expect(
+      sessionUpdateCountsAsLoadReplayActivity({
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "session_info_update",
+          title: "Restored session",
+        },
+      } satisfies EffectAcpSchema.SessionNotification),
+    ).toBe(true);
     expect(
       sessionUpdateCountsAsLoadReplayActivity({
         _meta: { isReplay: true },
@@ -1771,7 +1851,7 @@ describe("extractMcpToolCallIdentity", () => {
 });
 
 describe("embeddedTerminalIdsFromSessionUpdate", () => {
-  it("collects terminal ids from tool_call content before the text rewrite", () => {
+  it("collects terminal ids from tool_call content and tool_call_content_chunk before the text rewrite", () => {
     expect(
       embeddedTerminalIdsFromSessionUpdate({
         sessionId: "session-1",
@@ -1790,6 +1870,26 @@ describe("embeddedTerminalIdsFromSessionUpdate", () => {
       embeddedTerminalIdsFromSessionUpdate({
         sessionId: "session-1",
         update: {
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "call_chunk",
+          content: { type: "terminal", terminalId: "t3-term-chunk" },
+        },
+      }),
+    ).toEqual({ toolCallId: "call_chunk", terminalIds: ["t3-term-chunk"] });
+    expect(
+      embeddedTerminalIdsFromSessionUpdate({
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "call_chunk",
+          content: { type: "content", content: { type: "text", text: "plain output" } },
+        },
+      }),
+    ).toBeUndefined();
+    expect(
+      embeddedTerminalIdsFromSessionUpdate({
+        sessionId: "session-1",
+        update: {
           sessionUpdate: "tool_call",
           toolCallId: "call_2",
           title: "Tool",
@@ -1797,5 +1897,226 @@ describe("embeddedTerminalIdsFromSessionUpdate", () => {
         },
       }),
     ).toBeUndefined();
+  });
+});
+
+describe("clampDetachedOutlivingToolStatus", () => {
+  const applySequence = (
+    terminalStatus: "completed" | "failed" | null,
+    initial: AcpToolCallState,
+    updates: ReadonlyArray<EffectAcpSchema.SessionUpdate>,
+  ) => {
+    let state = initial;
+    for (const update of updates) {
+      const parsed = parseSessionUpdateEvent({ sessionId: "session-1", update }).events.find(
+        (event) => event._tag === "ToolCallUpdated",
+      );
+      expect(parsed?._tag).toBe("ToolCallUpdated");
+      if (parsed?._tag === "ToolCallUpdated") {
+        const clamped = clampDetachedOutlivingToolStatus(terminalStatus, state, parsed.toolCall);
+        state = mergeToolCallState(state, clamped);
+      }
+    }
+    return state;
+  };
+
+  // regression: Round 8 P3 / Round 9 P3 clamping null and pending updates on a detached command
+  // must never leave a stale data.status string behind after a later completed update.
+  it("keeps status and data.status consistent across in_progress -> null -> pending -> completed", () => {
+    const startedEvent = parseSessionUpdateEvent({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_clamp_1",
+        kind: "execute",
+        title: "Run job",
+        status: "in_progress",
+      },
+    }).events.find((event) => event._tag === "ToolCallUpdated");
+    expect(startedEvent?._tag).toBe("ToolCallUpdated");
+    if (startedEvent?._tag !== "ToolCallUpdated") return;
+
+    const afterNullAndPending = applySequence(null, startedEvent.toolCall, [
+      { sessionUpdate: "tool_call_update", toolCallId: "call_clamp_1", status: null },
+      { sessionUpdate: "tool_call_update", toolCallId: "call_clamp_1", status: "pending" },
+    ]);
+    expect(afterNullAndPending.status).toBe("inProgress");
+    expect("status" in afterNullAndPending.data).toBe(false);
+
+    const afterCompleted = applySequence(null, afterNullAndPending, [
+      { sessionUpdate: "tool_call_update", toolCallId: "call_clamp_1", status: "completed" },
+    ]);
+    expect(afterCompleted.status).toBe("completed");
+    expect("status" in afterCompleted.data).toBe(false);
+  });
+
+  it("keeps terminal failed or completed status immutable without leaking data.status", () => {
+    const expired: AcpToolCallState = {
+      toolCallId: "call_clamp_2",
+      kind: "execute",
+      title: "Expired job",
+      status: "failed",
+      data: { toolCallId: "call_clamp_2" },
+    };
+    const afterLateUpdates = applySequence("failed", expired, [
+      { sessionUpdate: "tool_call_update", toolCallId: "call_clamp_2", status: "completed" },
+      { sessionUpdate: "tool_call_update", toolCallId: "call_clamp_2", status: null },
+      { sessionUpdate: "tool_call_update", toolCallId: "call_clamp_2", status: "in_progress" },
+    ]);
+    expect(afterLateUpdates.status).toBe("failed");
+    expect("status" in afterLateUpdates.data).toBe(false);
+  });
+
+  // regression: Round 10 P2-1 non-text terminal content entries must not join to "\u0000" and
+  // report a phantom visible-output change when a multi-terminal list is re-sent.
+  it("ignores non-text terminal content entries in toolCallVisibleOutputChanged", () => {
+    const previous: AcpToolCallState = {
+      toolCallId: "call_multi_term",
+      kind: "execute",
+      title: "Run job",
+      status: "inProgress",
+      data: { toolCallId: "call_multi_term", rawOutput: "output from B\n" },
+    };
+    const updateEvent = parseSessionUpdateEvent({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_multi_term",
+        content: [
+          { type: "terminal", terminalId: "term-a" },
+          { type: "terminal", terminalId: "term-b" },
+        ],
+      },
+    }).events.find((event) => event._tag === "ToolCallUpdated");
+    expect(updateEvent?._tag).toBe("ToolCallUpdated");
+    if (updateEvent?._tag !== "ToolCallUpdated") return;
+    const merged = mergeToolCallState(previous, updateEvent.toolCall);
+    expect(toolCallVisibleOutputChanged(previous, merged)).toBe(false);
+  });
+
+  // regression: Round 24 P1-2 & Round 25 P2 provenance-based terminal placeholder tagging
+  // preserves real stderr (including literal "[terminal disconnected]") across empty/unknown
+  // client-terminal snapshots while treating real "[terminal disconnected]" output and plain text
+  // as normal replacements, and honoring explicit content: null / [] clears.
+  it("preserves existing content across terminal links and empty client-terminal snapshots while honoring clears", () => {
+    const makePrevious = (text: string): AcpToolCallState => ({
+      toolCallId: "call_term_merge",
+      kind: "execute",
+      title: "Check",
+      status: "failed",
+      data: {
+        toolCallId: "call_term_merge",
+        content: [{ type: "content", content: { type: "text", text } }],
+      },
+    });
+    const parseNotification = (notification: EffectAcpSchema.SessionNotification) => {
+      const event = parseSessionUpdateEvent(notification).events.find(
+        (candidate) => candidate._tag === "ToolCallUpdated",
+      );
+      expect(event?._tag).toBe("ToolCallUpdated");
+      if (event?._tag !== "ToolCallUpdated") throw new Error("expected ToolCallUpdated");
+      return event.toolCall;
+    };
+
+    const emptyResolved = resolveEmbeddedTerminalContent(
+      {
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_term_merge",
+          locations: [{ path: "src/r24.ts" }],
+          content: [{ type: "terminal", terminalId: "t3-term-empty" }],
+        },
+      },
+      () => ({ output: "", truncated: false, exitStatus: undefined }),
+    );
+    const withEmptySnapshot = mergeToolCallState(
+      makePrevious("[terminal disconnected]"),
+      parseNotification(emptyResolved),
+    );
+    expect(JSON.stringify(withEmptySnapshot.data.content)).toContain("[terminal disconnected]");
+    expect(withEmptySnapshot.data.locations).toEqual([{ path: "src/r24.ts" }]);
+
+    const unknownResolved = resolveEmbeddedTerminalContent(
+      {
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_term_merge",
+          locations: [{ path: "src/r24b.ts" }],
+          content: [{ type: "terminal", terminalId: "t3-term-unknown" }],
+        },
+      },
+      () => undefined,
+    );
+    const withPlaceholder = mergeToolCallState(
+      makePrevious("stderr-original"),
+      parseNotification(unknownResolved),
+    );
+    expect(JSON.stringify(withPlaceholder.data.content)).toContain("stderr-original");
+
+    // Real non-empty terminal output "[terminal disconnected]" must replace, NOT concatenate.
+    const realTerminalOutput = resolveEmbeddedTerminalContent(
+      {
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_term_merge",
+          content: [{ type: "terminal", terminalId: "t3-term-real" }],
+        },
+      },
+      () => ({ output: "[terminal disconnected]", truncated: false, exitStatus: undefined }),
+    );
+    const replacedByRealTerminal = mergeToolCallState(
+      makePrevious("stderr-original"),
+      parseNotification(realTerminalOutput),
+    );
+    expect(replacedByRealTerminal.data.content).toEqual([
+      { type: "content", content: { type: "text", text: "[terminal disconnected]" } },
+    ]);
+
+    // Plain generic ACP text "[terminal disconnected]" without terminal provenance also replaces.
+    const replacedByPlainText = mergeToolCallState(
+      makePrevious("stderr-original"),
+      parseNotification({
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_term_merge",
+          content: [
+            { type: "content", content: { type: "text", text: "[terminal disconnected]" } },
+          ],
+        },
+      }),
+    );
+    expect(replacedByPlainText.data.content).toEqual([
+      { type: "content", content: { type: "text", text: "[terminal disconnected]" } },
+    ]);
+
+    const clearedNull = mergeToolCallState(
+      makePrevious("stderr-original"),
+      parseNotification({
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_term_merge",
+          content: null,
+        },
+      }),
+    );
+    expect(clearedNull.data.content).toBeUndefined();
+
+    const clearedEmptyArray = mergeToolCallState(
+      makePrevious("stderr-original"),
+      parseNotification({
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_term_merge",
+          content: [],
+        },
+      }),
+    );
+    expect(clearedEmptyArray.data.content).toEqual([]);
   });
 });

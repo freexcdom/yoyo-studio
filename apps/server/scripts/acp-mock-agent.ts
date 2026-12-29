@@ -81,6 +81,9 @@ const modeNotifiedBeforeDelayedLoadReply = process.env.T3_ACP_NOTIFY_MODE_BEFORE
 const holdSetConfigOptionUntilLoadReply =
   process.env.T3_ACP_HOLD_SET_CONFIG_OPTION_UNTIL_LOAD_REPLY === "1";
 const loadReplyDelayMs = Number(process.env.T3_ACP_LOAD_REPLY_DELAY_MS ?? "0");
+// While the load reply is delayed, send one more replay update this often, like a long history.
+const loadReplayIntervalMs = Number(process.env.T3_ACP_LOAD_REPLAY_INTERVAL_MS ?? "0");
+const loadReplayMode = process.env.T3_ACP_LOAD_REPLAY_MODE ?? "valid";
 const loadNeverReplies = process.env.T3_ACP_LOAD_NEVER_REPLIES === "1";
 const rejectPromptUntilLoaded = process.env.T3_ACP_REJECT_PROMPT_UNTIL_LOADED === "1";
 const failPrompt = process.env.T3_ACP_FAIL_PROMPT === "1";
@@ -787,7 +790,25 @@ const program = Effect.gen(function* () {
         return yield* Effect.never;
       }
       if (Number.isFinite(loadReplyDelayMs) && loadReplyDelayMs > 0) {
-        yield* Effect.sleep(`${loadReplyDelayMs} millis`);
+        if (Number.isFinite(loadReplayIntervalMs) && loadReplayIntervalMs > 0) {
+          for (let sent = 0; sent * loadReplayIntervalMs < loadReplyDelayMs; sent++) {
+            yield* Effect.sleep(`${loadReplayIntervalMs} millis`);
+            writeJsonRpcNotification("session/update", {
+              _meta: { isReplay: true },
+              sessionId: loadReplayMode === "foreign" ? "foreign-session-99" : requestedSessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: `mock-replay-${sent}`,
+                content: {
+                  type: "text",
+                  text: loadReplayMode === "empty" ? "" : "replayed history",
+                },
+              },
+            });
+          }
+        } else {
+          yield* Effect.sleep(`${loadReplyDelayMs} millis`);
+        }
       }
       sessionsLoading.delete(requestedSessionId);
       return loadOmitsConfigOptions ? {} : { configOptions: configOptions() };

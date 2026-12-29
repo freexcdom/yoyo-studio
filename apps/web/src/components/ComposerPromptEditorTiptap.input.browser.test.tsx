@@ -70,6 +70,7 @@ function Composer({
   disabled = false,
   placeholder = "",
   placeholderSuffix,
+  editorRef = createRef<ComposerPromptEditorHandle>(),
 }: {
   value: string;
   richTextEnabled: boolean;
@@ -81,11 +82,12 @@ function Composer({
   disabled?: boolean;
   placeholder?: string;
   placeholderSuffix?: ComposerPromptEditorProps["placeholderSuffix"];
+  editorRef?: ComposerPromptEditorProps["editorRef"];
 }) {
   const [prompt, setPrompt] = useState({ value, cursor: value.length });
   return (
     <ComposerPromptEditor
-      editorRef={createRef<ComposerPromptEditorHandle>()}
+      editorRef={editorRef}
       value={prompt.value}
       cursor={prompt.cursor}
       richTextEnabled={richTextEnabled}
@@ -1381,4 +1383,23 @@ it("lets a one-line placeholder's button take clicks and passes the rest to the 
   await vi.waitFor(() => expect(editor.view.hasFocus()).toBe(true));
   await userEvent.click(screen.getByRole("button", { name: "Tab" }));
   expect(onClick).toHaveBeenCalledOnce();
+});
+
+it("focuses the composer while a voice typing edit is still unread", async () => {
+  const editorRef = createRef<ComposerPromptEditorHandle>();
+  await using screen = await render(
+    <Composer value="hello send" richTextEnabled skills={[]} editorRef={editorRef} />,
+  );
+  const editor = editorIn(screen.container);
+  await act(async () => editorRef.current!.focusAtEnd());
+  const text = editor.view.dom.querySelector("p")!.firstChild!;
+
+  await act(async () => {
+    window.getSelection()!.setBaseAndExtent(text, 5, text, 10);
+    // Voice typing takes a spoken command back out; ProseMirror reads the DOM only after this task.
+    document.execCommand("delete");
+    editorRef.current!.focusAtEnd();
+  });
+
+  await vi.waitFor(() => expect(editor.state.doc.textContent).toBe("hello"));
 });

@@ -166,6 +166,7 @@ import {
 } from "./RestartBackgroundNote.ts";
 import {
   isBufferedProviderNotification,
+  isDelegatedResultItem,
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
 import { EventSinkV2 } from "./EventSink.ts";
@@ -16236,6 +16237,181 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  // Acceptance clears a delegated result's delivery before the provider reads it, so a pending
+  // notification item after its run ends records that the parent still needs that result.
+  const reopenUnreadDelegatedSteers = Effect.fn("Orchestrator.reopenUnreadDelegatedSteers")(
+    function* (threadId: ThreadId, runId: RunId) {
+      const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+        messageRunIds: [runId],
+      });
+      const delegated = messages.filter((message) => message.delegatedCompletion !== undefined);
+      if (delegated.length === 0) return;
+      const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["notification"],
+        turnItemStatuses: ["pending"],
+        turnItemRunIds: [runId],
+      });
+      const unread = delegated.flatMap((message) => {
+        const itemId = idAllocator.derive.userTurnItem({ messageId: message.id });
+        const item = turnItems.find((candidate) => candidate.id === itemId);
+        const ownership = message.delegatedCompletion;
+        return item === undefined || ownership === undefined ? [] : [{ message, item, ownership }];
+      });
+      if (unread.length === 0) return;
+      const now = yield* DateTime.now;
+      const settled = (entries: typeof unread, status: "interrupted" | "cancelled") =>
+        entries.map(({ item }) => ({
+          type: "turn-item.updated" as const,
+          threadId,
+          runId,
+          ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+          occurredAt: now,
+          payload: { ...item, status, completedAt: now, updatedAt: now },
+        }));
+      // A pending item means its result is still owed, so none may stay pending past this.
+      if (yield* projectionStore.hasRunInterruptRequest(threadId, runId)) {
+        yield* writeSystemEvents(settled(unread, "cancelled"));
+        return;
+      }
+      let allocatedMessageOffset = 0;
+      for (const parentRunId of new Set(unread.map(({ ownership }) => ownership.parentRunId))) {
+        const projection = yield* projectionStore.getThreadRecords(
+          threadId,
+          ["runs", "subagents"],
+          { runIds: [parentRunId], subagentRunIds: [parentRunId] },
+        );
+        const parentRun = projection.runs.find((run) => run.id === parentRunId);
+        const cohort = parentRun?.delegatedCompletion;
+        const ofParent = unread.filter(({ ownership }) => ownership.parentRunId === parentRunId);
+        if (parentRun === undefined || cohort === undefined || cohort.disposition !== "open") {
+          yield* writeSystemEvents(settled(ofParent, "cancelled"));
+          continue;
+        }
+        const matchesCurrentDelivery = ({
+          message,
+          ownership,
+        }: (typeof ofParent)[number]): boolean =>
+          cohort.delivery?.messageId === message.id &&
+          cohort.delivery.generation === ownership.generation;
+        const unaccepted = ofParent.filter(matchesCurrentDelivery);
+        const accepted = ofParent.filter((entry) => !matchesCurrentDelivery(entry));
+        const replacesCurrentDelivery = unaccepted.length > 0;
+        const unacceptedTaskIds = replacesCurrentDelivery
+          ? new Set(cohort.delivery?.taskIds ?? [])
+          : new Set<OrchestrationV2Subagent["id"]>();
+        const acceptedTaskIds = new Set(accepted.flatMap(({ ownership }) => ownership.taskIds));
+        const reopenedTaskIds = new Set(
+          projection.subagents
+            .filter(
+              (task) =>
+                task.origin === "app_owned" &&
+                task.runId === parentRun.id &&
+                isTerminalDelegatedTaskStatus(task.status) &&
+                ((unacceptedTaskIds.has(task.id) && task.completionDelivery?.state === "claimed") ||
+                  (acceptedTaskIds.has(task.id) && task.completionDelivery?.state === "delivered")),
+            )
+            .map((task) => task.id),
+        );
+        // Interrupted marks every dropped wake as handed to a fresh delivery, so it is reopened
+        // only once. Rotating generation + messageId atomically invalidates any late accept receipt.
+        const markers = settled(ofParent, "interrupted");
+        if (reopenedTaskIds.size === 0 && !replacesCurrentDelivery) {
+          yield* writeSystemEvents(markers);
+          continue;
+        }
+        const parentIsLive = hasLiveRun({ runs: [parentRun] });
+        const pendingTaskIds = projection.subagents
+          .filter(
+            (task) =>
+              task.origin === "app_owned" &&
+              task.runId === parentRun.id &&
+              isTerminalDelegatedTaskStatus(task.status) &&
+              (reopenedTaskIds.has(task.id) || task.completionDelivery?.state === "pending") &&
+              (!parentIsLive || task.completionWake === "always"),
+          )
+          .map((task) => task.id);
+        const canReserveFollowUp =
+          (replacesCurrentDelivery || cohort.delivery === null) &&
+          projection.thread.archivedAt === null &&
+          projection.thread.deletedAt === null &&
+          pendingTaskIds.length > 0;
+        const nextDelivery = canReserveFollowUp
+          ? {
+              generation: cohort.nextGeneration,
+              messageId: yield* mapDelegatedCompletionError(
+                idAllocator.allocate.message({
+                  threadId,
+                  ordinal:
+                    (yield* mapDelegatedCompletionError(
+                      projectionStore.getMessageCount(projection.thread.id),
+                    )) +
+                    1 +
+                    allocatedMessageOffset++,
+                }),
+              ),
+              taskIds: pendingTaskIds,
+            }
+          : null;
+        const nextTaskStates = new Map<
+          OrchestrationV2Subagent["id"],
+          OrchestrationV2Subagent["completionDelivery"]
+        >();
+        for (const taskId of reopenedTaskIds) {
+          nextTaskStates.set(taskId, { state: "pending", observedByRunId: null });
+        }
+        if (nextDelivery !== null) {
+          for (const taskId of pendingTaskIds) {
+            nextTaskStates.set(taskId, { state: "claimed", observedByRunId: null });
+          }
+        }
+        const taskEvents = projection.subagents.flatMap((task) => {
+          const completionDelivery = nextTaskStates.get(task.id);
+          if (completionDelivery === undefined) return [];
+          return [
+            {
+              type: "subagent.updated" as const,
+              threadId,
+              ...(task.runId === null ? {} : { runId: task.runId }),
+              nodeId: task.id,
+              driver: task.driver,
+              providerInstanceId: task.providerInstanceId,
+              occurredAt: now,
+              payload: { ...task, completionDelivery, updatedAt: now },
+            },
+          ];
+        });
+        const updateParentCohort = nextDelivery !== null || replacesCurrentDelivery;
+        yield* writeSystemEvents([
+          ...markers,
+          ...taskEvents,
+          ...(updateParentCohort
+            ? [
+                {
+                  type: "run.updated" as const,
+                  threadId,
+                  runId: parentRun.id,
+                  ...(parentRun.rootNodeId === null ? {} : { nodeId: parentRun.rootNodeId }),
+                  providerInstanceId: parentRun.providerInstanceId,
+                  occurredAt: now,
+                  payload: {
+                    ...parentRun,
+                    delegatedCompletion: {
+                      ...cohort,
+                      nextGeneration: cohort.nextGeneration + 1,
+                      delivery: nextDelivery,
+                    },
+                  },
+                },
+              ]
+            : []),
+        ]);
+        if (nextDelivery !== null) {
+          yield* offerDelegatedCompletionDelivery(threadId, parentRunId);
+        }
+      }
+    },
+  );
+
   const dispatchNotificationAccepted = Effect.fn("orchestrationV2.notificationAccepted")(function* (
     command: Extract<OrchestrationV2Command, { type: "notification.delivery.accept" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -17310,6 +17486,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ).pipe(
               Effect.andThen(
                 requeueUnreadSteers(threadId, [run.id]).pipe(
+                  Effect.andThen(reopenUnreadDelegatedSteers(threadId, run.id)),
                   Effect.catchCause((cause) =>
                     Effect.logWarning("Failed to read unread steers", { threadId, cause }),
                   ),
@@ -17500,75 +17677,83 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       ),
     );
-    yield* projectionStore.getRecoveryThreadIds("delegated-completions").pipe(
-      Effect.tap((threadIds) =>
-        Effect.annotateCurrentSpan("recovery.delegatedCompletionThreads", threadIds.length),
-      ),
-      Effect.flatMap((threadIds) =>
-        Effect.forEach(
-          threadIds,
-          (threadId) =>
-            threadDispatch
-              .withLock(
-                threadId,
-                Effect.gen(function* () {
-                  const projection = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
-                  // Only the current delivery's run can settle its cohort; revisiting historical delivery runs repeatedly reloads the thread.
-                  const openDeliveryMessageIds = new Set(
-                    projection.runs.flatMap((run) =>
-                      run.delegatedCompletion?.delivery == null
-                        ? []
-                        : [run.delegatedCompletion.delivery.messageId],
-                    ),
-                  );
-                  const terminalDeliveryRunIds = projection.runs
-                    .filter(
-                      (run) =>
-                        delegatedTaskTerminalStatus(run.status) !== null &&
-                        openDeliveryMessageIds.has(run.userMessageId),
-                    )
-                    .map((run) => run.id);
-                  for (const runId of terminalDeliveryRunIds) {
-                    yield* finalizeDelegatedCompletionDelivery(threadId, runId);
-                  }
-                  const refreshed =
-                    terminalDeliveryRunIds.length === 0
-                      ? projection
-                      : yield* projectionStore.getThreadRecords(threadId, ["runs"]);
-                  for (const run of refreshed.runs) {
-                    if (
-                      run.delegatedCompletion?.delivery !== null &&
-                      run.delegatedCompletion !== undefined
-                    ) {
-                      yield* offerDelegatedCompletionDelivery(threadId, run.id);
-                    }
-                  }
-                }),
-              )
-              .pipe(
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("Failed to recover delegated completion delivery", {
-                    threadId,
-                    cause,
-                  }),
-                ),
-              ),
-          { concurrency: 8, discard: true },
+    const delegatedCompletionThreadIds = yield* projectionStore
+      .getRecoveryThreadIds("delegated-completions")
+      .pipe(
+        Effect.tap((threadIds) =>
+          Effect.annotateCurrentSpan("recovery.delegatedCompletionThreads", threadIds.length),
         ),
-      ),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("Failed to inspect delegated completion delivery during recovery", {
-          cause,
-        }),
-      ),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to inspect delegated completion delivery during recovery", {
+            cause,
+          }).pipe(Effect.as([] as ReadonlyArray<ThreadId>)),
+        ),
+      );
+    yield* Effect.forEach(
+      delegatedCompletionThreadIds,
+      (threadId) =>
+        threadDispatch
+          .withLock(
+            threadId,
+            Effect.gen(function* () {
+              const projection = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+              // Only the current delivery's run can settle its cohort; revisiting historical delivery runs repeatedly reloads the thread.
+              const openDeliveryMessageIds = new Set(
+                projection.runs.flatMap((run) =>
+                  run.delegatedCompletion?.delivery == null
+                    ? []
+                    : [run.delegatedCompletion.delivery.messageId],
+                ),
+              );
+              const terminalDeliveryRunIds = projection.runs
+                .filter(
+                  (run) =>
+                    delegatedTaskTerminalStatus(run.status) !== null &&
+                    openDeliveryMessageIds.has(run.userMessageId),
+                )
+                .map((run) => run.id);
+              for (const runId of terminalDeliveryRunIds) {
+                yield* finalizeDelegatedCompletionDelivery(threadId, runId);
+              }
+            }),
+          )
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to settle delegated completion delivery during recovery", {
+                threadId,
+                cause,
+              }),
+            ),
+          ),
+      { concurrency: 8, discard: true },
     );
-    // Recovery leaves a steer the provider had not read pending, and no run update follows it.
+    // Reopen unread steers before offering open deliveries so an unaccepted steer's stale
+    // (generation, messageId) is rotated first and cannot race with mailbox dispatch.
+    const recoverUnreadSteers = Effect.fn("Orchestrator.recoverUnreadSteers")(function* (
+      threadId: ThreadId,
+    ) {
+      yield* requeueUnreadSteers(threadId);
+      const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["notification"],
+        turnItemStatuses: ["pending"],
+      });
+      const runIds = turnItems.flatMap((item) =>
+        isDelegatedResultItem(item) && item.runId !== null ? [item.runId] : [],
+      );
+      if (runIds.length === 0) return;
+      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], { runIds });
+      for (const run of runs) {
+        if (delegatedTaskTerminalStatus(run.status) !== null) {
+          yield* reopenUnreadDelegatedSteers(threadId, run.id);
+        }
+      }
+    });
     yield* projectionStore.getRecoveryThreadIds("unread-steers").pipe(
       Effect.flatMap((threadIds) =>
         Effect.forEach(
           threadIds,
           (threadId) =>
-            threadDispatch.withLock(threadId, requeueUnreadSteers(threadId)).pipe(
+            threadDispatch.withLock(threadId, recoverUnreadSteers(threadId)).pipe(
               Effect.catchCause((cause) =>
                 Effect.logWarning("Failed to requeue an unread steer during recovery", {
                   threadId,
@@ -17582,6 +17767,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Effect.catchCause((cause) =>
         Effect.logWarning("Failed to inspect unread steers during recovery", { cause }),
       ),
+    );
+    yield* Effect.forEach(
+      delegatedCompletionThreadIds,
+      (threadId) =>
+        threadDispatch
+          .withLock(
+            threadId,
+            Effect.gen(function* () {
+              const refreshed = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+              for (const run of refreshed.runs) {
+                if (
+                  run.delegatedCompletion?.delivery !== null &&
+                  run.delegatedCompletion !== undefined
+                ) {
+                  yield* offerDelegatedCompletionDelivery(threadId, run.id);
+                }
+              }
+            }),
+          )
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to recover delegated completion delivery", {
+                threadId,
+                cause,
+              }),
+            ),
+          ),
+      { concurrency: 8, discard: true },
     );
   });
 

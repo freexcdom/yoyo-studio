@@ -6161,4 +6161,160 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         assert.notEqual(finished?.completionDelivery?.state, "disposed");
       }),
   );
+
+  // regression: #66786 atomic generation/messageId rotation prevents a late notification.delivery.accept
+  // receipt from clearing a newly reopened delivery, and keeps repeated recovery idempotent.
+  it.effect.each(["late-accept", "early-accept"] as const)(
+    "reopens an unread delegated steer cleanly regardless of accept receipt order (%s)",
+    (order) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make(`thread:unread-delegated-steer:${order}`);
+        const projectId = ProjectId.make(`project:unread-delegated-steer:${order}`);
+        const runId = RunId.make(`run:unread-delegated-steer:${order}`);
+        const rootNodeId = NodeId.make(`node:unread-delegated-steer:${order}`);
+        const taskId = NodeId.make(`task:unread-delegated-steer:${order}`);
+        const oldMessageId = MessageId.make(`message:delegated-delivery:${threadId}`);
+        const notificationItemId = IdAllocator.derive.userTurnItem({ messageId: oldMessageId });
+
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          taskId,
+          deliveryState: "claimed",
+          completionWake: "always",
+          deliveryTaskIds: [taskId],
+          parentRunStatus: "completed",
+          now,
+        });
+        yield* sink.write({
+          commandId: CommandId.make(`command:seed-unread-delegated-steer:${order}`),
+          events: [
+            {
+              id: EventId.make(`event:unread-steer-msg:${order}`),
+              type: "message.updated",
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              occurredAt: now,
+              payload: {
+                id: oldMessageId,
+                threadId,
+                runId,
+                nodeId: rootNodeId,
+                role: "user",
+                text: "Delegated task finished while parent run was exiting",
+                attachments: [],
+                streaming: false,
+                createdBy: "agent",
+                creationSource: "server",
+                createdAt: now,
+                updatedAt: now,
+                delegatedCompletion: {
+                  parentRunId: runId,
+                  generation: 1,
+                  taskIds: [taskId],
+                },
+              },
+            },
+            {
+              id: EventId.make(`event:unread-steer-item:${order}`),
+              type: "turn-item.updated",
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              occurredAt: now,
+              payload: {
+                id: notificationItemId,
+                type: "notification",
+                threadId,
+                runId,
+                nodeId: rootNodeId,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 2,
+                status: "pending",
+                title: "Delegated result",
+                source: { kind: "delegated_task", taskIds: [taskId] },
+                outcome: "completed",
+                summary: "Delegated task finished while parent run was exiting",
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+
+        if (order === "early-accept") {
+          yield* orchestrator.dispatch({
+            type: "notification.delivery.accept",
+            commandId: CommandId.make(`command:early-accept:${order}`),
+            threadId,
+            messageId: oldMessageId,
+          });
+          const afterEarlyAccept = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            afterEarlyAccept.subagents.find((row) => row.id === taskId)?.completionDelivery?.state,
+            "delivered",
+          );
+          assert.isNull(
+            afterEarlyAccept.runs.find((row) => row.id === runId)?.delegatedCompletion?.delivery,
+          );
+        }
+
+        yield* orchestrator.recoverDelegatedTasks;
+
+        const afterRecover = yield* orchestrator.getThreadProjection(threadId);
+        const reopenedCohort = afterRecover.runs.find(
+          (row) => row.id === runId,
+        )?.delegatedCompletion;
+        assert.isNotNull(reopenedCohort?.delivery);
+        assert.equal(reopenedCohort?.delivery?.generation, 2);
+        assert.notEqual(reopenedCohort?.delivery?.messageId, oldMessageId);
+        assert.deepEqual(reopenedCohort?.delivery?.taskIds, [taskId]);
+        assert.equal(reopenedCohort?.nextGeneration, 3);
+        assert.equal(
+          afterRecover.subagents.find((row) => row.id === taskId)?.completionDelivery?.state,
+          "claimed",
+        );
+        assert.equal(
+          afterRecover.turnItems.find((row) => row.id === notificationItemId)?.status,
+          "interrupted",
+        );
+
+        if (order === "late-accept") {
+          // A late accept receipt for the stale (generation=1, oldMessageId) steer must be a no-op.
+          yield* orchestrator.dispatch({
+            type: "notification.delivery.accept",
+            commandId: CommandId.make(`command:late-accept:${order}`),
+            threadId,
+            messageId: oldMessageId,
+          });
+          const afterLateAccept = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            afterLateAccept.runs.find((row) => row.id === runId)?.delegatedCompletion,
+            reopenedCohort,
+          );
+          assert.equal(
+            afterLateAccept.subagents.find((row) => row.id === taskId)?.completionDelivery?.state,
+            "claimed",
+          );
+        }
+
+        // Repeated recovery must be idempotent and never rotate the fresh delivery again.
+        yield* orchestrator.recoverDelegatedTasks;
+        const afterRepeat = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          afterRepeat.runs.find((row) => row.id === runId)?.delegatedCompletion,
+          reopenedCohort,
+        );
+      }),
+  );
 });
