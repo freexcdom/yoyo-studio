@@ -1,4 +1,7 @@
 import {
+  type ComputeModeModelSlot,
+  type ComputeModeProfiles,
+  type ComputeModeProfilesPatch,
   type DisabledSkills,
   type DisabledSkillsProjectOverride,
   type McpServerConfig,
@@ -21,7 +24,10 @@ import {
 } from "@t3tools/contracts";
 import { readCustomModelEntries } from "./model.ts";
 import { normalizeProjectPathForComparison } from "./path.ts";
-import { fallbackTextGenerationModelSelection } from "./serverSettings.ts";
+import {
+  fallbackTextGenerationModelSelection,
+  sanitizeProjectComputeModeProfiles,
+} from "./serverSettings.ts";
 
 export type ProjectSettingSource = "environment" | "project" | "t3.json";
 
@@ -158,6 +164,14 @@ function resolveProjectOverrides(
       sources[key] = "project";
       continue;
     }
+    if (key === "computeModeProfiles") {
+      const sanitized = sanitizeProjectComputeModeProfiles(overrides.computeModeProfiles);
+      if (sanitized !== undefined) {
+        effective[key] = mergeProjectComputeModeProfiles(settings.computeModeProfiles, sanitized);
+        sources[key] = "project";
+      }
+      continue;
+    }
     if (
       (key === "textGenerationModelSelection" || key === "defaultModelSelection") &&
       value !== undefined &&
@@ -238,6 +252,131 @@ export function mergeProjectDisabledSkills(
     else disabled.delete(name.toLowerCase());
   }
   return [...disabled.values()].sort();
+}
+
+function sanitizeComputeModeSlotOverride(
+  slot: ComputeModeModelSlot | undefined,
+): ComputeModeModelSlot | undefined {
+  if (slot === undefined) return undefined;
+  const model = slot.model.trim();
+  if (model.length === 0) return undefined;
+  const providerInstanceId = slot.providerInstanceId?.trim();
+  const effort = slot.effort?.trim();
+  return {
+    ...(providerInstanceId ? { providerInstanceId } : {}),
+    model,
+    ...(effort ? { effort } : {}),
+  };
+}
+
+/**
+ * Merges a project's sparse compute-mode profile overrides over the environment's profiles per
+ * mode and slot, so an unoverridden slot or mode continues following the environment.
+ */
+function mergeProjectComputeModeProfiles(
+  environment: ComputeModeProfiles,
+  project: ComputeModeProfiles | undefined,
+): ComputeModeProfiles {
+  const sanitized = sanitizeProjectComputeModeProfiles(project);
+  if (sanitized === undefined) return environment;
+  const next: {
+    mixed?: NonNullable<ComputeModeProfiles["mixed"]>;
+    google_only?: NonNullable<ComputeModeProfiles["google_only"]>;
+    codex_only?: NonNullable<ComputeModeProfiles["codex_only"]>;
+  } = {};
+  const envMixed = environment.mixed;
+  const projMixed = sanitized.mixed;
+  if (projMixed !== undefined) {
+    const primary = projMixed.primary ?? envMixed?.primary;
+    const engineering =
+      projMixed.engineering !== undefined ? projMixed.engineering : envMixed?.engineering;
+    const review = projMixed.review ?? envMixed?.review;
+    next.mixed = {
+      ...(primary !== undefined ? { primary } : {}),
+      ...(engineering !== undefined ? { engineering } : {}),
+      ...(review !== undefined ? { review } : {}),
+    };
+  } else if (envMixed !== undefined) {
+    next.mixed = envMixed;
+  }
+  for (const mode of ["google_only", "codex_only"] as const) {
+    const envEntry = environment[mode];
+    const projEntry = sanitized[mode];
+    if (projEntry !== undefined) {
+      const primary = projEntry.primary ?? envEntry?.primary;
+      const review = projEntry.review ?? envEntry?.review;
+      next[mode] = {
+        ...(primary !== undefined ? { primary } : {}),
+        ...(review !== undefined ? { review } : {}),
+      };
+    } else if (envEntry !== undefined) {
+      next[mode] = envEntry;
+    }
+  }
+  return next;
+}
+
+/** Applies a partial per-mode patch (with `null` clearing one mode's override) to project overrides. */
+export function applyProjectComputeModeProfilesPatch(
+  current: ComputeModeProfiles | undefined,
+  patch: ComputeModeProfilesPatch,
+): ComputeModeProfiles | undefined {
+  const base = sanitizeProjectComputeModeProfiles(current) ?? {};
+  const next: {
+    mixed?: NonNullable<ComputeModeProfiles["mixed"]>;
+    google_only?: NonNullable<ComputeModeProfiles["google_only"]>;
+    codex_only?: NonNullable<ComputeModeProfiles["codex_only"]>;
+  } = {
+    ...(base.mixed !== undefined ? { mixed: base.mixed } : {}),
+    ...(base.google_only !== undefined ? { google_only: base.google_only } : {}),
+    ...(base.codex_only !== undefined ? { codex_only: base.codex_only } : {}),
+  };
+  for (const mode of ["mixed", "google_only", "codex_only"] as const) {
+    if (!(mode in patch)) continue;
+    const entry = patch[mode];
+    if (entry === undefined) continue;
+    if (entry === null) {
+      delete next[mode];
+      continue;
+    }
+    const existing = next[mode];
+    const primary =
+      "primary" in entry ? sanitizeComputeModeSlotOverride(entry.primary) : existing?.primary;
+    const review =
+      "review" in entry ? sanitizeComputeModeSlotOverride(entry.review) : existing?.review;
+    if (mode === "mixed") {
+      const mixedExisting = next.mixed;
+      const engineering =
+        "engineering" in entry
+          ? entry.engineering === null
+            ? null
+            : entry.engineering === undefined
+              ? mixedExisting?.engineering
+              : sanitizeComputeModeSlotOverride(entry.engineering)
+          : mixedExisting?.engineering;
+      const cleaned = {
+        ...(primary !== undefined ? { primary } : {}),
+        ...(engineering !== undefined ? { engineering } : {}),
+        ...(review !== undefined ? { review } : {}),
+      };
+      if (Object.keys(cleaned).length > 0) {
+        next.mixed = cleaned;
+      } else {
+        delete next.mixed;
+      }
+      continue;
+    }
+    const cleaned = {
+      ...(primary !== undefined ? { primary } : {}),
+      ...(review !== undefined ? { review } : {}),
+    };
+    if (Object.keys(cleaned).length > 0) {
+      next[mode] = cleaned;
+    } else {
+      delete next[mode];
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
 }
 
 /** New name-only projects use their checkout until the first thread, even when the default is worktree. */

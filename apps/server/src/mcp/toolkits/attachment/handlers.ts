@@ -15,6 +15,7 @@ import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import {
   computeModeRequestedTargetViolation,
+  resolveComputeModeGuardSettings,
   singleVendorComputeModeDriver,
 } from "../../computeModeGuard.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -111,10 +112,14 @@ export const layer = McpToolAccess.toLayer(
             if (isOwnedSubagentChild || isLinkedRemoteDelegatedChild) {
               const serverSettings = yield* ServerSettings.ServerSettingsService;
               const settings = yield* serverSettings.getSettings.pipe(Effect.mapError(unavailable));
-              if (singleVendorComputeModeDriver(settings.computeMode) !== null) {
+              const effectiveComputeMode = resolveComputeModeGuardSettings(
+                settings,
+                caller?.projectId ?? projection.thread.projectId,
+              );
+              if (singleVendorComputeModeDriver(effectiveComputeMode.computeMode) !== null) {
                 const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
                 const providers = yield* providerRegistry.getProviders;
-                const violation = computeModeRequestedTargetViolation(settings, {
+                const violation = computeModeRequestedTargetViolation(effectiveComputeMode, {
                   providers,
                   requestedInstanceId: projection.thread.modelSelection.instanceId,
                   action: "t3_thread_send",

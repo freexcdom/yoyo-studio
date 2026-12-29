@@ -28,7 +28,10 @@ import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.t
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
-import { computeModeRequestedTargetViolation } from "../../computeModeGuard.ts";
+import {
+  computeModeRequestedTargetViolation,
+  resolveComputeModeGuardSettings,
+} from "../../computeModeGuard.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as DateTime from "effect/DateTime";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
@@ -433,7 +436,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             input.delegatedFrom !== undefined &&
             serverSettingsValue !== undefined
           ) {
-            const violation = computeModeRequestedTargetViolation(serverSettingsValue, {
+            const effectiveComputeMode = resolveComputeModeGuardSettings(
+              serverSettingsValue,
+              projectId,
+            );
+            const violation = computeModeRequestedTargetViolation(effectiveComputeMode, {
               providers,
               requestedInstanceId: modelSelection.instanceId,
               action: "t3_thread_launch",

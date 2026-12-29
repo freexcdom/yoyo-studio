@@ -418,6 +418,7 @@ export const ChatHeader = memo(function ChatHeader({
       </WorkspaceBreadcrumb>
       <ProjectFlowCardButton
         environmentId={activeThreadEnvironmentId}
+        projectId={activeProject?.isScratch ? null : (activeProject?.id ?? null)}
         threadRef={activeThreadRef}
         projectName={activeProject?.isScratch ? null : activeProjectName}
         workspaceRoot={flowWorkspaceRoot}

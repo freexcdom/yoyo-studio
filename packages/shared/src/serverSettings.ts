@@ -283,10 +283,19 @@ function mergeProjectSettingsOverridesPatch(
       continue;
     }
     const storedProviderInstances = current[projectId]?.providerInstances;
+    const knownEntry = pickOverrideKeys(entry, true) as ProjectSettingsOverrides;
+    const sanitizedComputeModeProfiles =
+      knownEntry.computeModeProfiles !== undefined
+        ? sanitizeProjectComputeModeProfiles(knownEntry.computeModeProfiles)
+        : undefined;
+    const { computeModeProfiles: _rawProfiles, ...knownEntryWithoutProfiles } = knownEntry;
     next.set(projectId, {
       // Preserve downgraded storage, but reject new unknown writes so clients can detect unsupported settings.
       ...pickOverrideKeys(current[projectId], false),
-      ...pickOverrideKeys(entry, true),
+      ...knownEntryWithoutProfiles,
+      ...(sanitizedComputeModeProfiles !== undefined
+        ? { computeModeProfiles: sanitizedComputeModeProfiles }
+        : {}),
       ...(Object.hasOwn(entry, "providerInstances") || storedProviderInstances === undefined
         ? {}
         : { providerInstances: storedProviderInstances }),
@@ -424,6 +433,51 @@ function sanitizeComputeModeSlot(
     model,
     ...(effort ? { effort } : {}),
   };
+}
+
+/**
+ * Sanitizes per-project compute-mode profile overrides without stripping entries that equal
+ * built-in defaults, so a project can explicitly override a customized environment profile.
+ */
+export function sanitizeProjectComputeModeProfiles(
+  profiles: ServerSettings["computeModeProfiles"] | undefined,
+): ServerSettings["computeModeProfiles"] | undefined {
+  if (profiles === undefined) return undefined;
+  const next: {
+    mixed?: NonNullable<ServerSettings["computeModeProfiles"]["mixed"]>;
+    google_only?: NonNullable<ServerSettings["computeModeProfiles"]["google_only"]>;
+    codex_only?: NonNullable<ServerSettings["computeModeProfiles"]["codex_only"]>;
+  } = {};
+  if (profiles.mixed !== undefined) {
+    const primary = sanitizeComputeModeSlot(profiles.mixed.primary);
+    const engineering =
+      profiles.mixed.engineering === null
+        ? null
+        : sanitizeComputeModeSlot(profiles.mixed.engineering);
+    const review = sanitizeComputeModeSlot(profiles.mixed.review);
+    const cleaned = {
+      ...(primary !== undefined ? { primary } : {}),
+      ...(engineering !== undefined ? { engineering } : {}),
+      ...(review !== undefined ? { review } : {}),
+    };
+    if (Object.keys(cleaned).length > 0) {
+      next.mixed = cleaned;
+    }
+  }
+  for (const mode of ["google_only", "codex_only"] as const) {
+    const entry = profiles[mode];
+    if (entry === undefined) continue;
+    const primary = sanitizeComputeModeSlot(entry.primary);
+    const review = sanitizeComputeModeSlot(entry.review);
+    const cleaned = {
+      ...(primary !== undefined ? { primary } : {}),
+      ...(review !== undefined ? { review } : {}),
+    };
+    if (Object.keys(cleaned).length > 0) {
+      next[mode] = cleaned;
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
 }
 
 function normalizeComputeModeProfilesPatch(

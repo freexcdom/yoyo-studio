@@ -5,6 +5,7 @@ import {
   AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
@@ -12,6 +13,7 @@ import {
   type ComputeModeProfile,
   type ComputeModeProfiles,
   type ManagedPolicySummary,
+  type ProjectSettingsOverrides,
   type ServerConfig,
   type ServerProvider,
   type ServerSettings,
@@ -44,6 +46,7 @@ const state = vi.hoisted(() => {
   return {
     computeModeByEnv: {} as Record<string, ComputeMode>,
     computeModeProfilesByEnv: {} as Record<string, ComputeModeProfiles>,
+    projectSettingsOverridesByEnv: {} as Record<string, Record<string, ProjectSettingsOverrides>>,
     settingsRevisionByEnv: {} as Record<string, number | undefined>,
     bootIdByEnv: {} as Record<string, string | undefined>,
     managedPolicyByEnv: {} as Record<string, ManagedPolicySummary | undefined>,
@@ -117,6 +120,7 @@ vi.mock(import("~/state/server"), async (original) => {
         ...DEFAULT_SERVER_SETTINGS,
         computeMode: state.computeModeByEnv[environmentId] ?? "mixed",
         computeModeProfiles: state.computeModeProfilesByEnv[environmentId] ?? {},
+        projectSettingsOverrides: state.projectSettingsOverridesByEnv[environmentId] ?? {},
       },
     }) as unknown as ServerConfig;
   const getConfigAtom = (environmentId: string) => {
@@ -215,6 +219,7 @@ vi.mock(import("~/components/ui/toast"), async (original) => {
 });
 
 import { ProjectFlowCardButton } from "./ProjectFlowCard";
+import { useProjectComputeMode } from "./ComputeModeControls";
 
 const ENV_ID = EnvironmentId.make("env-flow");
 const ENV_B_ID = EnvironmentId.make("env-flow-b");
@@ -1477,4 +1482,252 @@ it("detects coalesced higher-revision WS updates when intermediate echoes are sk
   await expect
     .element(screen.getByTestId("chat-header-flow-card-trigger"))
     .toHaveAttribute("data-compute-mode", "mixed");
+});
+
+it("supports per-project computeMode override, Follow global reset, and preserving sibling project overrides", async () => {
+  const projectA = ProjectId.make("project-alpha");
+  state.computeModeByEnv = { [ENV_ID]: "mixed" };
+  state.computeModeProfilesByEnv = { [ENV_ID]: {} };
+  state.projectSettingsOverridesByEnv = {
+    [ENV_ID]: {
+      [projectA]: { defaultAutoPull: true },
+    },
+  };
+  state.settingsRevisionByEnv = { [ENV_ID]: 1 };
+  state.bootIdByEnv = { [ENV_ID]: "boot-project-flow" };
+  state.managedPolicyByEnv = {};
+  state.canWriteSettings = true;
+  state.updateSettingsMock.mockReset();
+  state.toastAdd.mockReset();
+  state.notify();
+
+  const threadRef = scopeThreadRef(ENV_ID, ThreadId.make("thread-project-flow"));
+  await using screen = await render(
+    <TooltipProvider>
+      <ProjectFlowCardButton
+        environmentId={ENV_ID}
+        projectId={projectA}
+        threadRef={threadRef}
+        projectName="Alpha Project"
+        workspaceRoot="/repo/alpha"
+      />
+    </TooltipProvider>,
+    { router: false },
+  );
+
+  const trigger = screen.getByTestId("chat-header-flow-card-trigger");
+  await expect.element(trigger).toHaveAttribute("data-compute-mode", "mixed");
+  await expect.element(trigger).toHaveAttribute("data-compute-mode-scope", "global");
+  await trigger.click();
+
+  await expect
+    .element(page.getByTestId("flow-card-compute-mode-inherit"))
+    .toHaveAttribute("aria-pressed", "true");
+  await expect
+    .element(page.getByTestId("flow-card-compute-mode-scope-badge"))
+    .toHaveTextContent("Follows global");
+
+  state.updateSettingsMock.mockImplementationOnce(
+    (
+      _environmentId: EnvironmentId | null,
+      patch: { projectSettingsOverrides?: Record<string, ProjectSettingsOverrides | null> },
+      callbacks?: { onSaved?: (saved?: ServerSettings) => void },
+    ) => {
+      const nextEntry = patch.projectSettingsOverrides?.[projectA];
+      state.projectSettingsOverridesByEnv = {
+        [ENV_ID]: nextEntry ? { [projectA]: nextEntry } : {},
+      };
+      state.settingsRevisionByEnv = { [ENV_ID]: 2 };
+      const saved: ServerSettings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        computeMode: "mixed",
+        projectSettingsOverrides: state.projectSettingsOverridesByEnv[ENV_ID] ?? {},
+      };
+      state.notify();
+      callbacks?.onSaved?.(saved);
+    },
+  );
+
+  await page.getByTestId("flow-card-compute-mode-google_only").click();
+  expect(state.updateSettingsMock).toHaveBeenCalledWith(
+    ENV_ID,
+    {
+      projectSettingsOverrides: {
+        [projectA]: { defaultAutoPull: true, computeMode: "google_only" },
+      },
+    },
+    expect.any(Object),
+  );
+  await expect.element(trigger).toHaveAttribute("data-compute-mode", "google_only");
+  await expect.element(trigger).toHaveAttribute("data-compute-mode-scope", "project");
+  await expect
+    .element(page.getByTestId("flow-card-compute-mode-scope-badge"))
+    .toHaveTextContent("Project");
+
+  state.updateSettingsMock.mockImplementationOnce(
+    (
+      _environmentId: EnvironmentId | null,
+      patch: { projectSettingsOverrides?: Record<string, ProjectSettingsOverrides | null> },
+      callbacks?: { onSaved?: (saved?: ServerSettings) => void },
+    ) => {
+      const nextEntry = patch.projectSettingsOverrides?.[projectA];
+      state.projectSettingsOverridesByEnv = {
+        [ENV_ID]: nextEntry ? { [projectA]: nextEntry } : {},
+      };
+      state.settingsRevisionByEnv = { [ENV_ID]: 3 };
+      const saved: ServerSettings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        computeMode: "mixed",
+        projectSettingsOverrides: state.projectSettingsOverridesByEnv[ENV_ID] ?? {},
+      };
+      state.notify();
+      callbacks?.onSaved?.(saved);
+    },
+  );
+
+  await page.getByTestId("flow-card-compute-mode-inherit").click();
+  expect(state.updateSettingsMock).toHaveBeenLastCalledWith(
+    ENV_ID,
+    {
+      projectSettingsOverrides: {
+        [projectA]: { defaultAutoPull: true },
+      },
+    },
+    expect.any(Object),
+  );
+  await expect.element(trigger).toHaveAttribute("data-compute-mode", "mixed");
+  await expect.element(trigger).toHaveAttribute("data-compute-mode-scope", "global");
+});
+
+it("coordinates concurrent and sequential project computeMode + profile writes across sibling mounted surfaces without clobbering", async () => {
+  const projectA = ProjectId.make("project-shared-coord");
+  state.computeModeByEnv = { [ENV_ID]: "mixed" };
+  state.computeModeProfilesByEnv = { [ENV_ID]: {} };
+  state.projectSettingsOverridesByEnv = { [ENV_ID]: {} };
+  state.settingsRevisionByEnv = { [ENV_ID]: 1 };
+  state.bootIdByEnv = { [ENV_ID]: "boot-shared-coord" };
+  state.managedPolicyByEnv = {};
+  state.canWriteSettings = true;
+  state.updateSettingsMock.mockReset();
+  state.toastAdd.mockReset();
+  state.notify();
+
+  function SiblingSurface() {
+    const projectState = useProjectComputeMode(ENV_ID, projectA, { notifyOnSave: false });
+    return (
+      <div>
+        <span data-testid="sibling-mode">{projectState.computeMode}</span>
+        <span data-testid="sibling-pending">{projectState.pending ? "true" : "false"}</span>
+        <button
+          type="button"
+          data-testid="sibling-set-google"
+          onClick={() => void projectState.setProjectComputeMode("google_only")}
+        >
+          Set Google
+        </button>
+        <button
+          type="button"
+          data-testid="sibling-set-review"
+          onClick={() =>
+            void projectState.updateProjectComputeModeProfile("google_only", {
+              review: {
+                providerInstanceId: "antigravity",
+                model: "gemini-helium",
+                effort: "xhigh",
+              },
+            })
+          }
+        >
+          Set Review
+        </button>
+      </div>
+    );
+  }
+
+  let resolveFirstRpc: ((saved: ServerSettings) => void) | undefined;
+  state.updateSettingsMock.mockImplementationOnce(
+    (
+      _environmentId: EnvironmentId | null,
+      _patch: unknown,
+      callbacks?: { onSaved?: (saved?: ServerSettings) => void },
+    ) => {
+      resolveFirstRpc = (saved) => callbacks?.onSaved?.(saved);
+    },
+  );
+  state.updateSettingsMock.mockImplementationOnce(
+    (
+      _environmentId: EnvironmentId | null,
+      patch: { projectSettingsOverrides?: Record<string, ProjectSettingsOverrides | null> },
+      callbacks?: { onSaved?: (saved?: ServerSettings) => void },
+    ) => {
+      const nextEntry = patch.projectSettingsOverrides?.[projectA];
+      callbacks?.onSaved?.({
+        ...DEFAULT_SERVER_SETTINGS,
+        computeMode: "mixed",
+        projectSettingsOverrides: nextEntry ? { [projectA]: nextEntry } : {},
+      });
+    },
+  );
+
+  const threadRef = scopeThreadRef(ENV_ID, ThreadId.make("thread-shared-coord"));
+  await using screen = await render(
+    <TooltipProvider>
+      <ProjectFlowCardButton
+        environmentId={ENV_ID}
+        projectId={projectA}
+        threadRef={threadRef}
+        projectName="Coord Project"
+        workspaceRoot="/repo/coord"
+      />
+      <SiblingSurface />
+    </TooltipProvider>,
+    { router: false },
+  );
+
+  // Trigger mode switch from SiblingSurface (e.g. Agent Island) while RPC stays in flight.
+  await screen.getByTestId("sibling-set-google").click();
+  await expect.element(screen.getByTestId("sibling-pending")).toHaveTextContent("true");
+  await expect
+    .element(screen.getByTestId("chat-header-flow-card-trigger"))
+    .toHaveAttribute("data-compute-mode", "google_only");
+
+  // While the first RPC is in flight, a concurrent profile write on the same project is ignored.
+  await screen.getByTestId("sibling-set-review").click();
+  expect(state.updateSettingsMock).toHaveBeenCalledTimes(1);
+
+  // Once the first RPC resolves (BEFORE WS pushes new revision), a subsequent profile write builds
+  // on top of the settled `computeMode: "google_only"` instead of overwriting it.
+  await act(() => {
+    resolveFirstRpc?.({
+      ...DEFAULT_SERVER_SETTINGS,
+      computeMode: "mixed",
+      projectSettingsOverrides: {
+        [projectA]: { computeMode: "google_only" },
+      },
+    });
+  });
+  await expect.element(screen.getByTestId("sibling-pending")).toHaveTextContent("false");
+
+  await screen.getByTestId("sibling-set-review").click();
+  expect(state.updateSettingsMock).toHaveBeenCalledTimes(2);
+  expect(state.updateSettingsMock).toHaveBeenLastCalledWith(
+    ENV_ID,
+    {
+      projectSettingsOverrides: {
+        [projectA]: {
+          computeMode: "google_only",
+          computeModeProfiles: {
+            google_only: {
+              review: {
+                providerInstanceId: "antigravity",
+                model: "gemini-helium",
+                effort: "xhigh",
+              },
+            },
+          },
+        },
+      },
+    },
+    expect.any(Object),
+  );
 });

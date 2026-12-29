@@ -459,3 +459,98 @@ it("keeps project speech vocabulary on its originating project and clears it to 
   });
   expect(resolveProjectSettings(restored, projectId).settings.speechProjectCustomWords).toEqual([]);
 });
+
+describe("per-project computeMode and computeModeProfiles", () => {
+  it("isolates per-project computeMode overrides while unoverridden projects follow global", () => {
+    const projectA = ProjectId.make("project-a");
+    const projectB = ProjectId.make("project-b");
+    const projectC = ProjectId.make("project-c");
+    const base = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      computeMode: "mixed",
+      computeModeProfiles: {
+        mixed: {
+          engineering: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "high" },
+          review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "high" },
+        },
+      },
+      projectSettingsOverrides: {
+        [projectA]: { computeMode: "google_only" },
+        [projectB]: { computeMode: "codex_only" },
+      },
+    });
+
+    const resolvedA = resolveProjectSettings(base, projectA);
+    const resolvedB = resolveProjectSettings(base, projectB);
+    const resolvedC = resolveProjectSettings(base, projectC);
+
+    expect(resolvedA.settings.computeMode).toBe("google_only");
+    expect(resolvedA.sources.computeMode).toBe("project");
+    expect(resolvedA.sources.computeModeProfiles).toBe("environment");
+    expect(resolvedB.settings.computeMode).toBe("codex_only");
+    expect(resolvedB.sources.computeMode).toBe("project");
+    expect(resolvedC.settings.computeMode).toBe("mixed");
+    expect(resolvedC.sources.computeMode).toBe("environment");
+
+    // Switching global mode updates unoverridden projectC while preserving pinned A and B.
+    const afterGlobalSwitch = applyServerSettingsPatch(base, { computeMode: "codex_only" });
+    expect(resolveProjectSettings(afterGlobalSwitch, projectA).settings.computeMode).toBe(
+      "google_only",
+    );
+    expect(resolveProjectSettings(afterGlobalSwitch, projectB).settings.computeMode).toBe(
+      "codex_only",
+    );
+    expect(resolveProjectSettings(afterGlobalSwitch, projectC).settings.computeMode).toBe(
+      "codex_only",
+    );
+
+    // Clearing projectA's computeMode override returns it to following global.
+    const clearedA = applyServerSettingsPatch(afterGlobalSwitch, {
+      projectSettingsOverrides: {
+        [projectA]: clearProjectSettingsOverrides(afterGlobalSwitch, projectA, ["computeMode"]),
+      },
+    });
+    expect(resolveProjectSettings(clearedA, projectA).settings.computeMode).toBe("codex_only");
+    expect(resolveProjectSettings(clearedA, projectA).sources.computeMode).toBe("environment");
+  });
+
+  it("merges sparse per-project computeModeProfiles over environment profiles and allows overriding back to built-in defaults", () => {
+    const projectA = ProjectId.make("project-a");
+    const envWithCustomMixed = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      computeMode: "mixed",
+      computeModeProfiles: {
+        mixed: {
+          engineering: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "high" },
+          review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+        },
+      },
+      projectSettingsOverrides: {
+        [projectA]: {
+          computeModeProfiles: {
+            // Explicitly override review back to built-in default slot while inheriting global engineering.
+            mixed: {
+              review: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+            },
+            // Single-vendor engineering must be stripped during sanitization.
+            google_only: {
+              review: {
+                providerInstanceId: "antigravity",
+                model: " gemini-helium ",
+                effort: " xhigh ",
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const resolvedA = resolveProjectSettings(envWithCustomMixed, projectA);
+    expect(resolvedA.sources.computeModeProfiles).toBe("project");
+    expect(resolvedA.settings.computeModeProfiles.mixed).toEqual({
+      engineering: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "high" },
+      review: { providerInstanceId: "codex", model: "gpt-6.2-sol", effort: "high" },
+    });
+    expect(resolvedA.settings.computeModeProfiles.google_only).toEqual({
+      review: { providerInstanceId: "antigravity", model: "gemini-helium", effort: "xhigh" },
+    });
+  });
+});

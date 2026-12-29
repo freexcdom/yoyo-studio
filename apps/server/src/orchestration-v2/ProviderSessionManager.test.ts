@@ -7291,6 +7291,26 @@ it.effect(
         yield* serverSettings.updateSettings({ computeMode: "codex_only" });
         yield* dispatch(3, "第三轮切纯Codex");
 
+        // Project-specific computeMode override takes precedence over global for threads in that project.
+        const threadProjectId = (yield* projectionStore.getThread(threadId)).projectId;
+        yield* serverSettings.updateSettings({
+          projectSettingsOverrides: {
+            [threadProjectId]: {
+              computeMode: "google_only",
+              computeModeProfiles: {
+                google_only: {
+                  review: {
+                    providerInstanceId: "antigravity",
+                    model: "gemini-4-neon",
+                    effort: "max",
+                  },
+                },
+              },
+            },
+          },
+        });
+        yield* dispatch(4, "第四轮项目专属纯谷歌");
+
         assert.deepEqual(observedTurns, [
           { computeMode: "mixed", computeModeProfile: undefined, messageText: "第一轮普通消息" },
           {
@@ -7313,6 +7333,22 @@ it.effect(
             computeMode: "codex_only",
             computeModeProfile: undefined,
             messageText: "第三轮切纯Codex",
+          },
+          {
+            computeMode: "google_only",
+            computeModeProfile: {
+              primary: {
+                providerInstanceId: "antigravity",
+                model: "gemini-4-neon",
+                effort: "high",
+              },
+              review: {
+                providerInstanceId: "antigravity",
+                model: "gemini-4-neon",
+                effort: "max",
+              },
+            },
+            messageText: "第四轮项目专属纯谷歌",
           },
         ]);
       });

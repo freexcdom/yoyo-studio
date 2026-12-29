@@ -2,6 +2,7 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   ClientSettingsSchema,
   type ClientSettingsPatch,
+  type ComputeModeProfilesPatch,
   type EnvironmentId,
   globalIdleCompaction,
   idleCompactionPatch,
@@ -18,6 +19,7 @@ import {
 } from "@t3tools/contracts";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import {
+  applyProjectComputeModeProfilesPatch,
   clearProjectSettingsOverrides,
   resolveProjectSettings,
   resolveWorktreeCleanup,
@@ -357,6 +359,18 @@ export function planScopedSettingsPatch(
                   };
                   continue;
                 }
+                if (key === "computeModeProfiles" && isPlainObject(value)) {
+                  const merged = applyProjectComputeModeProfilesPatch(
+                    current.computeModeProfiles,
+                    value as ComputeModeProfilesPatch,
+                  );
+                  if (merged === undefined) {
+                    delete next[key];
+                  } else {
+                    next[key] = merged;
+                  }
+                  continue;
+                }
                 // Inherit sends null; remove overrides whose keys cannot store null.
                 if (
                   value === null &&
@@ -382,7 +396,7 @@ export function planScopedSettingsPatch(
                 next[key] =
                   isPlainObject(value) && isPlainObject(base) ? { ...base, ...value } : value;
               }
-              return next as ProjectSettingsOverrides;
+              return Object.keys(next).length === 0 ? null : (next as ProjectSettingsOverrides);
             })
         : scope.kind === "all" || scope.kind === "environment"
           ? connectedEnvironments.flatMap((environment) => {

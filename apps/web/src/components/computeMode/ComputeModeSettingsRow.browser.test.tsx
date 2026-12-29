@@ -141,10 +141,12 @@ const state = vi.hoisted(() => ({
   scopeKind: "environment" as "environment" | "project" | "all",
   computeMode: "google_only" as ComputeMode,
   computeModeProfiles: {} as ComputeModeProfiles,
+  projectSettingsOverrides: {} as Record<string, Record<string, unknown>>,
   managedPolicy: undefined as ManagedPolicySummary | undefined,
   includeRemoteEnv: false,
   remoteMode: "declared" as "declared" | "empty_descriptors",
   updateSettings: vi.fn(),
+  clearScopedSettings: vi.fn(),
 }));
 
 const ENV_ID = EnvironmentId.make("env-settings");
@@ -181,6 +183,7 @@ vi.mock(import("~/components/settings/SettingsScopeContext"), async (original) =
       ...DEFAULT_SERVER_SETTINGS,
       computeMode: state.computeMode,
       computeModeProfiles: state.computeModeProfiles,
+      projectSettingsOverrides: state.projectSettingsOverrides,
     };
     const env = {
       environmentId: ENV_ID,
@@ -242,14 +245,26 @@ vi.mock(import("~/components/settings/SettingsScopeContext"), async (original) =
         label: item.label,
         projectId: state.scopeKind === "project" ? PROJECT_ID : null,
         settings,
-        sources: {},
+        sources: {
+          computeMode:
+            state.scopeKind === "project" &&
+            state.projectSettingsOverrides[PROJECT_ID]?.computeMode !== undefined
+              ? ("project" as const)
+              : ("environment" as const),
+        },
       })),
       target: {
         environmentId: ENV_ID,
         label: "Local",
         projectId: state.scopeKind === "project" ? PROJECT_ID : null,
         settings,
-        sources: {},
+        sources: {
+          computeMode:
+            state.scopeKind === "project" &&
+            state.projectSettingsOverrides[PROJECT_ID]?.computeMode !== undefined
+              ? ("project" as const)
+              : ("environment" as const),
+        },
       },
       singleEnvironment: false,
       deviceOnly: false,
@@ -272,16 +287,18 @@ vi.mock(import("~/components/settings/useScopedSettings"), async (original) => (
   })) as never,
   useScopedSettingsMixed: () => false,
   useUpdateScopedSettings: () => state.updateSettings,
-  useClearScopedSettings: () => vi.fn(),
+  useClearScopedSettings: () => state.clearScopedSettings,
   useClearProjectOverrides: () => vi.fn(),
 }));
 
 import { ComputeModeSettingsRow } from "./ComputeModeControls";
 
-it("allows customizing model and effort under environment scope, resets custom profiles, and marks editor inert under project scope", async () => {
+it("allows customizing model and effort under both environment and project scopes", async () => {
   state.updateSettings.mockReset();
+  state.clearScopedSettings.mockReset();
   state.computeMode = "google_only";
   state.computeModeProfiles = {};
+  state.projectSettingsOverrides = {};
   state.scopeKind = "environment";
 
   await using screen = await render(
@@ -403,6 +420,16 @@ it("allows customizing model and effort under environment scope, resets custom p
   state.updateSettings.mockReset();
   state.managedPolicy = undefined;
   state.scopeKind = "project";
+  state.projectSettingsOverrides = {
+    [PROJECT_ID]: {
+      computeMode: "google_only",
+      computeModeProfiles: {
+        google_only: {
+          review: { providerInstanceId: "antigravity", model: "gemini-helium", effort: "xhigh" },
+        },
+      },
+    },
+  };
   await screen.rerender(
     <AppAtomRegistryProvider>
       <TooltipProvider>
@@ -411,11 +438,38 @@ it("allows customizing model and effort under environment scope, resets custom p
     </AppAtomRegistryProvider>,
   );
 
-  await expect.element(resetButton).not.toBeInTheDocument();
+  // Under project scope, both the mode selector and model editor remain interactive,
+  // and resetting the project's model pairing displays "Reset to global".
+  await expect.element(page.getByTestId("settings-compute-mode-codex_only")).toBeEnabled();
   await expect
-    .element(page.getByTestId("settings-compute-mode-profile-reset"))
-    .not.toBeInTheDocument();
-  expect(screen.container.querySelectorAll("[inert]").length).toBeGreaterThanOrEqual(2);
+    .element(page.getByTestId("settings-compute-mode-profile-review-effort"))
+    .toBeEnabled();
+  const projectProfileReset = page.getByTestId("settings-compute-mode-profile-reset");
+  await expect.element(projectProfileReset).toBeVisible();
+  await expect.element(projectProfileReset).toHaveTextContent("Reset to global");
+  await projectProfileReset.click();
+  expect(state.updateSettings).toHaveBeenCalledWith(
+    { computeModeProfiles: { google_only: null } },
+    expect.objectContaining({ onFailed: expect.any(Function) }),
+  );
+
+  // When a managed policy locks a profile mode (e.g. `computeModeProfiles.mixed`), resetting the
+  // project compute mode row must only clear `computeMode` so stored profile data is preserved.
+  state.clearScopedSettings.mockReset();
+  state.managedPolicy = {
+    organization: "Example Corp",
+    lockedSettings: ["computeModeProfiles.mixed"],
+    limits: {},
+  };
+  await screen.rerender(
+    <AppAtomRegistryProvider>
+      <TooltipProvider>
+        <ComputeModeSettingsRow />
+      </TooltipProvider>
+    </AppAtomRegistryProvider>,
+  );
+  await page.getByRole("button", { name: "Reset Global compute mode to default" }).click();
+  expect(state.clearScopedSettings).toHaveBeenCalledWith(["computeMode"]);
 });
 
 it("keeps pending slot edits as base across consecutive writes, rolls back on failure, and distinguishes omitted default effort from Low", async () => {

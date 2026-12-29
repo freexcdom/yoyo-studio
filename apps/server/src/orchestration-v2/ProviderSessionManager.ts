@@ -589,16 +589,23 @@ export const layerWithOptions = (
             Effect.map((settings) => settings.agentFeedback.mode),
             Effect.orElseSucceed(() => "off" as const),
           );
-      // Read per turn, so compute-mode and custom-profile switches take effect silently on every subsequent turn.
-      const activeComputeModeConfig = Option.isNone(serverSettings)
-        ? Effect.undefined
-        : serverSettings.value.getSettings.pipe(
-            Effect.map((settings) => ({
-              computeMode: settings.computeMode,
-              computeModeProfile: settings.computeModeProfiles?.[settings.computeMode],
-            })),
-            Effect.orElseSucceed(() => undefined),
-          );
+      // Read per turn per thread's project, so global and per-project compute-mode switches take
+      // effect silently on every subsequent turn.
+      const activeComputeModeConfigForThread = (threadId: ThreadId) =>
+        Option.isNone(serverSettings)
+          ? Effect.undefined
+          : Effect.gen(function* () {
+              const settings = yield* serverSettings.value.getSettings;
+              const projectId = yield* projectionStore.getThread(threadId).pipe(
+                Effect.map((thread) => thread.projectId),
+                Effect.orElseSucceed(() => null),
+              );
+              const effective = resolveProjectSettings(settings, projectId).settings;
+              return {
+                computeMode: effective.computeMode,
+                computeModeProfile: effective.computeModeProfiles?.[effective.computeMode],
+              };
+            }).pipe(Effect.orElseSucceed(() => undefined));
       const agentAccessSettings = Effect.fn("ProviderSessionManagerV2.agentAccessSettings")(
         function* (threadId: ThreadId) {
           if (Option.isNone(serverSettings))
@@ -3087,7 +3094,10 @@ export const layerWithOptions = (
             ),
           startTurn: (input) =>
             busyTurn(input, () =>
-              Effect.all([agentFeedbackMode, activeComputeModeConfig]).pipe(
+              Effect.all([
+                agentFeedbackMode,
+                activeComputeModeConfigForThread(input.threadId),
+              ]).pipe(
                 Effect.flatMap(([agentFeedback, computeModeConfig]) =>
                   runtime.startTurn({
                     ...input,

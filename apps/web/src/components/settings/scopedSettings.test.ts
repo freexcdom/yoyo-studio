@@ -1141,4 +1141,60 @@ describe("computeModeProfiles drop detection", () => {
     expect(concurrentResult.failedEnvironments).toEqual([]);
     expect(concurrentResult.savedEnvironmentCount).toBe(1);
   });
+
+  it("plans per-project computeMode and sparse computeModeProfiles overrides and cleans up empty entries on reset", () => {
+    const projectId = ProjectId.make("project-compute");
+    const envWithGlobal = environment("Server", {
+      settings: {
+        computeMode: "mixed",
+        computeModeProfiles: {
+          mixed: {
+            engineering: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "high" },
+          },
+        },
+      },
+    });
+    const projectScope = {
+      kind: "project" as const,
+      group: {} as never,
+      environmentId: null,
+      label: "Demo",
+      environmentIds: [envWithGlobal.environmentId],
+      members: [{ id: projectId, environmentId: envWithGlobal.environmentId } as never],
+    };
+
+    const modePlan = planScopedSettingsPatch(projectScope, [envWithGlobal], {
+      computeMode: "google_only",
+    });
+    expect(modePlan.unavailableReason).toBeNull();
+    expect(modePlan.serverWrites[0]?.patch).toEqual({
+      projectSettingsOverrides: {
+        [projectId]: { computeMode: "google_only" },
+      },
+    });
+
+    const envWithProjectProfile = environment("Server", {
+      settings: {
+        computeMode: "mixed",
+        projectSettingsOverrides: {
+          [projectId]: {
+            computeModeProfiles: {
+              mixed: {
+                review: { providerInstanceId: "codex", model: "gpt-6.3-astra", effort: "xhigh" },
+              },
+            },
+          },
+        },
+      },
+    });
+    const resetProfilePlan = planScopedSettingsPatch(projectScope, [envWithProjectProfile], {
+      computeModeProfiles: { mixed: null },
+    });
+    expect(resetProfilePlan.unavailableReason).toBeNull();
+    expect(resetProfilePlan.serverWrites[0]?.patch).toEqual({
+      projectSettingsOverrides: {
+        [projectId]: null,
+      },
+    });
+  });
 });

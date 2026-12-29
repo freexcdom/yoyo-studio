@@ -11,10 +11,18 @@ import {
   type ComputeModeProfiles,
   type EnvironmentId,
   type ManagedPolicySummary,
+  type ProjectId,
+  type ProjectSettingsOverrides,
   type ServerConfig,
   type ServerProvider,
+  type ServerSettings,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
+import {
+  applyProjectComputeModeProfilesPatch,
+  clearProjectSettingsOverrides,
+  resolveProjectSettings,
+} from "@t3tools/shared/projectSettings";
 import { Atom } from "effect/reactivity";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { RotateCcwIcon } from "lucide-react";
@@ -25,6 +33,7 @@ import { useSettingsScope } from "~/components/settings/SettingsScopeContext";
 import { SettingResetButton, SettingsRow } from "~/components/settings/settingsLayout";
 import { useSearchableSetting } from "~/components/settings/settingsSearch";
 import {
+  useClearScopedSettings,
   useScopedSettings,
   useScopedSettingsMixed,
   useUpdateScopedSettings,
@@ -204,6 +213,74 @@ export function ComputeModeSegmentedControl({
         onSelect(next);
       }}
     >
+      {COMPUTE_MODE_ORDER.map((mode) => (
+        <ToggleGroupItem
+          key={mode}
+          value={mode}
+          disabled={disabled}
+          data-testid={`${testIdPrefix}-${mode}`}
+        >
+          <span
+            aria-hidden
+            className={cn("size-2 shrink-0 rounded-full", COMPUTE_MODE_DOT_CLASS[mode])}
+          />
+          <span>{m(COMPUTE_MODE_SHORT_LABELS[mode])}</span>
+        </ToggleGroupItem>
+      ))}
+    </ToggleGroup>
+  );
+}
+
+const PROJECT_COMPUTE_MODE_INHERIT_VALUE = "inherit" as const;
+
+export function ProjectComputeModeSegmentedControl({
+  value,
+  isFollowingGlobal,
+  disabled,
+  testIdPrefix,
+  onSelect,
+  onFollowGlobal,
+}: {
+  readonly value: ComputeMode;
+  readonly isFollowingGlobal: boolean;
+  readonly disabled?: boolean | undefined;
+  readonly testIdPrefix: string;
+  readonly onSelect: (next: ComputeMode) => void;
+  readonly onFollowGlobal: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const selectedValue = isFollowingGlobal ? PROJECT_COMPUTE_MODE_INHERIT_VALUE : value;
+
+  return (
+    <ToggleGroup
+      data-testid={testIdPrefix}
+      variant="segmented"
+      size="segmented"
+      disabled={disabled}
+      aria-label={gt("Project compute mode")}
+      value={[selectedValue]}
+      onValueChange={(nextValues) => {
+        const next = nextValues[0];
+        if (next === undefined || next === selectedValue) return;
+        if (next === PROJECT_COMPUTE_MODE_INHERIT_VALUE) {
+          onFollowGlobal();
+          return;
+        }
+        if (isComputeMode(next)) {
+          onSelect(next);
+        }
+      }}
+    >
+      <ToggleGroupItem
+        value={PROJECT_COMPUTE_MODE_INHERIT_VALUE}
+        disabled={disabled}
+        data-testid={`${testIdPrefix}-inherit`}
+      >
+        <span>
+          <T>Follow global</T>
+        </span>
+      </ToggleGroupItem>
       {COMPUTE_MODE_ORDER.map((mode) => (
         <ToggleGroupItem
           key={mode}
@@ -405,6 +482,8 @@ export function ComputeModeProfileEditor({
   restrictToSelectable = false,
   disabled,
   hideReset,
+  hasCustomOverride,
+  resetLabel,
   overlayResetKey = 0,
   testIdPrefix,
   onChangeProfile,
@@ -416,6 +495,8 @@ export function ComputeModeProfileEditor({
   readonly restrictToSelectable?: boolean | undefined;
   readonly disabled: boolean;
   readonly hideReset?: boolean | undefined;
+  readonly hasCustomOverride?: boolean | undefined;
+  readonly resetLabel?: string | undefined;
   readonly overlayResetKey?: number | undefined;
   readonly testIdPrefix: string;
   readonly onChangeProfile: (mode: ComputeMode, nextProfile: ComputeModeProfile) => void;
@@ -452,7 +533,12 @@ export function ComputeModeProfileEditor({
               profile: activeOverlay.patch,
             });
   const resolved = resolveComputeModeProfile(mode, effectiveProfiles);
-  const customized = isCustomComputeModeProfile(mode, effectiveProfiles);
+  const customized =
+    hasCustomOverride !== undefined
+      ? activeOverlay === null
+        ? hasCustomOverride
+        : activeOverlay.patch !== null
+      : isCustomComputeModeProfile(mode, effectiveProfiles);
   const sameReviewTarget = areSameComputeModeTarget(resolved.primary, resolved.review);
 
   const commitSlot = (
@@ -555,9 +641,7 @@ export function ComputeModeProfileEditor({
             }}
           >
             <RotateCcwIcon aria-hidden className="size-3" />
-            <span>
-              <T>Reset to default</T>
-            </span>
+            <span>{resetLabel ?? gt("Reset to default")}</span>
           </Button>
         </div>
       ) : null}
@@ -1264,6 +1348,484 @@ export function useEnvironmentComputeMode(
   };
 }
 
+interface PendingProjectComputeModeWrite {
+  readonly mode?: ComputeMode | null | undefined;
+  readonly profileUpdate?:
+    | {
+        readonly mode: ComputeMode;
+        readonly profile: ComputeModeProfile | null;
+      }
+    | undefined;
+  readonly seq: number;
+}
+
+interface SettledProjectComputeModeState {
+  readonly settings: ServerSettings;
+  readonly baseRevision: number | undefined;
+  readonly baseBootId: string | undefined;
+  readonly baseGlobalMode: ComputeMode;
+  readonly baseGlobalProfiles: ComputeModeProfiles;
+  readonly baseOverride: ProjectSettingsOverrides | undefined;
+}
+
+interface ProjectComputeModeStoreSnapshot {
+  readonly pendingByKey: Readonly<Record<string, PendingProjectComputeModeWrite>>;
+  readonly settledByKey: Readonly<Record<string, SettledProjectComputeModeState>>;
+  readonly profileResetKeyByKey: Readonly<Record<string, number>>;
+}
+
+function createProjectComputeModeStore() {
+  let snapshot: ProjectComputeModeStoreSnapshot = {
+    pendingByKey: {},
+    settledByKey: {},
+    profileResetKeyByKey: {},
+  };
+  let requestSeq = 0;
+  const pendingSeqByKey = new Map<string, number>();
+  const listeners = new Set<() => void>();
+
+  const emit = () => {
+    for (const listener of listeners) listener();
+  };
+
+  return {
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => snapshot,
+    hasPending: (key: string) => pendingSeqByKey.has(key),
+    beginWrite: (key: string, pendingWrite: Omit<PendingProjectComputeModeWrite, "seq">) => {
+      if (pendingSeqByKey.has(key)) return null;
+      const seq = ++requestSeq;
+      pendingSeqByKey.set(key, seq);
+      snapshot = {
+        ...snapshot,
+        pendingByKey: {
+          ...snapshot.pendingByKey,
+          [key]: { ...pendingWrite, seq },
+        },
+      };
+      emit();
+      return seq;
+    },
+    finishWrite: (
+      key: string,
+      seq: number,
+      options: {
+        readonly settled?: SettledProjectComputeModeState | undefined;
+        readonly resetOverlay?: boolean | undefined;
+      },
+    ) => {
+      if (pendingSeqByKey.get(key) === seq) {
+        pendingSeqByKey.delete(key);
+      }
+      let nextPending = snapshot.pendingByKey;
+      if (snapshot.pendingByKey[key]?.seq === seq) {
+        const filtered: Record<string, PendingProjectComputeModeWrite> = {};
+        for (const [entryKey, entryValue] of Object.entries(snapshot.pendingByKey)) {
+          if (entryKey !== key) filtered[entryKey] = entryValue;
+        }
+        nextPending = filtered;
+      }
+      const nextSettled =
+        options.settled !== undefined
+          ? { ...snapshot.settledByKey, [key]: options.settled }
+          : snapshot.settledByKey;
+      const nextResetKeys = options.resetOverlay
+        ? {
+            ...snapshot.profileResetKeyByKey,
+            [key]: (snapshot.profileResetKeyByKey[key] ?? 0) + 1,
+          }
+        : snapshot.profileResetKeyByKey;
+      snapshot = {
+        pendingByKey: nextPending,
+        settledByKey: nextSettled,
+        profileResetKeyByKey: nextResetKeys,
+      };
+      emit();
+    },
+  };
+}
+
+type ProjectComputeModeStore = ReturnType<typeof createProjectComputeModeStore>;
+const projectComputeModeStoresByRegistry = new WeakMap<object, ProjectComputeModeStore>();
+const fallbackProjectComputeModeStore = createProjectComputeModeStore();
+
+function getProjectComputeModeStore(
+  registry: React.ContextType<typeof RegistryContext>,
+): ProjectComputeModeStore {
+  if (!registry || typeof registry !== "object") {
+    return fallbackProjectComputeModeStore;
+  }
+  const existing = projectComputeModeStoresByRegistry.get(registry);
+  if (existing !== undefined) return existing;
+  const created = createProjectComputeModeStore();
+  projectComputeModeStoresByRegistry.set(registry, created);
+  return created;
+}
+
+export function useProjectComputeMode(
+  environmentId: EnvironmentId | null,
+  projectId: ProjectId | null,
+  options?: {
+    readonly settingsOverride?: ServerSettings | undefined;
+    readonly settingsRevisionOverride?: number | undefined;
+    readonly bootIdOverride?: string | undefined;
+    readonly managedPolicyOverride?: ManagedPolicySummary | undefined;
+    readonly providersOverride?: ReadonlyArray<ServerProvider> | undefined;
+    readonly notifyOnSave?: boolean | undefined;
+  },
+) {
+  const gt = useGT();
+  const m = useMessages();
+  const registry = useContext(RegistryContext);
+  const store = getProjectComputeModeStore(registry);
+  const storeSnapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const serverConfig = useAtomValue(
+    environmentId !== null
+      ? serverEnvironment.configValueAtom(environmentId)
+      : NULL_SERVER_CONFIG_ATOM,
+  );
+  const atomProviders = useAtomValue(
+    environmentId !== null ? providersIgnoringCheckedAtAtom(environmentId) : EMPTY_PROVIDERS_ATOM,
+  );
+  const canWriteSettings = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
+  const updateSettings = useUpdateEnvironmentSettings(environmentId);
+  const scopeKey =
+    environmentId !== null && projectId !== null ? `${environmentId}:${projectId}` : null;
+
+  const rawSettings =
+    serverConfig?.settings ?? options?.settingsOverride ?? DEFAULT_SERVER_SETTINGS;
+  const rawRevision =
+    serverConfig !== null ? serverConfig.settingsRevision : options?.settingsRevisionOverride;
+  const rawBootId =
+    serverConfig !== null ? serverConfig.usageAccessRevocationBootId : options?.bootIdOverride;
+  const rawProjectOverride =
+    projectId !== null ? rawSettings.projectSettingsOverrides[projectId] : undefined;
+  const settledForKey = scopeKey !== null ? (storeSnapshot.settledByKey[scopeKey] ?? null) : null;
+  const activeSettled =
+    settledForKey !== null &&
+    settledForKey.baseRevision === rawRevision &&
+    settledForKey.baseBootId === rawBootId &&
+    settledForKey.baseGlobalMode === rawSettings.computeMode &&
+    settledForKey.baseGlobalProfiles === rawSettings.computeModeProfiles &&
+    settledForKey.baseOverride === rawProjectOverride
+      ? settledForKey
+      : null;
+
+  const baseSettings = activeSettled?.settings ?? rawSettings;
+  const persistedProjectOverride =
+    projectId !== null ? baseSettings.projectSettingsOverrides[projectId] : undefined;
+  const pendingForKey = scopeKey !== null ? (storeSnapshot.pendingByKey[scopeKey] ?? null) : null;
+  const profileResetKey =
+    scopeKey !== null ? (storeSnapshot.profileResetKeyByKey[scopeKey] ?? 0) : 0;
+
+  const effectiveSettings: ServerSettings = (() => {
+    if (projectId === null || pendingForKey === null) return baseSettings;
+    const {
+      computeMode: existingMode,
+      computeModeProfiles: existingProfiles,
+      ...otherOverrides
+    } = persistedProjectOverride ?? {};
+    const nextMode = pendingForKey.mode === null ? undefined : (pendingForKey.mode ?? existingMode);
+    const nextProfiles =
+      pendingForKey.profileUpdate !== undefined
+        ? applyProjectComputeModeProfilesPatch(
+            existingProfiles,
+            toComputeModeProfilesPatch(
+              pendingForKey.profileUpdate.mode,
+              pendingForKey.profileUpdate.profile,
+            ),
+          )
+        : existingProfiles;
+    const nextEntry: ProjectSettingsOverrides = {
+      ...otherOverrides,
+      ...(nextMode !== undefined ? { computeMode: nextMode } : {}),
+      ...(nextProfiles !== undefined ? { computeModeProfiles: nextProfiles } : {}),
+    };
+    const nextOverrides = { ...baseSettings.projectSettingsOverrides };
+    if (Object.keys(nextEntry).length === 0) {
+      delete nextOverrides[projectId];
+    } else {
+      nextOverrides[projectId] = nextEntry;
+    }
+    return {
+      ...baseSettings,
+      projectSettingsOverrides: nextOverrides,
+    };
+  })();
+
+  const resolved = resolveProjectSettings(effectiveSettings, projectId);
+  const effectiveMode = resolved.settings.computeMode;
+  const effectiveProfiles = resolved.settings.computeModeProfiles;
+  const globalMode = effectiveSettings.computeMode;
+  const effectiveProjectOverride =
+    projectId !== null ? effectiveSettings.projectSettingsOverrides[projectId] : undefined;
+  const isModeOverridden = effectiveProjectOverride?.computeMode !== undefined;
+  const isProfileOverriddenForActiveMode =
+    effectiveProjectOverride?.computeModeProfiles?.[effectiveMode] !== undefined;
+  const managedPolicy = serverConfig?.managedPolicy ?? options?.managedPolicyOverride;
+  const modeLockedByManagedPolicy = isManagedSettingPath(managedPolicy, "computeMode");
+  const isProfileLockedForMode = (mode: ComputeMode) =>
+    isManagedSettingPath(managedPolicy, `computeModeProfiles.${mode}`);
+  const profileLockedByManagedPolicy = isProfileLockedForMode(effectiveMode);
+  const managedOrganization = managedPolicy?.organization ?? null;
+  const effectiveProviders =
+    options?.providersOverride !== undefined && options.providersOverride.length > 0
+      ? options.providersOverride
+      : atomProviders;
+  const selectableModels = listSelectableComputeModeModels(effectiveProviders);
+
+  const commitProjectOverride = (
+    pendingWrite: Omit<PendingProjectComputeModeWrite, "seq">,
+    buildNextEntry: (latestBaseSettings: ServerSettings) => ProjectSettingsOverrides | null,
+    onConfirm: (saved: ServerSettings | undefined) => void,
+    resetOverlay = false,
+  ): boolean => {
+    if (
+      environmentId === null ||
+      projectId === null ||
+      scopeKey === null ||
+      !readEnvironmentScope(environmentId, AuthSettingsWriteScope)
+    ) {
+      return false;
+    }
+    if (pendingForKey !== null || store.hasPending(scopeKey)) {
+      return false;
+    }
+    const targetKey = scopeKey;
+    const baseRevision = rawRevision;
+    const baseBootId = rawBootId;
+    const baseGlobalMode = rawSettings.computeMode;
+    const baseGlobalProfiles = rawSettings.computeModeProfiles;
+    const baseOverride = rawProjectOverride;
+    const latestSettled = store.getSnapshot().settledByKey[targetKey] ?? null;
+    const latestBaseSettings =
+      latestSettled !== null &&
+      latestSettled.baseRevision === baseRevision &&
+      latestSettled.baseBootId === baseBootId &&
+      latestSettled.baseGlobalMode === baseGlobalMode &&
+      latestSettled.baseGlobalProfiles === baseGlobalProfiles &&
+      latestSettled.baseOverride === baseOverride
+        ? latestSettled.settings
+        : rawSettings;
+    const nextEntry = buildNextEntry(latestBaseSettings);
+    const seq = store.beginWrite(targetKey, pendingWrite);
+    if (seq === null) return false;
+    updateSettings(
+      {
+        projectSettingsOverrides: {
+          [projectId]: nextEntry,
+        },
+      },
+      {
+        onSaved: (saved) => {
+          store.finishWrite(targetKey, seq, {
+            ...(saved !== undefined
+              ? {
+                  settled: {
+                    settings: saved,
+                    baseRevision,
+                    baseBootId,
+                    baseGlobalMode,
+                    baseGlobalProfiles,
+                    baseOverride,
+                  },
+                }
+              : {}),
+            resetOverlay,
+          });
+          onConfirm(saved);
+        },
+        onFailed: () => {
+          store.finishWrite(targetKey, seq, { resetOverlay });
+        },
+      },
+    );
+    return true;
+  };
+
+  const setProjectComputeMode = (next: ComputeMode): boolean => {
+    if (projectId === null || modeLockedByManagedPolicy) return false;
+    if (isModeOverridden && effectiveMode === next) return false;
+    return commitProjectOverride(
+      { mode: next },
+      (latestBase) => ({
+        ...latestBase.projectSettingsOverrides[projectId],
+        computeMode: next,
+      }),
+      (saved) => {
+        if (
+          saved !== undefined &&
+          saved.projectSettingsOverrides[projectId]?.computeMode !== next
+        ) {
+          toastManager.add({
+            type: "warning",
+            title: gt("Project compute mode was not saved"),
+            description: gt(
+              "This environment does not support per-project compute mode yet. Update the server.",
+            ),
+          });
+          return;
+        }
+        if (options?.notifyOnSave !== false) {
+          toastManager.add({
+            type: "info",
+            title: gt("Project compute mode set to {mode}", {
+              mode: m(COMPUTE_MODE_SHORT_LABELS[next]),
+            }),
+            description: gt("Applies silently on the next turn in this project."),
+          });
+        }
+      },
+    );
+  };
+
+  const followGlobalComputeMode = (): boolean => {
+    if (projectId === null || modeLockedByManagedPolicy || !isModeOverridden) return false;
+    return commitProjectOverride(
+      { mode: null },
+      (latestBase) => clearProjectSettingsOverrides(latestBase, projectId, ["computeMode"]),
+      (saved) => {
+        if (
+          saved !== undefined &&
+          saved.projectSettingsOverrides[projectId]?.computeMode !== undefined
+        ) {
+          toastManager.add({
+            type: "warning",
+            title: gt("Project compute mode was not reset"),
+            description: gt("Could not clear the project compute mode override."),
+          });
+          return;
+        }
+        if (options?.notifyOnSave !== false) {
+          toastManager.add({
+            type: "info",
+            title: gt("Project now follows global compute mode"),
+            description: gt("Currently using {mode}.", {
+              mode: m(COMPUTE_MODE_SHORT_LABELS[saved?.computeMode ?? globalMode]),
+            }),
+          });
+        }
+      },
+    );
+  };
+
+  const updateProjectComputeModeProfile = (
+    mode: ComputeMode,
+    profile: ComputeModeProfile | null,
+  ): boolean => {
+    if (projectId === null || isProfileLockedForMode(mode)) return false;
+    return commitProjectOverride(
+      { profileUpdate: { mode, profile } },
+      (latestBase) => {
+        const currentEntry = latestBase.projectSettingsOverrides[projectId];
+        const nextProfiles = applyProjectComputeModeProfilesPatch(
+          currentEntry?.computeModeProfiles,
+          toComputeModeProfilesPatch(mode, profile),
+        );
+        const { computeModeProfiles: _previousProfiles, ...restOverrides } = currentEntry ?? {};
+        const nextBase: ProjectSettingsOverrides = {
+          ...restOverrides,
+          ...(nextProfiles !== undefined ? { computeModeProfiles: nextProfiles } : {}),
+        };
+        return Object.keys(nextBase).length === 0 ? null : nextBase;
+      },
+      (saved) => {
+        if (saved !== undefined) {
+          const savedProjectProfile =
+            saved.projectSettingsOverrides[projectId]?.computeModeProfiles?.[mode];
+          const savedResolved = resolveComputeModeProfile(
+            mode,
+            resolveProjectSettings(saved, projectId).settings.computeModeProfiles,
+          );
+          let dropped = false;
+          if (profile === null) {
+            dropped = savedProjectProfile !== undefined;
+          } else {
+            const expectedResolved = resolveComputeModeProfile(
+              mode,
+              mergePendingComputeModeProfile(resolved.settings.computeModeProfiles, {
+                mode,
+                profile,
+              }),
+            );
+            if (
+              "primary" in profile &&
+              !areComputeModeSlotsEqual(savedResolved.primary, expectedResolved.primary)
+            ) {
+              dropped = true;
+            }
+            if (
+              mode === "mixed" &&
+              "engineering" in profile &&
+              !areComputeModeSlotsEqual(savedResolved.engineering, expectedResolved.engineering)
+            ) {
+              dropped = true;
+            }
+            if (
+              "review" in profile &&
+              !areComputeModeSlotsEqual(savedResolved.review, expectedResolved.review)
+            ) {
+              dropped = true;
+            }
+          }
+          if (dropped) {
+            toastManager.add({
+              type: "warning",
+              title: gt("Project compute model pairing was not saved"),
+              description: gt(
+                "This environment does not support per-project compute mode profiles yet. Update the server.",
+              ),
+            });
+            return;
+          }
+        }
+        if (profile === null && options?.notifyOnSave !== false) {
+          toastManager.add({
+            type: "info",
+            title: gt("Project {mode} pairing now follows global", {
+              mode: m(COMPUTE_MODE_SHORT_LABELS[mode]),
+            }),
+          });
+        }
+      },
+      true,
+    );
+  };
+
+  return {
+    computeMode: effectiveMode,
+    computeModeProfiles: effectiveProfiles,
+    globalComputeMode: globalMode,
+    isModeOverridden,
+    isProfileOverriddenForActiveMode,
+    selectableModels,
+    canWriteSettings: environmentId !== null && projectId !== null && canWriteSettings,
+    canEditMode:
+      environmentId !== null &&
+      projectId !== null &&
+      canWriteSettings &&
+      !modeLockedByManagedPolicy,
+    canEditProfile:
+      environmentId !== null &&
+      projectId !== null &&
+      canWriteSettings &&
+      !profileLockedByManagedPolicy,
+    modeLockedByManagedPolicy,
+    profileLockedByManagedPolicy,
+    managedOrganization,
+    pending: pendingForKey !== null,
+    profileResetKey,
+    setProjectComputeMode,
+    followGlobalComputeMode,
+    updateProjectComputeModeProfile,
+  };
+}
+
 export function ComputeModeSettingsRow() {
   const gt = useGT();
   const setting = useSearchableSetting();
@@ -1272,6 +1834,7 @@ export function ComputeModeSettingsRow() {
   const modeMixed = useScopedSettingsMixed(["computeMode"]);
   const profilesMixed = useScopedSettingsMixed(["computeMode", "computeModeProfiles"]);
   const updateSettings = useUpdateScopedSettings();
+  const clearScopedSettings = useClearScopedSettings();
   const writableIds = useEnvironmentsWithScope(connectedEnvironments, AuthSettingsWriteScope);
   const canWriteSettings =
     connectedEnvironments.length > 0 &&
@@ -1301,6 +1864,18 @@ export function ComputeModeSettingsRow() {
     selectableModels,
   );
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
+  const projectHasProfileOverrideForActiveMode =
+    isProjectScope &&
+    scope.members.some((member) => {
+      const env = connectedEnvironments.find(
+        (candidate) => candidate.environmentId === member.environmentId,
+      );
+      return (
+        env?.serverConfig?.settings.projectSettingsOverrides[member.id]?.computeModeProfiles?.[
+          settings.computeMode
+        ] !== undefined
+      );
+    });
   const canResetMode =
     !isModeLockedByManaged && settings.computeMode !== DEFAULT_SERVER_SETTINGS.computeMode;
   const resettableCustomModes = COMPUTE_MODE_ORDER.filter(
@@ -1315,11 +1890,12 @@ export function ComputeModeSettingsRow() {
     (write) =>
       write.settledOver === undefined &&
       connectedEnvIds.has(write.environmentId) &&
-      (write.patch.computeMode !== undefined || write.patch.computeModeProfiles !== undefined),
+      (write.patch.computeMode !== undefined ||
+        write.patch.computeModeProfiles !== undefined ||
+        write.patch.projectSettingsOverrides !== undefined),
   );
   const [overlayResetKey, setOverlayResetKey] = useState(0);
   const editorDisabled =
-    isProjectScope ||
     profilesMixed ||
     activeProfileLockedByManaged ||
     !canWriteSettings ||
@@ -1347,6 +1923,20 @@ export function ComputeModeSettingsRow() {
             </span>
           )
         }
+        {...(isProjectScope
+          ? {
+              onResetOverride: () => {
+                if (hasPendingComputeModeWrite) return;
+                setOverlayResetKey((current) => current + 1);
+                // Preserve stored project profile entries when any mode is locked by managed policy
+                // so removing the policy later restores the user's underlying configuration.
+                const hasLockedProfileMode = COMPUTE_MODE_ORDER.some(isProfileLockedForMode);
+                clearScopedSettings(
+                  hasLockedProfileMode ? ["computeMode"] : ["computeMode", "computeModeProfiles"],
+                );
+              },
+            }
+          : {})}
         resetAction={
           canReset ? (
             <SettingResetButton
@@ -1389,10 +1979,7 @@ export function ComputeModeSettingsRow() {
 
       {!modeMixed ? (
         <div className="flex flex-col gap-1 ps-0 sm:ps-1">
-          {!isProjectScope &&
-          canWriteSettings &&
-          activeProfileLockedByManaged &&
-          activeProfileManagedBy ? (
+          {canWriteSettings && activeProfileLockedByManaged && activeProfileManagedBy ? (
             <p
               data-testid="settings-compute-mode-profile-managed-note"
               className="text-2xs text-muted-foreground"
@@ -1408,6 +1995,10 @@ export function ComputeModeSettingsRow() {
               restrictToSelectable={isMultiEnvGlobalScope}
               disabled={editorDisabled || hasPendingComputeModeWrite}
               hideReset={editorDisabled}
+              hasCustomOverride={
+                isProjectScope ? projectHasProfileOverrideForActiveMode : undefined
+              }
+              resetLabel={isProjectScope ? gt("Reset to global") : undefined}
               overlayResetKey={overlayResetKey}
               testIdPrefix="settings-compute-mode-profile"
               onChangeProfile={(mode, nextProfile) => {

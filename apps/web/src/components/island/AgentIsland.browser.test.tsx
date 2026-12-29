@@ -124,7 +124,15 @@ vi.mock(import("../../state/entities"), async (original) => {
     ...(await original()),
     useQuietThreadShells: (() =>
       useSyncExternalStore(state.subscribe, () => state.shells)) as never,
-    useProject: (() => ({ title: "Demo project" })) as never,
+    useProject: ((ref: { environmentId: EnvironmentId; projectId: ProjectId } | null) =>
+      ref
+        ? {
+            id: ref.projectId,
+            environmentId: ref.environmentId,
+            title: "Demo project",
+            isScratch: false,
+          }
+        : null) as never,
   };
 });
 vi.mock(import("../../state/environments"), async (original) => {
@@ -2484,6 +2492,133 @@ it("switches global compute mode from Agent Island, shows non-default indicator 
     .element(screen.getByTestId("agent-island-compute-mode-permission-note"))
     .toBeVisible();
   await expect.element(screen.getByTestId("agent-island-compute-mode-codex_only")).toBeDisabled();
+});
+
+it("switches the active project's compute mode from Agent Island independently from global default", async () => {
+  let overrides: Record<string, { computeMode?: "mixed" | "google_only" | "codex_only" }> = {};
+  const presentationForState = (
+    globalMode: "mixed" | "google_only" | "codex_only",
+    nextOverrides: typeof overrides,
+  ) =>
+    new Map([
+      [
+        environmentId,
+        {
+          entry: { target: { label: "Local" } },
+          connection: { phase: "connected" },
+          serverConfig: {
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              computeMode: globalMode,
+              projectSettingsOverrides: nextOverrides,
+            },
+            providers: [],
+          },
+        },
+      ],
+    ]) as unknown as LimitPresentations;
+
+  setup(
+    [running],
+    {},
+    {
+      pathname: `/${encodeURIComponent(environmentId)}/${encodeURIComponent(running.id)}`,
+      primaryEnvironmentId: environmentId,
+      presentations: presentationForState("mixed", overrides),
+    },
+  );
+  state.updateServerSettings.mockImplementation(
+    async (request: {
+      input: {
+        patch: {
+          projectSettingsOverrides?: Record<
+            string,
+            { computeMode?: "mixed" | "google_only" | "codex_only" } | null
+          >;
+        };
+      };
+    }) => {
+      const next = { ...overrides };
+      for (const [pid, entry] of Object.entries(
+        request.input.patch.projectSettingsOverrides ?? {},
+      )) {
+        if (entry === null) {
+          delete next[pid];
+        } else {
+          next[pid] = entry;
+        }
+      }
+      overrides = next;
+      state.presentations = presentationForState("mixed", overrides);
+      state.notify();
+      return AsyncResult.success({
+        ...DEFAULT_SERVER_SETTINGS,
+        computeMode: "mixed",
+        projectSettingsOverrides: overrides,
+      });
+    },
+  );
+
+  await using screen = await render(
+    <TooltipProvider>
+      <AgentIsland />
+    </TooltipProvider>,
+  );
+
+  const pill = screen.getByRole("button", { name: "Agent Island: 0 need you, 1 running" });
+  await pill.click();
+  await expect
+    .element(screen.getByTestId("agent-island-project-compute-mode-row"))
+    .toHaveAttribute("data-project-compute-mode-overridden", "false");
+  await expect
+    .element(screen.getByTestId("agent-island-project-compute-mode-inherit"))
+    .toHaveAttribute("aria-pressed", "true");
+
+  // Pin this project to Google only while global stays Mixed.
+  await screen.getByTestId("agent-island-project-compute-mode-google_only").click();
+  expect(state.updateServerSettings).toHaveBeenCalledWith({
+    environmentId,
+    input: {
+      patch: {
+        projectSettingsOverrides: {
+          [running.projectId]: { computeMode: "google_only" },
+        },
+      },
+    },
+  });
+  await expect
+    .element(screen.getByTestId("agent-island-project-compute-mode-row"))
+    .toHaveAttribute("data-project-compute-mode-overridden", "true");
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-panel"))
+    .toHaveAttribute("data-compute-mode", "mixed");
+
+  // Collapsed pill immediately reflects the active project's Google only override.
+  await pill.click();
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-pill"))
+    .toHaveAttribute("data-compute-mode", "google_only");
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-pill"))
+    .toHaveAttribute("data-compute-mode-scope", "project");
+
+  // Returning the project to Follow global clears the override and hides the non-default pill.
+  await pill.click();
+  await screen.getByTestId("agent-island-project-compute-mode-inherit").click();
+  expect(state.updateServerSettings).toHaveBeenLastCalledWith({
+    environmentId,
+    input: {
+      patch: {
+        projectSettingsOverrides: {
+          [running.projectId]: null,
+        },
+      },
+    },
+  });
+  await pill.click();
+  await expect
+    .element(screen.getByTestId("agent-island-compute-mode-pill"))
+    .not.toBeInTheDocument();
 });
 
 it("opens the inline model and effort picker inside Agent Island, stays open while choosing from Select popups, and saves custom profiles", async () => {

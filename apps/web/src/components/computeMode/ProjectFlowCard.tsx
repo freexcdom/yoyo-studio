@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ScopedThreadRef } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import {
@@ -23,8 +23,10 @@ import { projectEnvironment } from "~/state/projects";
 import {
   ComputeModeProfileEditor,
   ComputeModeSegmentedControl,
+  ProjectComputeModeSegmentedControl,
   useComputeModeMeta,
   useEnvironmentComputeMode,
+  useProjectComputeMode,
 } from "./ComputeModeControls";
 import { parseProjectAgentsSummary, parseProjectStatusSummary } from "./computeMode.logic";
 
@@ -213,11 +215,13 @@ function ProjectFlowDocsReader({
 
 export function ProjectFlowCardButton({
   environmentId,
+  projectId,
   threadRef,
   projectName,
   workspaceRoot,
 }: {
   readonly environmentId: EnvironmentId;
+  readonly projectId?: ProjectId | null | undefined;
   readonly threadRef: ScopedThreadRef;
   readonly projectName: string | null | undefined;
   readonly workspaceRoot: string | null;
@@ -225,22 +229,43 @@ export function ProjectFlowCardButton({
   const gt = useGT();
   const [open, setOpen] = useState(false);
   const [editingModels, setEditingModels] = useState(false);
-  const {
-    computeMode,
-    computeModeProfiles,
-    selectableModels,
-    canWriteSettings,
-    canEditMode,
-    canEditProfile,
-    modeLockedByManagedPolicy,
-    profileLockedByManagedPolicy,
-    managedOrganization,
-    pending,
-    profileResetKey,
-    setComputeMode,
-    updateComputeModeProfile,
-  } = useEnvironmentComputeMode(environmentId);
+  const resolvedProjectId = projectId ?? null;
+  const hasProjectScope = resolvedProjectId !== null;
+  const envState = useEnvironmentComputeMode(hasProjectScope ? null : environmentId);
+  const projectState = useProjectComputeMode(
+    hasProjectScope ? environmentId : null,
+    resolvedProjectId,
+  );
+  const computeMode = hasProjectScope ? projectState.computeMode : envState.computeMode;
+  const computeModeProfiles = hasProjectScope
+    ? projectState.computeModeProfiles
+    : envState.computeModeProfiles;
+  const selectableModels = hasProjectScope
+    ? projectState.selectableModels
+    : envState.selectableModels;
+  const canWriteSettings = hasProjectScope
+    ? projectState.canWriteSettings
+    : envState.canWriteSettings;
+  const canEditMode = hasProjectScope ? projectState.canEditMode : envState.canEditMode;
+  const canEditProfile = hasProjectScope ? projectState.canEditProfile : envState.canEditProfile;
+  const modeLockedByManagedPolicy = hasProjectScope
+    ? projectState.modeLockedByManagedPolicy
+    : envState.modeLockedByManagedPolicy;
+  const profileLockedByManagedPolicy = hasProjectScope
+    ? projectState.profileLockedByManagedPolicy
+    : envState.profileLockedByManagedPolicy;
+  const managedOrganization = hasProjectScope
+    ? projectState.managedOrganization
+    : envState.managedOrganization;
+  const pending = hasProjectScope ? projectState.pending : envState.pending;
+  const profileResetKey = hasProjectScope ? projectState.profileResetKey : envState.profileResetKey;
   const meta = useComputeModeMeta(computeMode, computeModeProfiles, selectableModels);
+  const globalMeta = useComputeModeMeta(
+    projectState.globalComputeMode,
+    undefined,
+    selectableModels,
+  );
+  const isProjectOverridden = hasProjectScope && projectState.isModeOverridden;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -254,6 +279,7 @@ export function ProjectFlowCardButton({
                   variant={open ? "outline" : "ghost"}
                   data-testid="chat-header-flow-card-trigger"
                   data-compute-mode={computeMode}
+                  data-compute-mode-scope={isProjectOverridden ? "project" : "global"}
                   aria-label={gt("Project workflow & compute mode ({mode})", {
                     mode: meta.shortLabel,
                   })}
@@ -269,7 +295,11 @@ export function ProjectFlowCardButton({
           </span>
         </TooltipTrigger>
         <TooltipPopup side="bottom">
-          {gt("Flow card · Compute mode: {mode}", { mode: meta.shortLabel })}
+          {isProjectOverridden
+            ? gt("Flow card · Project compute mode: {mode}", { mode: meta.shortLabel })
+            : hasProjectScope
+              ? gt("Flow card · Compute mode: {mode} (follows global)", { mode: meta.shortLabel })
+              : gt("Flow card · Compute mode: {mode}", { mode: meta.shortLabel })}
         </TooltipPopup>
       </Tooltip>
 
@@ -293,31 +323,67 @@ export function ProjectFlowCardButton({
                 </span>
               </div>
               <p className="mt-0.5 text-2xs text-muted-foreground">
-                <T>Global compute routing, three-lane rules & live project docs</T>
+                {hasProjectScope ? (
+                  <T>Per-project compute routing, three-lane rules & live project docs</T>
+                ) : (
+                  <T>Global compute routing, three-lane rules & live project docs</T>
+                )}
               </p>
             </div>
-            <Badge variant="outline" size="sm" className="shrink-0">
-              <span aria-hidden className={cn("size-1.5 rounded-full", meta.dotClassName)} />
-              <span>{meta.shortLabel}</span>
-            </Badge>
+            <div className="flex shrink-0 items-center gap-1">
+              {hasProjectScope ? (
+                <Badge
+                  variant={isProjectOverridden ? "secondary" : "outline"}
+                  size="sm"
+                  data-testid="flow-card-compute-mode-scope-badge"
+                >
+                  {isProjectOverridden ? <T>Project</T> : <T>Follows global</T>}
+                </Badge>
+              ) : null}
+              <Badge variant="outline" size="sm">
+                <span aria-hidden className={cn("size-1.5 rounded-full", meta.dotClassName)} />
+                <span>{meta.shortLabel}</span>
+              </Badge>
+            </div>
           </div>
 
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="font-medium text-foreground">
-                <T>Global compute mode</T>
+                {hasProjectScope ? <T>Project compute mode</T> : <T>Global compute mode</T>}
               </span>
               <span className="inline-flex items-center gap-1 text-3xs text-muted-foreground">
                 <ShieldCheckIcon aria-hidden className="size-3 text-success" />
                 <T>Silent system injection</T>
               </span>
             </div>
-            <ComputeModeSegmentedControl
-              value={computeMode}
-              disabled={!canEditMode || pending}
-              testIdPrefix="flow-card-compute-mode"
-              onSelect={(next) => void setComputeMode(next)}
-            />
+            {hasProjectScope ? (
+              <ProjectComputeModeSegmentedControl
+                value={computeMode}
+                isFollowingGlobal={!projectState.isModeOverridden}
+                disabled={!canEditMode || pending}
+                testIdPrefix="flow-card-compute-mode"
+                onSelect={(next) => void projectState.setProjectComputeMode(next)}
+                onFollowGlobal={() => void projectState.followGlobalComputeMode()}
+              />
+            ) : (
+              <ComputeModeSegmentedControl
+                value={computeMode}
+                disabled={!canEditMode || pending}
+                testIdPrefix="flow-card-compute-mode"
+                onSelect={(next) => void envState.setComputeMode(next)}
+              />
+            )}
+            {hasProjectScope && !projectState.isModeOverridden ? (
+              <p
+                data-testid="flow-card-compute-mode-inherit-note"
+                className="text-2xs text-muted-foreground"
+              >
+                {gt("Following global default ({mode}). Pick a mode above to pin this project.", {
+                  mode: globalMeta.shortLabel,
+                })}
+              </p>
+            ) : null}
             {!canWriteSettings ? (
               <p
                 data-testid="flow-card-compute-mode-permission-note"
@@ -368,12 +434,22 @@ export function ProjectFlowCardButton({
                     selectableModels={selectableModels}
                     disabled={!canEditProfile || pending}
                     hideReset={!canEditProfile}
+                    hasCustomOverride={
+                      hasProjectScope ? projectState.isProfileOverriddenForActiveMode : undefined
+                    }
+                    resetLabel={hasProjectScope ? gt("Reset to global") : undefined}
                     overlayResetKey={profileResetKey}
                     testIdPrefix="flow-card-compute-mode-profile"
                     onChangeProfile={(mode, nextProfile) =>
-                      void updateComputeModeProfile(mode, nextProfile)
+                      void (hasProjectScope
+                        ? projectState.updateProjectComputeModeProfile(mode, nextProfile)
+                        : envState.updateComputeModeProfile(mode, nextProfile))
                     }
-                    onResetMode={(mode) => void updateComputeModeProfile(mode, null)}
+                    onResetMode={(mode) =>
+                      void (hasProjectScope
+                        ? projectState.updateProjectComputeModeProfile(mode, null)
+                        : envState.updateComputeModeProfile(mode, null))
+                    }
                   />
                 </div>
               ) : null}

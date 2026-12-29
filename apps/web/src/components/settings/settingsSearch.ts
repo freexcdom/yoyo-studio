@@ -454,7 +454,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("Global compute mode"),
     to: "/settings/chat",
     scope: "environment-defaults",
-    environmentOnly: true,
     searchTerms: [
       msg("compute mode routing mixed google only codex only three lane silent injection"),
     ],

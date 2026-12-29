@@ -3,16 +3,36 @@ import {
   resolveComputeModeProfile,
   type ComputeMode,
   type ComputeModeModelSlot,
+  type ProjectId,
   type ServerProvider,
   type ServerSettings,
 } from "@t3tools/contracts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 
 export type ComputeModeGuardSettings = Pick<
   ServerSettings,
   "computeMode" | "computeModeProfiles"
 > & {
   readonly providerInstances?: ServerSettings["providerInstances"] | undefined;
+  readonly scope?: "global" | "project" | undefined;
 };
+
+export function resolveComputeModeGuardSettings(
+  settings: ServerSettings,
+  projectId: ProjectId | null,
+): ComputeModeGuardSettings {
+  const resolved = resolveProjectSettings(settings, projectId);
+  return {
+    computeMode: resolved.settings.computeMode,
+    computeModeProfiles: resolved.settings.computeModeProfiles,
+    providerInstances: resolved.settings.providerInstances,
+    scope:
+      resolved.sources.computeMode === "project" ||
+      resolved.sources.computeModeProfiles === "project"
+        ? "project"
+        : "global",
+  };
+}
 
 type ProviderIdentity = Pick<ServerProvider, "instanceId" | "driver">;
 
@@ -122,7 +142,8 @@ export function computeModeProviderConstraint(
     return null;
   }
   const mode = settings.computeMode;
-  return `Blocked by global compute mode "${mode}" (${COMPUTE_MODE_LABELS[mode]}). Configured slots: ${configuredSlotsSummary(settings)}.`;
+  const scopePrefix = settings.scope === "project" ? "project" : "global";
+  return `Blocked by ${scopePrefix} compute mode "${mode}" (${COMPUTE_MODE_LABELS[mode]}). Configured slots: ${configuredSlotsSummary(settings)}.`;
 }
 
 export type ComputeModeGuardAction = "delegate_task" | "t3_thread_launch" | "t3_thread_send";
@@ -155,10 +176,11 @@ export function computeModeDelegationRejectionMessage(
         : requested.driverKind !== undefined
           ? `driver "${requested.driverKind}"`
           : "that provider";
+  const isProjectScope = settings.scope === "project";
   return (
-    `Global compute mode is "${mode}" (${COMPUTE_MODE_LABELS[mode]}), which blocks delegating to ${targetLabel}. ` +
+    `${isProjectScope ? "Project" : "Global"} compute mode is "${mode}" (${COMPUTE_MODE_LABELS[mode]}), which blocks delegating to ${targetLabel}. ` +
     `${retryInstruction(requested.action ?? "delegate_task")} Configured slots: ${configuredSlotsSummary(settings)}. ` +
-    `Do not work around this; if the user explicitly wants ${targetLabel}, ask them to switch global compute mode to "mixed".`
+    `Do not work around this; if the user explicitly wants ${targetLabel}, ask them to switch ${isProjectScope ? "this project's" : "global"} compute mode to "mixed".`
   );
 }
 

@@ -37,6 +37,7 @@ import {
   CheckCircle2Icon,
   ClockIcon,
   CpuIcon,
+  FolderIcon,
   GaugeIcon,
   MessagesSquareIcon,
   MoonIcon,
@@ -106,8 +107,10 @@ import { ComposerPendingApprovalActions } from "../chat/ComposerPendingApprovalA
 import {
   ComputeModeProfileEditor,
   ComputeModeSegmentedControl,
+  ProjectComputeModeSegmentedControl,
   useComputeModeMeta,
   useEnvironmentComputeMode,
+  useProjectComputeMode,
 } from "../computeMode/ComputeModeControls";
 import type { SelectableComputeModeModel } from "../computeMode/computeMode.logic";
 import { Badge } from "../ui/badge";
@@ -384,6 +387,45 @@ export function AgentIsland({
     managedPolicyOverride: computeModePresentation?.serverConfig?.managedPolicy,
     providersOverride: computeModePresentation?.serverConfig?.providers,
   });
+  const activeThreadShell =
+    routeInfo.currentThreadKey !== null
+      ? shells.find(
+          (shell) =>
+            scopedThreadKey(scopeThreadRef(shell.environmentId, shell.id)) ===
+            routeInfo.currentThreadKey,
+        )
+      : undefined;
+  const activeThreadProject = useProject(
+    activeThreadShell
+      ? scopeProjectRef(activeThreadShell.environmentId, activeThreadShell.projectId)
+      : null,
+  );
+  const activeProjectId =
+    activeThreadProject &&
+    !activeThreadProject.isScratch &&
+    activeThreadProject.environmentId === computeModeEnvironmentId
+      ? activeThreadProject.id
+      : null;
+  const activeProjectName = activeProjectId !== null ? (activeThreadProject?.title ?? null) : null;
+  const projectComputeModeState = useProjectComputeMode(
+    activeProjectId !== null ? computeModeEnvironmentId : null,
+    activeProjectId,
+    {
+      settingsOverride: computeModePresentation?.serverConfig?.settings,
+      settingsRevisionOverride: computeModePresentation?.serverConfig?.settingsRevision,
+      bootIdOverride: computeModePresentation?.serverConfig?.usageAccessRevocationBootId,
+      managedPolicyOverride: computeModePresentation?.serverConfig?.managedPolicy,
+      providersOverride: computeModePresentation?.serverConfig?.providers,
+    },
+  );
+  const activePillComputeMode =
+    computeModeEnvironmentId === null
+      ? null
+      : activeProjectId !== null && projectComputeModeState.isModeOverridden
+        ? projectComputeModeState.computeMode
+        : computeModeState.computeMode;
+  const activePillComputeModeIsProjectOverride =
+    activeProjectId !== null && projectComputeModeState.isModeOverridden;
   const nowMinuteMs = Date.parse(useNowMinute());
   const boostTarget = resolveAgentIslandCodexBoostEnvironment({
     presentations,
@@ -1084,9 +1126,8 @@ export function AgentIsland({
                   summary={summary}
                   quota={quota}
                   unreadRoomsCount={unreadRoomsCount}
-                  computeMode={
-                    computeModeEnvironmentId !== null ? computeModeState.computeMode : null
-                  }
+                  computeMode={activePillComputeMode}
+                  computeModeIsProjectOverride={activePillComputeModeIsProjectOverride}
                 />
                 {expanded && toggleShortcutLabel ? (
                   <span className="hidden items-center gap-1.5 text-3xs text-muted-foreground sm:inline-flex">
@@ -1178,6 +1219,20 @@ export function AgentIsland({
                         pending: computeModeState.pending,
                         profileResetKey: computeModeState.profileResetKey,
                         environmentLabel: computeModeEnvironmentLabel,
+                        projectOverride:
+                          activeProjectId !== null
+                            ? {
+                                projectName: activeProjectName,
+                                mode: projectComputeModeState.computeMode,
+                                isOverridden: projectComputeModeState.isModeOverridden,
+                                canEditMode: projectComputeModeState.canEditMode,
+                                pending: projectComputeModeState.pending,
+                                onSelect: (nextMode: ComputeMode) =>
+                                  void projectComputeModeState.setProjectComputeMode(nextMode),
+                                onFollowGlobal: () =>
+                                  void projectComputeModeState.followGlobalComputeMode(),
+                              }
+                            : null,
                         onSelect: (nextMode: ComputeMode) =>
                           void computeModeState.setComputeMode(nextMode),
                         onUpdateProfile: (mode: ComputeMode, profile: ComputeModeProfile | null) =>
@@ -1243,6 +1298,18 @@ interface AgentIslandComputeModeCardProps {
   readonly pending: boolean;
   readonly profileResetKey: number;
   readonly environmentLabel: string | null;
+  readonly projectOverride?:
+    | {
+        readonly projectName: string | null;
+        readonly mode: ComputeMode;
+        readonly isOverridden: boolean;
+        readonly canEditMode: boolean;
+        readonly pending: boolean;
+        readonly onSelect: (nextMode: ComputeMode) => void;
+        readonly onFollowGlobal: () => void;
+      }
+    | null
+    | undefined;
   readonly onSelect: (nextMode: ComputeMode) => void;
   readonly onUpdateProfile: (mode: ComputeMode, profile: ComputeModeProfile | null) => void;
   readonly onPinOpen: () => void;
@@ -1252,6 +1319,12 @@ function AgentIslandComputeModeSection(props: AgentIslandComputeModeCardProps) {
   const gt = useGT();
   const [editingModels, setEditingModels] = useState(false);
   const meta = useComputeModeMeta(props.mode, props.profiles, props.selectableModels);
+  const projectOverride = props.projectOverride ?? null;
+  const projectMeta = useComputeModeMeta(
+    projectOverride?.mode ?? props.mode,
+    props.profiles,
+    props.selectableModels,
+  );
 
   return (
     <div
@@ -1260,11 +1333,55 @@ function AgentIslandComputeModeSection(props: AgentIslandComputeModeCardProps) {
       data-agent-island-stagger="1"
       className="flex flex-col gap-1.5 rounded-xl border border-border/75 bg-muted/30 px-2.5 py-2 text-xs"
     >
+      {projectOverride !== null ? (
+        <div
+          data-testid="agent-island-project-compute-mode-row"
+          data-project-compute-mode={projectOverride.mode}
+          data-project-compute-mode-overridden={projectOverride.isOverridden ? "true" : "false"}
+          className="flex flex-col gap-1.5 border-b border-border/60 pb-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <FolderIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="truncate font-semibold text-foreground">
+                {projectOverride.projectName
+                  ? gt("This project · {project}", { project: projectOverride.projectName })
+                  : gt("This project")}
+              </span>
+            </div>
+            <Badge
+              variant={projectOverride.isOverridden ? "secondary" : "outline"}
+              size="sm"
+              data-testid="agent-island-project-compute-mode-status"
+            >
+              {projectOverride.isOverridden ? (
+                <>
+                  <span
+                    aria-hidden
+                    className={cn("size-1.5 shrink-0 rounded-full", projectMeta.dotClassName)}
+                  />
+                  <span>{projectMeta.shortLabel}</span>
+                </>
+              ) : (
+                <T>Follows global</T>
+              )}
+            </Badge>
+          </div>
+          <ProjectComputeModeSegmentedControl
+            value={projectOverride.mode}
+            isFollowingGlobal={!projectOverride.isOverridden}
+            disabled={!projectOverride.canEditMode || projectOverride.pending}
+            testIdPrefix="agent-island-project-compute-mode"
+            onSelect={projectOverride.onSelect}
+            onFollowGlobal={projectOverride.onFollowGlobal}
+          />
+        </div>
+      ) : null}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <CpuIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="font-semibold text-foreground">
-            <T>Compute mode</T>
+            {projectOverride !== null ? <T>Global default</T> : <T>Compute mode</T>}
           </span>
           <Badge variant="outline" size="sm" data-testid="agent-island-compute-mode-status">
             <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", meta.dotClassName)} />
@@ -1741,15 +1858,18 @@ function AgentIslandPillContent({
   quota,
   unreadRoomsCount,
   computeMode,
+  computeModeIsProjectOverride = false,
 }: {
   summary: AgentIslandSummary;
   quota: AgentIslandQuotaSummary;
   unreadRoomsCount: number;
   computeMode: ComputeMode | null;
+  computeModeIsProjectOverride?: boolean | undefined;
 }) {
   const gt = useGT();
   const computeModeMeta = useComputeModeMeta(computeMode ?? "mixed");
-  const showNonDefaultComputeMode = computeMode !== null && computeMode !== "mixed";
+  const showNonDefaultComputeMode =
+    computeMode !== null && (computeMode !== "mixed" || computeModeIsProjectOverride);
   const attentionCount = summary.attentionItems.length;
   const activeRunningCount = Math.max(0, summary.runningCount - summary.stalledCount);
   const isIdle =
@@ -1823,6 +1943,7 @@ function AgentIslandPillContent({
           <span
             data-testid="agent-island-compute-mode-pill"
             data-compute-mode={computeMode}
+            data-compute-mode-scope={computeModeIsProjectOverride ? "project" : "global"}
             className="inline-flex items-center gap-1 font-medium text-foreground/90"
           >
             <span

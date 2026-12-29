@@ -1,4 +1,10 @@
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { assert, describe, it } from "@effect/vitest";
 
 import {
@@ -7,6 +13,7 @@ import {
   computeModeRequestedTargetViolation,
   isDriverAllowedByComputeMode,
   isProviderAllowedByComputeMode,
+  resolveComputeModeGuardSettings,
   singleVendorComputeModeDriver,
   type ComputeModeGuardSettings,
 } from "./computeModeGuard.ts";
@@ -153,5 +160,66 @@ describe("computeModeGuard", () => {
       action: "t3_thread_send",
     });
     assert.include(sendRejection, "Start a new delegate_task using an allowed provider instead.");
+  });
+
+  it("resolves per-project computeMode guard independently from global and sibling projects", () => {
+    const projectGoogle = ProjectId.make("project-google");
+    const projectCodex = ProjectId.make("project-codex");
+    const projectMixed = ProjectId.make("project-mixed");
+    const projectInherit = ProjectId.make("project-inherit");
+
+    const settings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      computeMode: "google_only",
+      projectSettingsOverrides: {
+        [projectGoogle]: {
+          computeMode: "google_only",
+          computeModeProfiles: {
+            google_only: {
+              review: {
+                providerInstanceId: "claudeAgent",
+                model: "claude-opus-5-5",
+                effort: "high",
+              },
+            },
+          },
+        },
+        [projectCodex]: { computeMode: "codex_only" },
+        [projectMixed]: { computeMode: "mixed" },
+      },
+    });
+
+    const guardGoogle = resolveComputeModeGuardSettings(settings, projectGoogle);
+    assert.equal(guardGoogle.scope, "project");
+    assert.isTrue(isProviderAllowedByComputeMode(guardGoogle, providers[0]));
+    assert.isTrue(isProviderAllowedByComputeMode(guardGoogle, providers[3]));
+    assert.isFalse(isProviderAllowedByComputeMode(guardGoogle, providers[2]));
+    assert.include(
+      computeModeProviderConstraint(guardGoogle, providers[2]) ?? "",
+      'Blocked by project compute mode "google_only"',
+    );
+    assert.include(
+      computeModeDelegationRejectionMessage(guardGoogle, {
+        providerInstanceId: "codex",
+        driverKind: "codex",
+      }),
+      'Project compute mode is "google_only"',
+    );
+
+    const guardCodex = resolveComputeModeGuardSettings(settings, projectCodex);
+    assert.equal(guardCodex.scope, "project");
+    assert.isTrue(isProviderAllowedByComputeMode(guardCodex, providers[2]));
+    assert.isFalse(isProviderAllowedByComputeMode(guardCodex, providers[0]));
+
+    const guardMixed = resolveComputeModeGuardSettings(settings, projectMixed);
+    assert.equal(guardMixed.scope, "project");
+    for (const provider of providers) {
+      assert.isTrue(isProviderAllowedByComputeMode(guardMixed, provider));
+    }
+
+    const guardInherit = resolveComputeModeGuardSettings(settings, projectInherit);
+    assert.equal(guardInherit.scope, "global");
+    assert.equal(guardInherit.computeMode, "google_only");
+    assert.isFalse(isProviderAllowedByComputeMode(guardInherit, providers[2]));
+    assert.isFalse(isProviderAllowedByComputeMode(guardInherit, providers[3]));
   });
 });

@@ -1429,6 +1429,8 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "continueThreadsAfterServerUpdate",
   "responseStreamingMode",
   "speechProjectCustomWords",
+  "computeMode",
+  "computeModeProfiles",
   "mcpServers",
   "disabledSkills",
 ] as const;
@@ -1469,6 +1471,9 @@ export const ProjectSettingsOverrides = Schema.Struct({
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   speechProjectCustomWords: Schema.optionalKey(SpeechCustomWords),
+  computeMode: ForwardCompatibleOptional(ComputeMode),
+  // Sparse per-mode overrides merged over the environment's computeModeProfiles.
+  computeModeProfiles: ForwardCompatibleOptional(ComputeModeProfiles),
   providerInstances: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, ProjectProviderInstanceOverride),
   ),

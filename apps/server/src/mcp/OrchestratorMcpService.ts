@@ -131,6 +131,7 @@ import {
   computeModeRequestedTargetViolation,
   isDriverAllowedByComputeMode,
   isProviderAllowedByComputeMode,
+  resolveComputeModeGuardSettings,
   singleVendorComputeModeDriver,
   type ComputeModeGuardSettings,
 } from "./computeModeGuard.ts";
@@ -2834,7 +2835,10 @@ const make = Effect.gen(function* () {
               parent.thread.projectId,
               provider.instanceId,
             );
-          const computeModeConstraint = computeModeProviderConstraint(settings, provider);
+          const computeModeConstraint = computeModeProviderConstraint(
+            resolveComputeModeGuardSettings(settings, parent?.thread.projectId ?? null),
+            provider,
+          );
           const constraints = [
             ...providerConstraints(
               enabledForCaller ? provider : { ...provider, enabled: false },
@@ -2931,15 +2935,30 @@ const make = Effect.gen(function* () {
               failure("orchestration_error", "Unable to read server settings."),
             ),
           );
-          if (singleVendorComputeModeDriver(settings.computeMode) !== null) {
+          const hasProjectComputeModeOverride = Object.values(
+            settings.projectSettingsOverrides,
+          ).some(
+            (entry) => entry.computeMode !== undefined || entry.computeModeProfiles !== undefined,
+          );
+          const effectiveComputeMode = hasProjectComputeModeOverride
+            ? resolveComputeModeGuardSettings(
+                settings,
+                (yield* loadCallerRecords(scope.thread.threadId, [])).thread.projectId,
+              )
+            : resolveComputeModeGuardSettings(settings, null);
+          if (singleVendorComputeModeDriver(effectiveComputeMode.computeMode) !== null) {
             const localProviders = yield* loadProviders;
             if (
               input.target.driverKind !== undefined &&
-              !isDriverAllowedByComputeMode(settings, input.target.driverKind, localProviders)
+              !isDriverAllowedByComputeMode(
+                effectiveComputeMode,
+                input.target.driverKind,
+                localProviders,
+              )
             ) {
               return yield* failure(
                 "invalid_request",
-                computeModeDelegationRejectionMessage(settings, {
+                computeModeDelegationRejectionMessage(effectiveComputeMode, {
                   ...(input.target.providerInstanceId === undefined
                     ? {}
                     : { providerInstanceId: input.target.providerInstanceId }),
@@ -2947,7 +2966,7 @@ const make = Effect.gen(function* () {
                 }),
               );
             }
-            remoteComputeModeGuard = { settings, localProviders };
+            remoteComputeModeGuard = { settings: effectiveComputeMode, localProviders };
           }
         }
         // The task's child runs as an ordinary thread there; this thread keeps the task.
@@ -2995,10 +3014,13 @@ const make = Effect.gen(function* () {
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
       const computeModeSettings = isRetryOfAcceptedDelegation
         ? undefined
-        : yield* serverSettings.getSettings.pipe(
-            Effect.mapError(() =>
-              failure("orchestration_error", "Unable to read server settings."),
+        : resolveComputeModeGuardSettings(
+            yield* serverSettings.getSettings.pipe(
+              Effect.mapError(() =>
+                failure("orchestration_error", "Unable to read server settings."),
+              ),
             ),
+            parent.thread.projectId,
           );
       if (computeModeSettings !== undefined) {
         const requestedInstanceId =
@@ -3824,9 +3846,13 @@ const make = Effect.gen(function* () {
         const settings = yield* serverSettings.getSettings.pipe(
           Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
         );
-        if (singleVendorComputeModeDriver(settings.computeMode) !== null) {
+        const effectiveComputeMode = resolveComputeModeGuardSettings(
+          settings,
+          parent?.thread.projectId ?? target.thread.projectId,
+        );
+        if (singleVendorComputeModeDriver(effectiveComputeMode.computeMode) !== null) {
           const providers = yield* loadProviders;
-          const violation = computeModeRequestedTargetViolation(settings, {
+          const violation = computeModeRequestedTargetViolation(effectiveComputeMode, {
             providers,
             requestedInstanceId: target.thread.modelSelection.instanceId,
             action: "t3_thread_send",
@@ -3887,10 +3913,23 @@ const make = Effect.gen(function* () {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
       );
-      if (singleVendorComputeModeDriver(settings.computeMode) === null) return;
+      const hasProjectComputeModeOverride = Object.values(settings.projectSettingsOverrides).some(
+        (entry) => entry.computeMode !== undefined || entry.computeModeProfiles !== undefined,
+      );
+      if (
+        singleVendorComputeModeDriver(settings.computeMode) === null &&
+        !hasProjectComputeModeOverride
+      ) {
+        return;
+      }
       const parent = yield* threadManagement
         .getThreadRecords(scope.thread.threadId, ["subagents"])
         .pipe(Effect.mapError(threadManagementFailure));
+      const effectiveComputeMode = resolveComputeModeGuardSettings(
+        settings,
+        parent.thread.projectId,
+      );
+      if (singleVendorComputeModeDriver(effectiveComputeMode.computeMode) === null) return;
       const remoteTask = parent.subagents.findLast(
         (task) =>
           task.origin === "app_owned" &&
@@ -3903,7 +3942,7 @@ const make = Effect.gen(function* () {
         scope,
         environmentId,
         remoteTask.providerInstanceId,
-        { settings, localProviders },
+        { settings: effectiveComputeMode, localProviders },
         "t3_thread_send",
       );
     }),
