@@ -1444,6 +1444,520 @@ describe("sidebar thread card project filter shortcut", () => {
     expect(allBtn.element().querySelector(".bg-info")?.textContent).toBe("2");
   });
 
+  it("opens an adaptive 3-column project overview card on hover of All projects with search, status filters, single-click, and Shift multi-select", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: true,
+    });
+    setProjectRailEnabled(true);
+    stack.defer(() => setProjectRailEnabled(true));
+
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    const prevEnvImpl = vi.mocked(useEnvironmentIdentities).getMockImplementation();
+    stack.defer(() => {
+      if (prevEnvImpl) vi.mocked(useEnvironmentIdentities).mockImplementation(prevEnvImpl);
+      else vi.mocked(useEnvironmentIdentities).mockReset();
+    });
+    const testServerConfig = {
+      scratchWorkspaceRoot: null,
+      shellThreadFamilies: false,
+      environment: {
+        capabilities: { projectOrganization: true },
+      },
+    } as unknown as EnvironmentServerConfig;
+
+    const eightProjects = [
+      project("alpha"),
+      project("beta"),
+      project("gamma"),
+      project("delta"),
+      project("epsilon"),
+      project("zeta"),
+      project("eta"),
+      project("theta"),
+    ];
+    const runningThread = {
+      ...threadShell(eightProjects[0]!.id, 0),
+      runtime: {
+        status: "running",
+        activeRunId: null,
+        activityStartedAt: "2026-12-12T10:00:00.000Z",
+      },
+    } as unknown as EnvironmentThreadShell;
+    const idleThread = threadShell(eightProjects[1]!.id, 1);
+
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: eightProjects[0]!.environmentId, label: "yoyo" },
+    ] as unknown as ReturnType<typeof useEnvironmentIdentities>);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[eightProjects[0]!.environmentId, testServerConfig]]),
+    );
+    vi.mocked(useProjects).mockReturnValue(eightProjects);
+    vi.mocked(useQuietThreadShells).mockReturnValue([runningThread, idleThread]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: scopeThreadRef(eightProjects[0]!.environmentId, runningThread.id),
+    });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: {
+        environmentId: eightProjects[0]!.environmentId,
+        projectId: eightProjects[0]!.id,
+      },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: scopeThreadRef(eightProjects[0]!.environmentId, runningThread.id),
+    });
+
+    const originalViewport = { width: window.innerWidth, height: window.innerHeight };
+    await page.viewport(1280, 800);
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(originalViewport.width, originalViewport.height),
+    };
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+      { router: "/local/thread-0" },
+    );
+
+    const allBtn = screen.getByTestId("project-rail-all");
+    await userEvent.hover(allBtn);
+
+    const overview = page.getByTestId("project-rail-overview-popover");
+    await expect.element(overview).toBeVisible();
+    await expect.element(overview).toHaveAttribute("data-columns", "3");
+    await expect
+      .element(page.getByTestId(`project-overview-card-${eightProjects[0]!.id}`))
+      .toBeVisible();
+    await expect
+      .element(page.getByTestId(`project-overview-card-${eightProjects[7]!.id}`))
+      .toBeVisible();
+
+    // Filter by Running keeps only the project with an active running thread.
+    await userEvent.click(page.getByTestId("project-overview-filter-running"));
+    await expect
+      .element(page.getByTestId(`project-overview-card-${eightProjects[0]!.id}`))
+      .toBeVisible();
+    expect(
+      document.querySelector(`[data-testid="project-overview-card-${eightProjects[1]!.id}"]`),
+    ).toBeNull();
+
+    // Reset via search mismatch + reset button.
+    await userEvent.fill(page.getByTestId("project-overview-search"), "no-such-project");
+    await expect.element(page.getByTestId("project-overview-reset-filters")).toBeVisible();
+    await userEvent.click(page.getByTestId("project-overview-reset-filters"));
+    await expect
+      .element(page.getByTestId(`project-overview-card-${eightProjects[1]!.id}`))
+      .toBeVisible();
+
+    // Shift+click keeps the overview open for multi-select; plain click enters one project and closes it.
+    await userEvent.keyboard("{Shift>}");
+    await userEvent.click(page.getByTestId(`project-overview-card-${eightProjects[0]!.id}`));
+    await userEvent.click(page.getByTestId(`project-overview-card-${eightProjects[1]!.id}`));
+    await userEvent.keyboard("{/Shift}");
+    await expect.element(overview).toBeVisible();
+    await expect
+      .element(page.getByTestId(`project-overview-card-${eightProjects[0]!.id}`))
+      .toHaveAttribute("aria-pressed", "true");
+    await expect
+      .element(page.getByTestId(`project-overview-card-${eightProjects[1]!.id}`))
+      .toHaveAttribute("aria-pressed", "true");
+
+    await userEvent.click(page.getByTestId(`project-overview-card-${eightProjects[2]!.id}`));
+    await expect.element(overview).not.toBeInTheDocument();
+    await expect.element(allBtn).toHaveAttribute("aria-pressed", "false");
+
+    // Clicking All projects while scoped to a single project resets back to All projects.
+    await userEvent.click(allBtn);
+    await expect.element(allBtn).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("adapts project overview grid to 2 columns for small workspaces and toggles via Alt+0", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: true,
+    });
+    setProjectRailEnabled(true);
+    stack.defer(() => setProjectRailEnabled(true));
+
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    const prevEnvImpl = vi.mocked(useEnvironmentIdentities).getMockImplementation();
+    stack.defer(() => {
+      if (prevEnvImpl) vi.mocked(useEnvironmentIdentities).mockImplementation(prevEnvImpl);
+      else vi.mocked(useEnvironmentIdentities).mockReset();
+    });
+    const testServerConfig = {
+      scratchWorkspaceRoot: null,
+      shellThreadFamilies: false,
+      environment: {
+        capabilities: { projectOrganization: true },
+      },
+    } as unknown as EnvironmentServerConfig;
+
+    const fourProjects = [project("one"), project("two"), project("three"), project("four")];
+    const t0 = threadShell(fourProjects[0]!.id, 0);
+
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: fourProjects[0]!.environmentId, label: "yoyo" },
+    ] as unknown as ReturnType<typeof useEnvironmentIdentities>);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[fourProjects[0]!.environmentId, testServerConfig]]),
+    );
+    vi.mocked(useProjects).mockReturnValue(fourProjects);
+    vi.mocked(useQuietThreadShells).mockReturnValue([t0]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: scopeThreadRef(fourProjects[0]!.environmentId, t0.id),
+    });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: {
+        environmentId: fourProjects[0]!.environmentId,
+        projectId: fourProjects[0]!.id,
+      },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: scopeThreadRef(fourProjects[0]!.environmentId, t0.id),
+    });
+
+    const originalViewport = { width: window.innerWidth, height: window.innerHeight };
+    await page.viewport(1280, 800);
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(originalViewport.width, originalViewport.height),
+    };
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+      { router: "/local/thread-0" },
+    );
+
+    const allBtn = screen.getByTestId("project-rail-all");
+    await expect.element(allBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Alt+0 while already on All projects toggles the overview card open and adapts to 2 columns.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "0", code: "Digit0", altKey: true }));
+    const overview = page.getByTestId("project-rail-overview-popover");
+    await expect.element(overview).toBeVisible();
+    await expect.element(overview).toHaveAttribute("data-columns", "2");
+
+    // Alt+0 again closes it cleanly.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "0", code: "Digit0", altKey: true }));
+    await expect.element(overview).not.toBeInTheDocument();
+  });
+
+  it("protects project overview against quick-click hover reopen, IME Enter, grouped nav drift, and live-reorder highlight drift", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: true,
+    });
+    setProjectRailEnabled(true);
+    stack.defer(() => setProjectRailEnabled(true));
+    const prevEnvImpl = vi.mocked(useEnvironmentIdentities).getMockImplementation();
+    stack.defer(() => {
+      if (prevEnvImpl) vi.mocked(useEnvironmentIdentities).mockImplementation(prevEnvImpl);
+      else vi.mocked(useEnvironmentIdentities).mockReset();
+    });
+    const testServerConfig = {
+      scratchWorkspaceRoot: null,
+      shellThreadFamilies: false,
+      environment: {
+        capabilities: { projectOrganization: true },
+      },
+    } as unknown as EnvironmentServerConfig;
+
+    const sevenProjects = [
+      { ...project("alpha"), pinnedAt: "2026-12-01T00:00:00.000Z" },
+      project("beta"),
+      project("charlie"),
+      project("delta"),
+      project("echo"),
+      project("foxtrot"),
+      project("golf"),
+    ];
+
+    const makeRunning = (projectId: ProjectId, idx: number) =>
+      ({
+        ...threadShell(projectId, idx),
+        runtime: {
+          status: "running",
+          activeRunId: `run-${idx}`,
+          activityStartedAt: "2026-12-12T10:00:00.000Z",
+        },
+      }) as unknown as EnvironmentThreadShell;
+
+    const betaRunning = makeRunning(sevenProjects[1]!.id, 1);
+    const echoRunning = makeRunning(sevenProjects[4]!.id, 4);
+    const alphaIdle = threadShell(sevenProjects[0]!.id, 0);
+
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: sevenProjects[0]!.environmentId, label: "yoyo" },
+    ] as unknown as ReturnType<typeof useEnvironmentIdentities>);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[sevenProjects[0]!.environmentId, testServerConfig]]),
+    );
+    vi.mocked(useProjects).mockReturnValue(sevenProjects);
+    vi.mocked(useQuietThreadShells).mockReturnValue([alphaIdle, betaRunning, echoRunning]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: scopeThreadRef(sevenProjects[0]!.environmentId, alphaIdle.id),
+    });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: {
+        environmentId: sevenProjects[0]!.environmentId,
+        projectId: sevenProjects[0]!.id,
+      },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: scopeThreadRef(sevenProjects[0]!.environmentId, alphaIdle.id),
+    });
+
+    const originalViewport = { width: window.innerWidth, height: window.innerHeight };
+    await page.viewport(1280, 800);
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(originalViewport.width, originalViewport.height),
+    };
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+      { router: "/local/thread-0" },
+    );
+
+    const allBtn = screen.getByTestId("project-rail-all");
+    const betaRailBtn = screen.getByTestId(`project-rail-item-${sevenProjects[1]!.id}`);
+
+    // 1. Quick click on All projects while scoped resets to All and stays closed past the 180ms hover delay.
+    await userEvent.click(betaRailBtn);
+    await expect.element(allBtn).toHaveAttribute("aria-pressed", "false");
+    {
+      using _timers = fakeTimers();
+      await userEvent.hover(allBtn);
+      await vi.advanceTimersByTimeAsync(45);
+      await userEvent.click(allBtn);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(allBtn.element().getAttribute("aria-pressed")).toBe("true");
+      expect(document.querySelector('[data-testid="project-rail-overview-popover"]')).toBeNull();
+    }
+
+    // Moving pointer away clears hover suppression so the next hover opens normally.
+    await userEvent.hover(betaRailBtn);
+    await userEvent.hover(allBtn);
+    const overview = page.getByTestId("project-rail-overview-popover");
+    await expect.element(overview).toBeVisible();
+    await expect.element(page.getByText("Pinned (1)")).toBeVisible();
+
+    // 2. IME composition Enter (isComposing=true / keyCode=229) in search must not select a project.
+    const searchEl = page.getByTestId("project-overview-search").element() as HTMLInputElement;
+    await userEvent.fill(page.getByTestId("project-overview-search"), "alpha");
+    searchEl.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    const ime229 = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    Object.defineProperty(ime229, "keyCode", { value: 229 });
+    searchEl.dispatchEvent(ime229);
+    await expect.element(overview).toBeVisible();
+    await expect.element(allBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Clear search to test grouped grid navigation & status-tab keyboard isolation.
+    await userEvent.fill(page.getByTestId("project-overview-search"), "");
+
+    // 3. Grouped nav: alpha is sole pinned card on row 0; ArrowDown lands on beta (row 1 col 0), not delta.
+    const alphaCard = page
+      .getByTestId(`project-overview-card-${sevenProjects[0]!.id}`)
+      .element() as HTMLButtonElement;
+    const betaCard = page
+      .getByTestId(`project-overview-card-${sevenProjects[1]!.id}`)
+      .element() as HTMLButtonElement;
+    const foxtrotCard = page
+      .getByTestId(`project-overview-card-${sevenProjects[5]!.id}`)
+      .element() as HTMLButtonElement;
+    const golfCard = page
+      .getByTestId(`project-overview-card-${sevenProjects[6]!.id}`)
+      .element() as HTMLButtonElement;
+    alphaCard.focus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(betaCard);
+
+    // Tab-focused foxtrot pressing ArrowRight moves to golf rather than jumping back to alpha.
+    foxtrotCard.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(document.activeElement).toBe(golfCard);
+
+    // Status filter tab pressing ArrowRight must not hijack focus onto project cards.
+    const runningTab = page
+      .getByTestId("project-overview-filter-running")
+      .element() as HTMLButtonElement;
+    runningTab.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(document.activeElement).toBe(runningTab);
+
+    // 4. Live reorder inside the SAME section under Running preserves highlighted projectKey (echo) even with a stationary pointer.
+    await userEvent.click(page.getByTestId("project-overview-filter-running"));
+    await userEvent.hover(page.getByTestId(`project-overview-card-${sevenProjects[4]!.id}`));
+
+    // charlie (same unpinned section, ahead of echo) starts running while pointer stays stationary over echo's old slot.
+    const charlieRunning = makeRunning(sevenProjects[2]!.id, 2);
+    const alphaRunning = makeRunning(sevenProjects[0]!.id, 0);
+    vi.mocked(useQuietThreadShells).mockReturnValue([betaRunning, charlieRunning, echoRunning]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    searchEl.focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(overview).not.toBeInTheDocument();
+    await expect
+      .element(screen.getByTestId(`project-rail-item-${sevenProjects[4]!.id}`))
+      .toHaveAttribute("aria-pressed", "true");
+
+    // 4b. Moving pointer off the card and back to the exact same coordinates after reorder updates highlight to the new card there.
+    await userEvent.click(allBtn);
+    await expect.element(allBtn).toHaveAttribute("aria-pressed", "true");
+    vi.mocked(useQuietThreadShells).mockReturnValue([betaRunning, echoRunning]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "0", code: "Digit0", altKey: true }));
+    await expect.element(overview).toBeVisible();
+    await userEvent.click(page.getByTestId("project-overview-filter-running"));
+    const echoSlotCard = page
+      .getByTestId(`project-overview-card-${sevenProjects[4]!.id}`)
+      .element() as HTMLButtonElement;
+    const echoSlotRect = echoSlotCard.getBoundingClientRect();
+    const slotX = Math.round(echoSlotRect.left + echoSlotRect.width / 2);
+    const slotY = Math.round(echoSlotRect.top + echoSlotRect.height / 2);
+    echoSlotCard.dispatchEvent(
+      new PointerEvent("pointermove", { clientX: slotX, clientY: slotY, bubbles: true }),
+    );
+    const overviewEl = overview.element() as HTMLElement;
+    overviewEl.dispatchEvent(
+      new PointerEvent("pointermove", { clientX: slotX, clientY: slotY - 24, bubbles: true }),
+    );
+    vi.mocked(useQuietThreadShells).mockReturnValue([betaRunning, charlieRunning, echoRunning]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const charlieInOldSlot = page
+      .getByTestId(`project-overview-card-${sevenProjects[2]!.id}`)
+      .element() as HTMLButtonElement;
+    charlieInOldSlot.dispatchEvent(
+      new PointerEvent("pointermove", { clientX: slotX, clientY: slotY, bubbles: true }),
+    );
+    const searchReturn = page.getByTestId("project-overview-search").element() as HTMLInputElement;
+    searchReturn.focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(overview).not.toBeInTheDocument();
+    await expect
+      .element(screen.getByTestId(`project-rail-item-${sevenProjects[2]!.id}`))
+      .toHaveAttribute("aria-pressed", "true");
+
+    // Reopen under Running, highlight echo, then stop echo so it vanishes; Enter must not silently select alpha/beta.
+    await userEvent.click(allBtn);
+    await expect.element(allBtn).toHaveAttribute("aria-pressed", "true");
+    vi.mocked(useQuietThreadShells).mockReturnValue([alphaRunning, betaRunning, echoRunning]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "0", code: "Digit0", altKey: true }));
+    await expect.element(overview).toBeVisible();
+    await userEvent.click(page.getByTestId("project-overview-filter-running"));
+    await userEvent.hover(page.getByTestId(`project-overview-card-${sevenProjects[4]!.id}`));
+    vi.mocked(useQuietThreadShells).mockReturnValue([alphaRunning, betaRunning]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const searchElAfter = page.getByTestId("project-overview-search").element() as HTMLInputElement;
+    searchElAfter.focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(overview).toBeVisible();
+    await expect.element(allBtn).toHaveAttribute("aria-pressed", "true");
+
+    // 5. Narrow viewport (690px): 7 projects render in 2 columns (sm:grid-cols-2), so ArrowDown in Others steps by 2.
+    await userEvent.click(page.getByTestId("project-overview-filter-all"));
+    await page.viewport(690, 800);
+    const betaNarrowCard = page
+      .getByTestId(`project-overview-card-${sevenProjects[1]!.id}`)
+      .element() as HTMLButtonElement;
+    const deltaNarrowCard = page
+      .getByTestId(`project-overview-card-${sevenProjects[3]!.id}`)
+      .element() as HTMLButtonElement;
+    betaNarrowCard.focus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(deltaNarrowCard);
+    await page.viewport(1280, 800);
+
+    // 6. Long project list (36 projects): ArrowUp from search scrolls the last card into view while keeping search focused.
+    const manyProjects = Array.from({ length: 36 }, (_, idx) =>
+      project(`p-${String(idx + 1).padStart(2, "0")}`),
+    );
+    vi.mocked(useProjects).mockReturnValue(manyProjects);
+    vi.mocked(useQuietThreadShells).mockReturnValue([threadShell(manyProjects[0]!.id, 0)]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    const searchMany = page.getByTestId("project-overview-search").element() as HTMLInputElement;
+    searchMany.focus();
+    await userEvent.keyboard("{ArrowUp}");
+    expect(document.activeElement).toBe(searchMany);
+    const lastCard = page
+      .getByTestId(`project-overview-card-${manyProjects[35]!.id}`)
+      .element() as HTMLButtonElement;
+    const scrollBox = lastCard.closest<HTMLElement>(".overflow-y-auto");
+    expect(scrollBox).not.toBeNull();
+    expect(scrollBox!.scrollTop).toBeGreaterThan(0);
+    expect(lastCard.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      scrollBox!.getBoundingClientRect().bottom + 2,
+    );
+  });
+
   it("shows the department quick filter bar in single-project scope, flattens collapsed departments, and routes + to the active department", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();

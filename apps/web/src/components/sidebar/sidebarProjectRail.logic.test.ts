@@ -5,7 +5,11 @@ import { describe, expect, it } from "vite-plus/test";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import {
   deriveProjectRailStatuses,
+  filterProjectOverviewGroups,
+  hasProjectRailActivity,
   orderProjectRailGroups,
+  resolveProjectOverviewColumnCount,
+  resolveProjectOverviewGridKeyNav,
   resolveProjectRailShortcutAction,
 } from "./sidebarProjectRail.logic";
 
@@ -626,5 +630,117 @@ describe("sidebarProjectRail.logic", () => {
       failedCount: 0,
       unreadCount: 0,
     });
+  });
+
+  it("adapts overview grid column count to project volume (1 / 2 / 3 columns)", () => {
+    expect(resolveProjectOverviewColumnCount(0)).toBe(1);
+    expect(resolveProjectOverviewColumnCount(1)).toBe(1);
+    expect(resolveProjectOverviewColumnCount(2)).toBe(2);
+    expect(resolveProjectOverviewColumnCount(6)).toBe(2);
+    expect(resolveProjectOverviewColumnCount(7)).toBe(3);
+    expect(resolveProjectOverviewColumnCount(15)).toBe(3);
+  });
+
+  it("filters overview groups by status tab and search query while keeping total badge counts", () => {
+    const pinnedRunning = makeGroup("stay", "Stay Ops", true);
+    const pinnedIdle = makeGroup("home", "Home Page", true);
+    const otherUnread = makeGroup("freight", "Freight Hub", false);
+    const otherIdle = makeGroup("climb", "Climb App", false);
+
+    const statusesByScopeKey = new Map([
+      [
+        pinnedRunning.projectKey,
+        {
+          dot: "working" as const,
+          attentionCount: 0,
+          failedCount: 0,
+          unreadCount: 0,
+          runningCount: 1,
+          activeCount: 2,
+        },
+      ],
+      [
+        pinnedIdle.projectKey,
+        {
+          dot: null,
+          attentionCount: 0,
+          failedCount: 0,
+          unreadCount: 0,
+          runningCount: 0,
+          activeCount: 1,
+        },
+      ],
+      [
+        otherUnread.projectKey,
+        {
+          dot: "unread" as const,
+          attentionCount: 0,
+          failedCount: 0,
+          unreadCount: 2,
+          runningCount: 0,
+          activeCount: 3,
+        },
+      ],
+      [
+        otherIdle.projectKey,
+        {
+          dot: null,
+          attentionCount: 0,
+          failedCount: 0,
+          unreadCount: 0,
+          runningCount: 0,
+          activeCount: 0,
+        },
+      ],
+    ]);
+
+    expect(hasProjectRailActivity(statusesByScopeKey.get(pinnedRunning.projectKey))).toBe(true);
+    expect(hasProjectRailActivity(statusesByScopeKey.get(pinnedIdle.projectKey))).toBe(false);
+
+    const activeOnly = filterProjectOverviewGroups({
+      pinned: [pinnedRunning, pinnedIdle],
+      others: [otherUnread, otherIdle],
+      statusesByScopeKey,
+      query: "",
+      filter: "activity",
+    });
+    expect(activeOnly.totalCount).toBe(4);
+    expect(activeOnly.activityCount).toBe(2);
+    expect(activeOnly.runningCount).toBe(1);
+    expect(activeOnly.unreadCount).toBe(1);
+    expect(activeOnly.visibleCount).toBe(2);
+    expect(activeOnly.flatOrdered.map((g) => g.id)).toEqual(["stay", "freight"]);
+
+    const searchUnread = filterProjectOverviewGroups({
+      pinned: [pinnedRunning, pinnedIdle],
+      others: [otherUnread, otherIdle],
+      statusesByScopeKey,
+      query: "freight",
+      filter: "unread",
+    });
+    expect(searchUnread.visibleCount).toBe(1);
+    expect(searchUnread.others.map((g) => g.id)).toEqual(["freight"]);
+    expect(searchUnread.runningCount).toBe(1);
+  });
+
+  it("navigates overview grid items across grouped rows and columns with arrow keys", () => {
+    // Single section of 8 items in 3 columns: [0,1,2], [3,4,5], [6,7]
+    expect(resolveProjectOverviewGridKeyNav("ArrowDown", -1, [8], 3)).toBe(0);
+    expect(resolveProjectOverviewGridKeyNav("ArrowDown", 1, [8], 3)).toBe(4);
+    expect(resolveProjectOverviewGridKeyNav("ArrowDown", 6, [8], 3)).toBe(6);
+    expect(resolveProjectOverviewGridKeyNav("ArrowDown", 5, [8], 3)).toBe(7);
+    expect(resolveProjectOverviewGridKeyNav("ArrowUp", 4, [8], 3)).toBe(1);
+    expect(resolveProjectOverviewGridKeyNav("ArrowUp", 1, [8], 3)).toBe(1);
+    expect(resolveProjectOverviewGridKeyNav("ArrowRight", 2, [8], 3)).toBe(3);
+    expect(resolveProjectOverviewGridKeyNav("ArrowLeft", 0, [8], 3)).toBe(0);
+    expect(resolveProjectOverviewGridKeyNav("End", 0, [8], 3)).toBe(7);
+    expect(resolveProjectOverviewGridKeyNav("Home", 5, [8], 3)).toBe(0);
+    expect(resolveProjectOverviewGridKeyNav("ArrowDown", 0, [0], 3)).toBeNull();
+
+    // Grouped sections: 1 pinned [A(0)] + 6 unpinned [B(1), C(2), D(3)], [E(4), F(5), G(6)]
+    expect(resolveProjectOverviewGridKeyNav("ArrowDown", 0, [1, 6], 3)).toBe(1);
+    expect(resolveProjectOverviewGridKeyNav("ArrowDown", 1, [1, 6], 3)).toBe(4);
+    expect(resolveProjectOverviewGridKeyNav("ArrowUp", 3, [1, 6], 3)).toBe(0);
+    expect(resolveProjectOverviewGridKeyNav("ArrowUp", 6, [1, 6], 3)).toBe(3);
   });
 });

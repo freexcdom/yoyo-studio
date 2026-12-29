@@ -270,3 +270,133 @@ export function resolveProjectRailShortcutAction(
   }
   return null;
 }
+
+export type ProjectRailOverviewFilter = "all" | "activity" | "running" | "unread";
+
+export function resolveProjectOverviewColumnCount(projectCount: number): 1 | 2 | 3 {
+  if (projectCount <= 1) return 1;
+  if (projectCount <= 6) return 2;
+  return 3;
+}
+
+export function hasProjectRailActivity(status: ProjectRailStatusSummary | undefined): boolean {
+  return Boolean(
+    status &&
+    (status.attentionCount > 0 ||
+      status.failedCount > 0 ||
+      status.unreadCount > 0 ||
+      status.runningCount > 0),
+  );
+}
+
+export interface ProjectOverviewFilteredGroups {
+  readonly pinned: readonly SidebarProjectSnapshot[];
+  readonly others: readonly SidebarProjectSnapshot[];
+  readonly flatOrdered: readonly SidebarProjectSnapshot[];
+  readonly totalCount: number;
+  readonly activityCount: number;
+  readonly runningCount: number;
+  readonly unreadCount: number;
+  readonly visibleCount: number;
+}
+
+export function filterProjectOverviewGroups(input: {
+  readonly pinned: readonly SidebarProjectSnapshot[];
+  readonly others: readonly SidebarProjectSnapshot[];
+  readonly statusesByScopeKey: ReadonlyMap<string, ProjectRailStatusSummary>;
+  readonly query: string;
+  readonly filter: ProjectRailOverviewFilter;
+}): ProjectOverviewFilteredGroups {
+  const allGroups = [...input.pinned, ...input.others];
+  let activityCount = 0;
+  let runningCount = 0;
+  let unreadCount = 0;
+
+  for (const group of allGroups) {
+    const status = input.statusesByScopeKey.get(group.projectKey);
+    if (hasProjectRailActivity(status)) activityCount += 1;
+    if ((status?.runningCount ?? 0) > 0) runningCount += 1;
+    if ((status?.unreadCount ?? 0) > 0) unreadCount += 1;
+  }
+
+  const normalizedQuery = input.query.trim().toLowerCase();
+  const matches = (group: SidebarProjectSnapshot): boolean => {
+    const status = input.statusesByScopeKey.get(group.projectKey);
+    if (input.filter === "activity" && !hasProjectRailActivity(status)) return false;
+    if (input.filter === "running" && (status?.runningCount ?? 0) === 0) return false;
+    if (input.filter === "unread" && (status?.unreadCount ?? 0) === 0) return false;
+    if (normalizedQuery.length === 0) return true;
+    return (
+      group.displayName.toLowerCase().includes(normalizedQuery) ||
+      group.workspaceRoot.toLowerCase().includes(normalizedQuery)
+    );
+  };
+
+  const pinned = input.pinned.filter(matches);
+  const others = input.others.filter(matches);
+  const flatOrdered = [...pinned, ...others];
+
+  return {
+    pinned,
+    others,
+    flatOrdered,
+    totalCount: allGroups.length,
+    activityCount,
+    runningCount,
+    unreadCount,
+    visibleCount: flatOrdered.length,
+  };
+}
+
+export function resolveProjectOverviewGridKeyNav(
+  key: string,
+  currentIndex: number,
+  sectionSizes: readonly number[],
+  columns: number,
+): number | null {
+  const safeCols = Math.max(1, columns);
+  const rows: Array<{ readonly start: number; readonly length: number }> = [];
+  let offset = 0;
+  for (const rawSize of sectionSizes) {
+    const size = Math.max(0, rawSize);
+    for (let i = 0; i < size; i += safeCols) {
+      rows.push({ start: offset + i, length: Math.min(safeCols, size - i) });
+    }
+    offset += size;
+  }
+  const itemCount = offset;
+  if (itemCount <= 0) return null;
+
+  switch (key) {
+    case "Home":
+      return 0;
+    case "End":
+      return itemCount - 1;
+    case "ArrowRight":
+      return currentIndex < 0 ? 0 : Math.min(itemCount - 1, currentIndex + 1);
+    case "ArrowLeft":
+      return currentIndex < 0 ? itemCount - 1 : Math.max(0, currentIndex - 1);
+    case "ArrowDown": {
+      if (currentIndex < 0) return 0;
+      const rowIndex = rows.findIndex(
+        (row) => currentIndex >= row.start && currentIndex < row.start + row.length,
+      );
+      if (rowIndex < 0 || rowIndex >= rows.length - 1) return currentIndex;
+      const col = currentIndex - rows[rowIndex]!.start;
+      const nextRow = rows[rowIndex + 1]!;
+      return nextRow.start + Math.min(col, nextRow.length - 1);
+    }
+    case "ArrowUp": {
+      if (currentIndex < 0) return itemCount - 1;
+      const rowIndex = rows.findIndex(
+        (row) => currentIndex >= row.start && currentIndex < row.start + row.length,
+      );
+      if (rowIndex <= 0) return currentIndex;
+      const col = currentIndex - rows[rowIndex]!.start;
+      const prevRow = rows[rowIndex - 1]!;
+      return prevRow.start + Math.min(col, prevRow.length - 1);
+    }
+    default:
+      return null;
+  }
+}

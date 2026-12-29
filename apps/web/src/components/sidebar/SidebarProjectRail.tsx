@@ -1,14 +1,8 @@
 import type { ContextMenuSource } from "@t3tools/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
-import {
-  ChartNoAxesColumnIcon,
-  LayersIcon,
-  MessagesSquareIcon,
-  PlusIcon,
-  SettingsIcon,
-} from "lucide-react";
-import { memo, type ReactNode } from "react";
+import { ChartNoAxesColumnIcon, MessagesSquareIcon, PlusIcon, SettingsIcon } from "lucide-react";
+import { memo, type ReactNode, type RefObject } from "react";
 
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { cn } from "~/lib/utils";
@@ -23,6 +17,10 @@ import { IssueGlyph } from "../issue/issuePresentation";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import {
+  ProjectRailOverviewPopover,
+  type ProjectRailOverviewActions,
+} from "./ProjectRailOverviewPopover";
 import { orderProjectRailGroups, type ProjectRailStatusSummary } from "./sidebarProjectRail.logic";
 
 export interface SidebarProjectRailProps {
@@ -30,6 +28,7 @@ export interface SidebarProjectRailProps {
   readonly selectedScopeKeys: readonly string[];
   readonly statusesByScopeKey: ReadonlyMap<string, ProjectRailStatusSummary>;
   readonly allStatus: ProjectRailStatusSummary;
+  readonly overviewActionsRef?: RefObject<ProjectRailOverviewActions | null>;
   readonly onSelectAll: () => void;
   readonly onSelectProject: (scopeKey: string) => void;
   readonly onToggleProject: (scopeKey: string) => void;
@@ -143,6 +142,7 @@ export const SidebarProjectRail = memo(function SidebarProjectRail({
   selectedScopeKeys,
   statusesByScopeKey,
   allStatus,
+  overviewActionsRef,
   onSelectAll,
   onSelectProject,
   onToggleProject,
@@ -265,28 +265,22 @@ export const SidebarProjectRail = memo(function SidebarProjectRail({
       aria-label={gt("Project rail")}
       className="hidden min-h-0 w-12 shrink-0 flex-col items-center overflow-hidden border-r border-sidebar-border/80 bg-sidebar/90 py-1.5 md:flex"
     >
-      <RailIconButton
-        testId="project-rail-all"
-        label={allStatusLine ? `${gt("All projects")} (${allStatusLine})` : gt("All projects")}
-        active={isAllSelected}
+      <ProjectRailOverviewPopover
+        pinned={pinned}
+        others={others}
+        selectedScopeKeys={selectedScopeKeys}
+        statusesByScopeKey={statusesByScopeKey}
+        shortcutIndexByScopeKey={shortcutIndexByScopeKey}
+        allLabel={allStatusLine ? `${gt("All projects")} (${allStatusLine})` : gt("All projects")}
+        isAllSelected={isAllSelected}
         badge={<RailStatusCorner status={allStatus} />}
-        onClick={onSelectAll}
-        tooltip={
-          <span className="flex flex-col gap-0.5">
-            <span className="flex items-center gap-1.5 font-medium">
-              <span>{gt("All projects")}</span>
-              <kbd className="rounded border border-border/80 bg-muted px-1 font-mono text-3xs text-muted-foreground">
-                Alt+0
-              </kbd>
-            </span>
-            {allStatusLine ? (
-              <span className="text-3xs text-muted-foreground">{allStatusLine}</span>
-            ) : null}
-          </span>
-        }
-      >
-        <LayersIcon className="size-4" />
-      </RailIconButton>
+        {...(overviewActionsRef ? { actionsRef: overviewActionsRef } : {})}
+        onSelectAll={onSelectAll}
+        onSelectProject={onSelectProject}
+        onToggleProject={onToggleProject}
+        onProjectContextMenu={onProjectContextMenu}
+        onAddProject={onAddProject}
+      />
 
       <div aria-hidden className="my-1 h-px w-5 shrink-0 bg-sidebar-border/80" />
 

@@ -116,6 +116,7 @@ import { isEditableFocused } from "../lib/editableFocus";
 import { SidebarFolderDrop } from "./sidebar/SidebarFolderDrop";
 import { useProjectRailEnabled } from "./sidebar/projectRailPreference";
 import { SidebarProjectRail } from "./sidebar/SidebarProjectRail";
+import type { ProjectRailOverviewActions } from "./sidebar/ProjectRailOverviewPopover";
 import {
   deriveProjectRailStatuses,
   orderProjectRailGroups,
@@ -4359,6 +4360,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
 
   const projectRailEnabled = useProjectRailEnabled();
   const showProjectRail = projectRailEnabled && scopeGroups.length > 0;
+  const projectOverviewActionsRef = useRef<ProjectRailOverviewActions | null>(null);
   const orderedRailScopeKeys = orderProjectRailGroups(scopeGroups).ordered.map(
     (group) => group.projectKey,
   );
@@ -4373,7 +4375,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       if (!action) return;
       event.preventDefault();
       if (action.kind === "all") {
-        handleFilterProjectScope(null);
+        if (projectScopeKeys.length === 0) {
+          projectOverviewActionsRef.current?.toggle();
+        } else {
+          handleFilterProjectScope(null);
+        }
         return;
       }
       if (action.kind === "project") {
@@ -4382,7 +4388,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     };
     window.addEventListener("keydown", onProjectRailKeyDown);
     return () => window.removeEventListener("keydown", onProjectRailKeyDown);
-  }, [handleFilterProjectScope, orderedRailScopeKeys, showProjectRail]);
+  }, [handleFilterProjectScope, orderedRailScopeKeys, projectScopeKeys.length, showProjectRail]);
 
   const newThreadShortcutLabel =
     shortcutLabelForCommand(keybindings, "chat.new") ??
@@ -4779,6 +4785,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             threads={listedThreads}
             delegatedUnderParent={delegatedUnderParent}
             muteAgentTriggeredCompletions={muteAgentTriggeredCompletions}
+            overviewActionsRef={projectOverviewActionsRef}
             onSelectAll={() => setProjectScopeKeys([])}
             onSelectProject={(scopeKey) => setProjectScopeKeys([scopeKey])}
             onToggleProject={toggleProjectScopeKey}
