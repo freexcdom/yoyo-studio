@@ -44,10 +44,13 @@ const COMPUTE_MODE_TITLES: Record<ComputeMode, string> = {
   codex_only: "Codex Only",
 };
 
+const COMPUTE_MODE_REVIEW_CAP_GUIDANCE =
+  "Cap adversarial review at 1 round for standard changes and 2 rounds max for strict changes (round 2 verifies prior fixes and regressions only; escalate remaining disagreements to the user instead of looping).";
+
 const COMPUTE_MODE_GUIDANCE: Record<ComputeMode, string> = {
-  mixed: "Prefer cross-vendor pairing when available.",
-  google_only: "Do not wait for Codex.",
-  codex_only: "Do not wait for Google.",
+  mixed: `Prefer cross-vendor pairing when available. ${COMPUTE_MODE_REVIEW_CAP_GUIDANCE}`,
+  google_only: `Do not wait for Codex. ${COMPUTE_MODE_REVIEW_CAP_GUIDANCE}`,
+  codex_only: `Do not wait for Google. ${COMPUTE_MODE_REVIEW_CAP_GUIDANCE}`,
 };
 
 const MAX_COMPUTE_MODE_BODY_CHARS = 16_384;

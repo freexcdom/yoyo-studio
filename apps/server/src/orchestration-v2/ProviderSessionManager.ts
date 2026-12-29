@@ -3,7 +3,10 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
+  type ComputeModeModelSlot,
+  type ComputeModeProfile,
   isOrchestrationV2WorkActive,
+  isProviderAvailable,
   ModelSelection,
   type OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
@@ -14,9 +17,15 @@ import {
   type OrchestrationV2Run,
   OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
+  type ProjectId,
+  type ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  resolveComputeModeProfile,
+  resolveProjectProviderInstanceEnabled,
   type RunId,
+  type ServerProvider,
+  type ServerSettings as ServerSettingsData,
   ThreadId,
   type OrchestrationV2TurnItem,
   type ProviderThreadId,
@@ -421,6 +430,79 @@ function releasedRuntimeRequestStatusFor(
   return reason === "manual_shutdown" || reason === "server_shutdown" ? "cancelled" : "expired";
 }
 
+function resolveComputeModeSlotDriver(
+  slot: ComputeModeModelSlot,
+  providerInstances: ServerSettingsData["providerInstances"],
+): string | undefined {
+  const instanceId = slot.providerInstanceId?.trim();
+  if (!instanceId) return undefined;
+  return providerInstances[instanceId as ProviderInstanceId]?.driver ?? instanceId;
+}
+
+function isComputeModeSlotSameVendor(
+  slot: ComputeModeModelSlot,
+  turn: { readonly driver: ProviderDriverKind; readonly instanceId: ProviderInstanceId },
+  providerInstances: ServerSettingsData["providerInstances"],
+): boolean {
+  const instanceId = slot.providerInstanceId?.trim();
+  if (!instanceId) return false;
+  if (instanceId === turn.instanceId) return true;
+  return resolveComputeModeSlotDriver(slot, providerInstances) === turn.driver;
+}
+
+function isComputeModeSlotUsableForProject(
+  slot: ComputeModeModelSlot,
+  settings: ServerSettingsData,
+  projectId: ProjectId | null,
+  providers: ReadonlyArray<ServerProvider> | undefined,
+): boolean {
+  const instanceId = slot.providerInstanceId?.trim();
+  if (!instanceId) return true;
+  const typedInstanceId = instanceId as ProviderInstanceId;
+  const projectOverride =
+    projectId === null
+      ? undefined
+      : settings.projectSettingsOverrides[projectId]?.providerInstances?.[typedInstanceId]?.enabled;
+  if (projectOverride === false) return false;
+  if (providers !== undefined) {
+    const matched = providers.find((provider) => provider.instanceId === typedInstanceId);
+    if (matched !== undefined) return matched.enabled && isProviderAvailable(matched);
+  }
+  return resolveProjectProviderInstanceEnabled(settings, projectId, typedInstanceId);
+}
+
+/**
+ * In Mixed mode, mirrors review to the opposite-vendor slot (typically Primary, e.g. Neon when
+ * chatting directly in Codex) whenever the active turn itself runs on the review slot's vendor.
+ */
+function resolveTurnComputeModeProfile(
+  settings: ServerSettingsData,
+  projectId: ProjectId | null,
+  turn: { readonly driver: ProviderDriverKind; readonly instanceId: ProviderInstanceId },
+  providers: ReadonlyArray<ServerProvider> | undefined,
+): ComputeModeProfile | undefined {
+  const baseProfile = settings.computeModeProfiles?.[settings.computeMode];
+  if (settings.computeMode !== "mixed") return baseProfile;
+  const resolved = resolveComputeModeProfile("mixed", settings.computeModeProfiles);
+  if (!isComputeModeSlotSameVendor(resolved.review, turn, settings.providerInstances)) {
+    return baseProfile;
+  }
+  const candidates = [
+    resolved.primary,
+    ...(resolved.engineering !== null ? [resolved.engineering] : []),
+  ];
+  const oppositeSlot = candidates.find(
+    (candidate) =>
+      !isComputeModeSlotSameVendor(candidate, turn, settings.providerInstances) &&
+      isComputeModeSlotUsableForProject(candidate, settings, projectId, providers),
+  );
+  if (oppositeSlot === undefined) return baseProfile;
+  return {
+    ...baseProfile,
+    review: oppositeSlot,
+  };
+}
+
 function sessionKey(providerSessionId: ProviderSessionId): string {
   return String(providerSessionId);
 }
@@ -590,8 +672,11 @@ export const layerWithOptions = (
             Effect.orElseSucceed(() => "off" as const),
           );
       // Read per turn per thread's project, so global and per-project compute-mode switches take
-      // effect silently on every subsequent turn.
-      const activeComputeModeConfigForThread = (threadId: ThreadId) =>
+      // effect silently on every subsequent turn, and Mixed mode mirrors cross-vendor review both ways.
+      const activeComputeModeConfigForThread = (
+        threadId: ThreadId,
+        turn: { readonly driver: ProviderDriverKind; readonly instanceId: ProviderInstanceId },
+      ) =>
         Option.isNone(serverSettings)
           ? Effect.undefined
           : Effect.gen(function* () {
@@ -600,10 +685,20 @@ export const layerWithOptions = (
                 Effect.map((thread) => thread.projectId),
                 Effect.orElseSucceed(() => null),
               );
+              const providers = Option.isSome(providerRegistry)
+                ? yield* providerRegistry.value.getProviders.pipe(
+                    Effect.orElseSucceed(() => undefined),
+                  )
+                : undefined;
               const effective = resolveProjectSettings(settings, projectId).settings;
               return {
                 computeMode: effective.computeMode,
-                computeModeProfile: effective.computeModeProfiles?.[effective.computeMode],
+                computeModeProfile: resolveTurnComputeModeProfile(
+                  effective,
+                  projectId,
+                  turn,
+                  providers,
+                ),
               };
             }).pipe(Effect.orElseSucceed(() => undefined));
       const agentAccessSettings = Effect.fn("ProviderSessionManagerV2.agentAccessSettings")(
@@ -3096,7 +3191,10 @@ export const layerWithOptions = (
             busyTurn(input, () =>
               Effect.all([
                 agentFeedbackMode,
-                activeComputeModeConfigForThread(input.threadId),
+                activeComputeModeConfigForThread(input.threadId, {
+                  driver: runtime.driver,
+                  instanceId: input.modelSelection.instanceId,
+                }),
               ]).pipe(
                 Effect.flatMap(([agentFeedback, computeModeConfig]) =>
                   runtime.startTurn({

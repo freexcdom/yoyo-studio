@@ -176,6 +176,10 @@ describe("buildRuntimeInstructions", () => {
         computeMode,
       });
       assert.include(combined, standalone);
+      assert.include(
+        standalone,
+        "1 round for standard changes and 2 rounds max for strict changes",
+      );
     }
 
     assert.include(

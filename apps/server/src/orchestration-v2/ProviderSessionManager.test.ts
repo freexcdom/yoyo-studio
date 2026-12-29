@@ -7311,6 +7311,22 @@ it.effect(
         });
         yield* dispatch(4, "第四轮项目专属纯谷歌");
 
+        // In Mixed mode, when chatting directly on Codex and Antigravity is enabled, review
+        // automatically mirrors to Primary (Antigravity / Gemini 4 Neon) for true two-way pairing.
+        yield* serverSettings.updateSettings({
+          computeMode: "mixed",
+          providerInstances: {
+            [ProviderInstanceId.make("antigravity")]: {
+              driver: ProviderDriverKind.make("antigravity"),
+              enabled: true,
+            },
+          },
+          projectSettingsOverrides: {
+            [threadProjectId]: null,
+          },
+        });
+        yield* dispatch(5, "第五轮Codex混搭自动镜像谷歌审查");
+
         assert.deepEqual(observedTurns, [
           { computeMode: "mixed", computeModeProfile: undefined, messageText: "第一轮普通消息" },
           {
@@ -7349,6 +7365,17 @@ it.effect(
               },
             },
             messageText: "第四轮项目专属纯谷歌",
+          },
+          {
+            computeMode: "mixed",
+            computeModeProfile: {
+              review: {
+                providerInstanceId: "antigravity",
+                model: "gemini-4-neon",
+                effort: "xhigh",
+              },
+            },
+            messageText: "第五轮Codex混搭自动镜像谷歌审查",
           },
         ]);
       });
