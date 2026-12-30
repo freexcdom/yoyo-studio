@@ -347,4 +347,117 @@ describe("sidebarStatusFilter.logic", () => {
     expect(missingFallback?.kind).toBe("completed");
     expect(missingFallback?.item.key).toBe(`${ENV}:done-1`);
   });
+
+  it("derives recentCompletedThreads newest-first across read, unread, and failed threads while excluding running or interrupted", () => {
+    const readNewest = makeThread("t-read-newest", "proj-a", {
+      latestRun: completedRun("2026-12-23T10:15:00.000Z", "completed"),
+      lastVisitedAt: "2026-12-23T10:16:00.000Z",
+      updatedAt: "2026-12-23T10:15:00.000Z",
+    });
+    const failedMid = makeThread("t-failed-mid", "proj-a", {
+      latestRun: completedRun("2026-12-23T10:10:00.000Z", "failed"),
+      lastVisitedAt: "2026-12-23T10:11:00.000Z",
+      updatedAt: "2026-12-23T10:10:00.000Z",
+    });
+    const unreadOldest = makeThread("t-unread-oldest", "proj-a", {
+      latestRun: completedRun("2026-12-23T10:05:00.000Z", "completed"),
+      lastVisitedAt: "2026-12-23T09:00:00.000Z",
+      updatedAt: "2026-12-23T10:05:00.000Z",
+    });
+    const interrupted = makeThread("t-interrupted", "proj-a", {
+      latestRun: {
+        runId: "run-int",
+        status: "interrupted",
+        requestedAt: null,
+        startedAt: null,
+        completedAt: "2026-12-23T10:20:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+    });
+    const runningNow = makeThread("t-running", "proj-a", {
+      latestRun: completedRun("2026-12-23T10:18:00.000Z", "completed"),
+      runtime: {
+        status: "running",
+        activeRunId: null,
+        activityStartedAt: "2026-12-23T10:19:00.000Z",
+      } as unknown as EnvironmentThreadShell["runtime"],
+    });
+    const otherProject = makeThread("t-other-proj", "proj-b", {
+      latestRun: completedRun("2026-12-23T10:19:00.000Z", "completed"),
+      lastVisitedAt: "2026-12-23T10:20:00.000Z",
+    });
+
+    const optimistic = new Map<string, OptimisticCompletedRead>([
+      [
+        `${ENV}:t-unread-oldest`,
+        {
+          operationId: 1,
+          environmentId: ENV,
+          baselineLastVisitedAt: "2026-12-23T09:00:00.000Z",
+          completedAt: "2026-12-23T10:05:00.000Z",
+          acknowledgedSequence: null,
+        },
+      ],
+    ]);
+
+    const scoped = deriveSidebarStatusFilterModel({
+      threads: [readNewest, failedMid, unreadOldest, interrupted, runningNow, otherProject],
+      scopedProjectKeys: new Set([`${ENV}:proj-a`]),
+      delegatedUnderParent: new Set(),
+      localLastVisitedAtById: {},
+      optimisticReadByKey: optimistic,
+      activeThreadKey: `${ENV}:t-read-newest`,
+    });
+
+    // Marking t-unread-oldest read clears unreadThreads, yet all 3 finished threads remain in order.
+    expect(scoped.unreadCount).toBe(0);
+    expect(scoped.recentCompletedCount).toBe(3);
+    expect(scoped.recentCompletedThreads.map((t) => t.id)).toEqual([
+      "t-read-newest",
+      "t-failed-mid",
+      "t-unread-oldest",
+    ]);
+  });
+
+  it("keeps plan threads with awaited background tasks in Running and out of Recent, while admitting plain idle completions", () => {
+    const idleRuntime = {
+      status: "idle",
+      activeRunId: null,
+      activityStartedAt: null,
+    } as unknown as EnvironmentThreadShell["runtime"];
+
+    const planWaitingMonitor = makeThread("t-plan-awaited", "proj-a", {
+      interactionMode: "plan",
+      hasActionableProposedPlan: true,
+      runtime: idleRuntime,
+      latestRun: completedRun("2026-12-23T10:15:00.000Z", "completed"),
+      pendingBackgroundTasks: [
+        {
+          kind: "monitor",
+          taskId: "mon-pr",
+          label: "Watch CI checks",
+          startedAt: "2026-12-23T10:14:00.000Z",
+          awaited: true,
+        },
+      ] as unknown as EnvironmentThreadShell["pendingBackgroundTasks"],
+    });
+    const plainIdleCompleted = makeThread("t-idle-done", "proj-a", {
+      runtime: idleRuntime,
+      latestRun: completedRun("2026-12-23T10:12:00.000Z", "completed"),
+      pendingBackgroundTasks: [],
+    });
+
+    const model = deriveSidebarStatusFilterModel({
+      threads: [planWaitingMonitor, plainIdleCompleted],
+      scopedProjectKeys: null,
+      delegatedUnderParent: new Set(),
+      localLastVisitedAtById: {},
+      activeThreadKey: null,
+    });
+
+    expect(model.runningThreads.map((t) => t.id)).toEqual(["t-plan-awaited"]);
+    expect(model.runningCount).toBe(1);
+    expect(model.recentCompletedThreads.map((t) => t.id)).toEqual(["t-idle-done"]);
+    expect(model.recentCompletedCount).toBe(1);
+  });
 });

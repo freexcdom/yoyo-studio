@@ -34,11 +34,11 @@ export const SidebarStatusFilterBar = memo(function SidebarStatusFilterBar({
 
   return (
     <div className="mt-1.5 flex flex-col gap-1.5">
-      <div className="flex min-w-0 items-center justify-between gap-1">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-1">
         <div
           role="tablist"
           aria-label={gt("Filter conversations")}
-          className="inline-flex min-w-0 items-center gap-0.5 rounded-md border border-sidebar-border/80 bg-sidebar-control-surface/60 p-0.5"
+          className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-0.5 rounded-md border border-sidebar-border/80 bg-sidebar-control-surface/60 p-0.5"
         >
           <button
             type="button"
@@ -105,6 +105,23 @@ export const SidebarStatusFilterBar = memo(function SidebarStatusFilterBar({
                 {runningLabel || String(runningCount)}
               </span>
             ) : null}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filter === "recent"}
+            data-testid="sidebar-filter-recent"
+            onClick={() => onFilterChange(filter === "recent" ? "all" : "recent")}
+            className={cn(
+              "inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-2 text-2xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              filter === "recent"
+                ? "bg-sidebar-row-active font-medium text-sidebar-foreground shadow-2xs"
+                : "text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+            )}
+          >
+            <span>
+              {gt("Recent", { $context: "filter tab for recently completed conversations" })}
+            </span>
           </button>
         </div>
 

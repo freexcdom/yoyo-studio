@@ -119,8 +119,10 @@ import { SidebarProjectRail } from "./sidebar/SidebarProjectRail";
 import type { ProjectRailOverviewActions } from "./sidebar/ProjectRailOverviewPopover";
 import {
   deriveProjectRailStatuses,
+  deriveRecentCompletedOverviewItems,
   orderProjectRailGroups,
   resolveProjectRailShortcutAction,
+  type RecentCompletedOverviewItem,
 } from "./sidebar/sidebarProjectRail.logic";
 import { SidebarStatusFilterBar } from "./sidebar/SidebarStatusFilterBar";
 import {
@@ -647,7 +649,10 @@ function LiveSidebarProjectRail({
   delegatedUnderParent,
   muteAgentTriggeredCompletions,
   ...props
-}: Omit<ComponentProps<typeof SidebarProjectRail>, "statusesByScopeKey" | "allStatus"> & {
+}: Omit<
+  ComponentProps<typeof SidebarProjectRail>,
+  "statusesByScopeKey" | "allStatus" | "recentCompletedItems"
+> & {
   threads: readonly EnvironmentThreadShell[];
   delegatedUnderParent: ReadonlySet<string>;
   muteAgentTriggeredCompletions: boolean;
@@ -666,11 +671,20 @@ function LiveSidebarProjectRail({
     localLastVisitedAtById,
     optimisticReadByKey,
   });
+  const recentCompletedItems = deriveRecentCompletedOverviewItems({
+    scopeGroups: props.scopeGroups,
+    threads,
+    delegatedUnderParent,
+    muteAgentTriggeredCompletions,
+    localLastVisitedAtById,
+    optimisticReadByKey,
+  });
   return (
     <SidebarProjectRail
       {...props}
       statusesByScopeKey={statuses.byScopeKey}
       allStatus={statuses.all}
+      recentCompletedItems={recentCompletedItems}
     />
   );
 }
@@ -2457,7 +2471,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       ? statusFilterModel.unreadThreads
       : statusFilter === "running"
         ? statusFilterModel.runningThreads
-        : null;
+        : statusFilter === "recent"
+          ? statusFilterModel.recentCompletedThreads
+          : null;
   const visibleThreadByKey =
     activeFilteredThreads === null
       ? threadByKey
@@ -2667,6 +2683,29 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     }
     void navigateToThread(target.threadRef);
   });
+
+  const handleSelectRecentOverviewThread = useStableCallback(
+    (item: RecentCompletedOverviewItem) => {
+      clearThreadDing(item.threadKey);
+      const nextScopeKeys = resolveCrossProjectJumpScopeKeys({
+        scopedProjectKeys,
+        targetScopedProjectKey: `${item.threadRef.environmentId}:${item.projectId}`,
+        scopeGroups,
+      });
+      if (nextScopeKeys !== null) {
+        setProjectScopeKeys(nextScopeKeys);
+        if (nextScopeKeys.length === 1 && nextScopeKeys[0]) {
+          sidebarDepartmentFilterStore.getState().clearProjectFilter(nextScopeKeys[0]);
+        }
+      } else if (departmentFilterModel.activeFilter.kind !== "all") {
+        setDepartmentFilter(SIDEBAR_DEPARTMENT_FILTER_ALL);
+      }
+      if (statusFilter === "unread" || statusFilter === "running") {
+        setStatusFilter("all");
+      }
+      void navigateToThread(item.threadRef);
+    },
+  );
 
   const handleThreadFileDrop = async (threadRef: ScopedThreadRef, files: File[]) => {
     const dropId = queuePendingFileDrop({ threadRef, files });
@@ -4544,7 +4583,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               forceCard: true,
               disableSortable: true,
               subtitlePreview:
-                statusFilter === "unread"
+                statusFilter === "unread" || statusFilter === "recent"
                   ? resolveUnreadRowPreview(thread, projectDisplayName)
                   : null,
             });
@@ -4785,10 +4824,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             threads={listedThreads}
             delegatedUnderParent={delegatedUnderParent}
             muteAgentTriggeredCompletions={muteAgentTriggeredCompletions}
+            activeThreadKey={routeRowThreadKey}
             overviewActionsRef={projectOverviewActionsRef}
             onSelectAll={() => setProjectScopeKeys([])}
             onSelectProject={(scopeKey) => setProjectScopeKeys([scopeKey])}
             onToggleProject={toggleProjectScopeKey}
+            onSelectRecentThread={handleSelectRecentOverviewThread}
+            onRecentThreadContextMenu={handleSearchResultContextMenu}
             onProjectContextMenu={handleProjectFolderContextMenu}
             onAddProject={openAddProjectCommandPalette}
           />
@@ -5208,15 +5250,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               ) : null}
               {!isSearchingThreads &&
               statusFilter !== "all" &&
-              (statusFilter === "unread"
-                ? statusFilterModel.unreadCount === 0
-                : statusFilterModel.runningCount === 0) ? (
+              (activeFilteredThreads?.length ?? 0) === 0 ? (
                 <div
                   data-testid="sidebar-status-filter-empty"
                   className="flex flex-col items-center gap-2 px-2 py-8 text-center text-xs text-muted-foreground/70"
                 >
                   <span>
-                    {statusFilter === "unread" ? gt("All caught up") : gt("No running tasks")}
+                    {statusFilter === "unread"
+                      ? gt("All caught up")
+                      : statusFilter === "running"
+                        ? gt("No running tasks")
+                        : gt("No recently completed conversations")}
                   </span>
                   <button
                     type="button"

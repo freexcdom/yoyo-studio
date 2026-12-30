@@ -1,4 +1,4 @@
-import type { ContextMenuSource } from "@t3tools/contracts";
+import type { ContextMenuSource, ScopedThreadRef } from "@t3tools/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import { ChartNoAxesColumnIcon, MessagesSquareIcon, PlusIcon, SettingsIcon } from "lucide-react";
@@ -21,17 +21,29 @@ import {
   ProjectRailOverviewPopover,
   type ProjectRailOverviewActions,
 } from "./ProjectRailOverviewPopover";
-import { orderProjectRailGroups, type ProjectRailStatusSummary } from "./sidebarProjectRail.logic";
+import {
+  orderProjectRailGroups,
+  type ProjectRailStatusSummary,
+  type RecentCompletedOverviewItem,
+} from "./sidebarProjectRail.logic";
 
 export interface SidebarProjectRailProps {
   readonly scopeGroups: readonly SidebarProjectSnapshot[];
   readonly selectedScopeKeys: readonly string[];
   readonly statusesByScopeKey: ReadonlyMap<string, ProjectRailStatusSummary>;
   readonly allStatus: ProjectRailStatusSummary;
+  readonly recentCompletedItems?: readonly RecentCompletedOverviewItem[];
+  readonly activeThreadKey?: string | null;
   readonly overviewActionsRef?: RefObject<ProjectRailOverviewActions | null>;
   readonly onSelectAll: () => void;
   readonly onSelectProject: (scopeKey: string) => void;
   readonly onToggleProject: (scopeKey: string) => void;
+  readonly onSelectRecentThread?: (item: RecentCompletedOverviewItem) => void;
+  readonly onRecentThreadContextMenu?: (
+    threadRef: ScopedThreadRef,
+    position: { x: number; y: number },
+    source: ContextMenuSource,
+  ) => void;
   readonly onProjectContextMenu: (
     group: SidebarProjectSnapshot,
     position: { x: number; y: number },
@@ -142,10 +154,14 @@ export const SidebarProjectRail = memo(function SidebarProjectRail({
   selectedScopeKeys,
   statusesByScopeKey,
   allStatus,
+  recentCompletedItems,
+  activeThreadKey,
   overviewActionsRef,
   onSelectAll,
   onSelectProject,
   onToggleProject,
+  onSelectRecentThread,
+  onRecentThreadContextMenu,
   onProjectContextMenu,
   onAddProject,
 }: SidebarProjectRailProps) {
@@ -270,6 +286,8 @@ export const SidebarProjectRail = memo(function SidebarProjectRail({
         others={others}
         selectedScopeKeys={selectedScopeKeys}
         statusesByScopeKey={statusesByScopeKey}
+        {...(recentCompletedItems ? { recentCompletedItems } : {})}
+        {...(activeThreadKey !== undefined ? { activeThreadKey } : {})}
         shortcutIndexByScopeKey={shortcutIndexByScopeKey}
         allLabel={allStatusLine ? `${gt("All projects")} (${allStatusLine})` : gt("All projects")}
         isAllSelected={isAllSelected}
@@ -278,6 +296,8 @@ export const SidebarProjectRail = memo(function SidebarProjectRail({
         onSelectAll={onSelectAll}
         onSelectProject={onSelectProject}
         onToggleProject={onToggleProject}
+        {...(onSelectRecentThread ? { onSelectRecentThread } : {})}
+        {...(onRecentThreadContextMenu ? { onRecentThreadContextMenu } : {})}
         onProjectContextMenu={onProjectContextMenu}
         onAddProject={onAddProject}
       />

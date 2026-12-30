@@ -3,7 +3,6 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
 import { isDelegatedAppThread, type ScopedThreadRef } from "@t3tools/contracts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
-import { isLatestRunSettled } from "../../session-logic";
 import {
   isThreadOptimisticallyRead,
   type OptimisticCompletedRead,
@@ -15,7 +14,13 @@ import {
 } from "../Sidebar.logic";
 import { extractCompletedSummaryPreview } from "./SidebarAttentionSection.logic";
 
-export type SidebarStatusFilter = "all" | "unread" | "running";
+export type SidebarStatusFilter = "all" | "unread" | "running" | "recent";
+
+export interface FinishedThreadInfo {
+  readonly completedAt: string;
+  readonly completedAtMs: number;
+  readonly status: "completed" | "failed";
+}
 
 export interface SidebarUnreadCheckOptions {
   readonly localLastVisitedAtById: Readonly<Record<string, string>>;
@@ -61,24 +66,12 @@ function isListedCandidate(
 function isWaitingOnBackgroundWork(
   thread: Pick<
     EnvironmentThreadShell,
-    | "runtime"
-    | "blockedOnThreadWait"
-    | "pendingBackgroundTasks"
-    | "latestRun"
-    | "interactionMode"
-    | "hasActionableProposedPlan"
+    "runtime" | "blockedOnThreadWait" | "pendingBackgroundTasks" | "latestRun"
   >,
 ): boolean {
   if (thread.runtime?.status === "waiting") return true;
   if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) return true;
   if (thread.latestRun?.status === "failed") return false;
-  if (
-    thread.interactionMode === "plan" &&
-    thread.hasActionableProposedPlan &&
-    isLatestRunSettled(thread.latestRun, thread.runtime)
-  ) {
-    return false;
-  }
   return backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []);
 }
 
@@ -95,12 +88,45 @@ function isSidebarThreadRunningOrAttention(thread: EnvironmentThreadShell): {
   const isWorking =
     rowStatus === "preparing" ||
     rowStatus === "working" ||
-    rowStatus === "waiting" ||
     (!isAttention && rowStatus !== "failed" && isWaitingOnBackgroundWork(thread));
   return {
     isAttention,
     isRunning: isAttention || isWorking,
   };
+}
+
+export function resolveFinishedThreadInfo(
+  thread: EnvironmentThreadShell,
+): FinishedThreadInfo | null {
+  if (isSidebarThreadRunningOrAttention(thread).isRunning) return null;
+  const latestRun = thread.latestRun;
+  if (!latestRun?.completedAt) return null;
+  if (latestRun.status !== "completed" && latestRun.status !== "failed") return null;
+  const completedAtMs = parseMs(latestRun.completedAt);
+  if (completedAtMs <= 0) return null;
+  const rowStatus = resolveSidebarRowStatus(thread);
+  const status: "completed" | "failed" =
+    latestRun.status === "failed" || rowStatus === "failed" ? "failed" : "completed";
+  return {
+    completedAt: latestRun.completedAt,
+    completedAtMs,
+    status,
+  };
+}
+
+export function compareRecentCompletedThreads(
+  left: Pick<EnvironmentThreadShell, "environmentId" | "id" | "latestRun" | "updatedAt">,
+  right: Pick<EnvironmentThreadShell, "environmentId" | "id" | "latestRun" | "updatedAt">,
+): number {
+  const rightCompletedMs = parseMs(right.latestRun?.completedAt);
+  const leftCompletedMs = parseMs(left.latestRun?.completedAt);
+  if (rightCompletedMs !== leftCompletedMs) return rightCompletedMs - leftCompletedMs;
+  const rightUpdatedMs = parseMs(right.updatedAt);
+  const leftUpdatedMs = parseMs(left.updatedAt);
+  if (rightUpdatedMs !== leftUpdatedMs) return rightUpdatedMs - leftUpdatedMs;
+  return scopedThreadKey(scopeThreadRef(left.environmentId, left.id)).localeCompare(
+    scopedThreadKey(scopeThreadRef(right.environmentId, right.id)),
+  );
 }
 
 function isSidebarThreadUnread(
@@ -180,8 +206,10 @@ export interface SidebarJumpTarget {
 export interface SidebarStatusFilterModel {
   readonly unreadThreads: readonly EnvironmentThreadShell[];
   readonly runningThreads: readonly EnvironmentThreadShell[];
+  readonly recentCompletedThreads: readonly EnvironmentThreadShell[];
   readonly unreadCount: number;
   readonly runningCount: number;
+  readonly recentCompletedCount: number;
   readonly jumpTarget: SidebarJumpTarget | null;
 }
 
@@ -199,6 +227,7 @@ export function deriveSidebarStatusFilterModel(input: {
 }): SidebarStatusFilterModel {
   const unreadThreads: EnvironmentThreadShell[] = [];
   const runningThreads: EnvironmentThreadShell[] = [];
+  const recentCompletedThreads: EnvironmentThreadShell[] = [];
   const attentionRankByKey = new Map<string, number>();
   const globalJumpCandidates = new Map<
     string,
@@ -238,8 +267,13 @@ export function deriveSidebarStatusFilterModel(input: {
     if (isRunning) {
       runningThreads.push(thread);
       attentionRankByKey.set(key, isAttention ? 0 : 1);
-    } else if (isUnread) {
-      unreadThreads.push(thread);
+    } else {
+      if (isUnread) {
+        unreadThreads.push(thread);
+      }
+      if (resolveFinishedThreadInfo(thread) !== null) {
+        recentCompletedThreads.push(thread);
+      }
     }
   }
 
@@ -251,6 +285,8 @@ export function deriveSidebarStatusFilterModel(input: {
       scopedThreadKey(scopeThreadRef(right.environmentId, right.id)),
     );
   });
+
+  recentCompletedThreads.sort(compareRecentCompletedThreads);
 
   runningThreads.sort((left, right) => {
     const leftKey = scopedThreadKey(scopeThreadRef(left.environmentId, left.id));
@@ -301,8 +337,10 @@ export function deriveSidebarStatusFilterModel(input: {
   return {
     unreadThreads,
     runningThreads,
+    recentCompletedThreads,
     unreadCount: unreadThreads.length,
     runningCount: runningThreads.length,
+    recentCompletedCount: recentCompletedThreads.length,
     jumpTarget,
   };
 }

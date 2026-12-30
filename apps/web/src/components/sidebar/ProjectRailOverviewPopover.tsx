@@ -1,5 +1,5 @@
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
-import type { ContextMenuSource } from "@t3tools/contracts";
+import type { ContextMenuSource, ScopedThreadRef } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { LayersIcon, PinIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react";
 import { memo, useImperativeHandle, useRef, useState, type ReactNode, type RefObject } from "react";
@@ -14,11 +14,16 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group"
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import {
   filterProjectOverviewGroups,
+  filterRecentCompletedOverviewItems,
   resolveProjectOverviewColumnCount,
   resolveProjectOverviewGridKeyNav,
   type ProjectRailOverviewFilter,
   type ProjectRailStatusSummary,
+  type RecentCompletedOverviewItem,
 } from "./sidebarProjectRail.logic";
+import { RelativeTimeLabel } from "./SidebarThreadRow";
+
+const EMPTY_RECENT_COMPLETED_ITEMS: readonly RecentCompletedOverviewItem[] = [];
 
 export interface ProjectRailOverviewActions {
   readonly toggle: () => void;
@@ -29,6 +34,8 @@ export interface ProjectRailOverviewPopoverProps {
   readonly others: readonly SidebarProjectSnapshot[];
   readonly selectedScopeKeys: readonly string[];
   readonly statusesByScopeKey: ReadonlyMap<string, ProjectRailStatusSummary>;
+  readonly recentCompletedItems?: readonly RecentCompletedOverviewItem[];
+  readonly activeThreadKey?: string | null;
   readonly shortcutIndexByScopeKey: ReadonlyMap<string, number>;
   readonly allLabel: string;
   readonly isAllSelected: boolean;
@@ -37,6 +44,12 @@ export interface ProjectRailOverviewPopoverProps {
   readonly onSelectAll: () => void;
   readonly onSelectProject: (scopeKey: string) => void;
   readonly onToggleProject: (scopeKey: string) => void;
+  readonly onSelectRecentThread?: (item: RecentCompletedOverviewItem) => void;
+  readonly onRecentThreadContextMenu?: (
+    threadRef: ScopedThreadRef,
+    position: { x: number; y: number },
+    source: ContextMenuSource,
+  ) => void;
   readonly onProjectContextMenu: (
     group: SidebarProjectSnapshot,
     position: { x: number; y: number },
@@ -74,6 +87,8 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
   others,
   selectedScopeKeys,
   statusesByScopeKey,
+  recentCompletedItems = EMPTY_RECENT_COMPLETED_ITEMS,
+  activeThreadKey = null,
   shortcutIndexByScopeKey,
   allLabel,
   isAllSelected,
@@ -82,6 +97,8 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
   onSelectAll,
   onSelectProject,
   onToggleProject,
+  onSelectRecentThread,
+  onRecentThreadContextMenu,
   onProjectContextMenu,
   onAddProject,
 }: ProjectRailOverviewPopoverProps) {
@@ -90,7 +107,7 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ProjectRailOverviewFilter>("all");
-  const [highlightedProjectKey, setHighlightedProjectKey] = useState<string | null>(null);
+  const [highlightedItemKey, setHighlightedItemKey] = useState<string | null>(null);
   const suppressHoverOpenRef = useRef(false);
   const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
   const popupRef = useRef<HTMLDivElement | null>(null);
@@ -99,7 +116,7 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
   const resetLocalState = () => {
     setQuery("");
     setFilter("all");
-    setHighlightedProjectKey(null);
+    setHighlightedItemKey(null);
     lastPointerPosRef.current = null;
   };
 
@@ -174,6 +191,7 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
 
   const totalProjectCount = pinned.length + others.length;
   const columnCount = resolveProjectOverviewColumnCount(totalProjectCount);
+  const isRecentTab = filter === "recent";
   const filtered = open
     ? filterProjectOverviewGroups({
         pinned,
@@ -183,10 +201,20 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
         filter,
       })
     : null;
+  const recentVisibleItems =
+    open && isRecentTab
+      ? filterRecentCompletedOverviewItems(recentCompletedItems, query)
+      : EMPTY_RECENT_COMPLETED_ITEMS;
+  const navKeys = isRecentTab
+    ? recentVisibleItems.map((item) => item.threadKey)
+    : (filtered?.flatOrdered.map((project) => project.projectKey) ?? []);
+  const navSectionSizes = isRecentTab
+    ? [recentVisibleItems.length]
+    : filtered
+      ? [filtered.pinned.length, filtered.others.length]
+      : [];
   const effectiveHighlight =
-    filtered && highlightedProjectKey !== null
-      ? filtered.flatOrdered.findIndex((project) => project.projectKey === highlightedProjectKey)
-      : -1;
+    open && highlightedItemKey !== null ? navKeys.indexOf(highlightedItemKey) : -1;
 
   const activateProject = (project: SidebarProjectSnapshot, shiftKey: boolean) => {
     if (shiftKey) {
@@ -204,11 +232,16 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
     closeOverview();
   };
 
+  const activateRecentThread = (item: RecentCompletedOverviewItem) => {
+    onSelectRecentThread?.(item);
+    closeOverview();
+  };
+
   const handlePopupKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key === "Process") {
       return;
     }
-    if (!filtered || filtered.flatOrdered.length === 0) return;
+    if (navKeys.length === 0) return;
 
     const targetEl = event.target instanceof HTMLElement ? event.target : null;
     const isTypingInSearch = targetEl === searchInputRef.current;
@@ -221,15 +254,28 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
     }
 
     if (event.key === "Enter" && isTypingInSearch) {
-      const targetProject =
+      const targetKey =
         effectiveHighlight >= 0
-          ? filtered.flatOrdered[effectiveHighlight]
-          : highlightedProjectKey === null && query.trim().length > 0
-            ? filtered.flatOrdered[0]
+          ? navKeys[effectiveHighlight]
+          : highlightedItemKey === null && query.trim().length > 0
+            ? navKeys[0]
             : undefined;
-      if (targetProject) {
-        event.preventDefault();
-        activateProject(targetProject, event.shiftKey);
+      if (targetKey) {
+        if (isRecentTab) {
+          const targetItem = recentVisibleItems.find((item) => item.threadKey === targetKey);
+          if (targetItem) {
+            event.preventDefault();
+            activateRecentThread(targetItem);
+          }
+        } else {
+          const targetProject = filtered?.flatOrdered.find(
+            (project) => project.projectKey === targetKey,
+          );
+          if (targetProject) {
+            event.preventDefault();
+            activateProject(targetProject, event.shiftKey);
+          }
+        }
       }
       return;
     }
@@ -246,22 +292,20 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
 
     const renderedColumns = resolveRenderedGridColumns(popupRef.current, columnCount);
     const currentIndex =
-      focusedCardKey !== null
-        ? filtered.flatOrdered.findIndex((project) => project.projectKey === focusedCardKey)
-        : effectiveHighlight;
+      focusedCardKey !== null ? navKeys.indexOf(focusedCardKey) : effectiveHighlight;
     const nextIndex = resolveProjectOverviewGridKeyNav(
       event.key,
       currentIndex,
-      [filtered.pinned.length, filtered.others.length],
+      navSectionSizes,
       renderedColumns,
     );
     if (nextIndex === null) return;
     event.preventDefault();
-    const nextProject = filtered.flatOrdered[nextIndex];
-    if (!nextProject) return;
-    setHighlightedProjectKey(nextProject.projectKey);
+    const nextKey = navKeys[nextIndex];
+    if (!nextKey) return;
+    setHighlightedItemKey(nextKey);
     const nextCard = popupRef.current?.querySelector<HTMLButtonElement>(
-      `[data-project-overview-key="${CSS.escape(nextProject.projectKey)}"]`,
+      `[data-project-overview-key="${CSS.escape(nextKey)}"]`,
     );
     nextCard?.scrollIntoView({ block: "nearest", inline: "nearest" });
     if (!isTypingInSearch) {
@@ -281,8 +325,8 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
             .closest<HTMLElement>("[data-project-overview-key]")
             ?.getAttribute("data-project-overview-key") ?? null)
         : null;
-    if (cardKey !== null && highlightedProjectKey !== cardKey) {
-      setHighlightedProjectKey(cardKey);
+    if (cardKey !== null && highlightedItemKey !== cardKey) {
+      setHighlightedItemKey(cardKey);
     }
   };
 
@@ -361,7 +405,7 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
         data-project-overview-key={project.projectKey}
         aria-pressed={isSelected}
         onClick={(event) => activateProject(project, event.shiftKey)}
-        onFocus={() => setHighlightedProjectKey(project.projectKey)}
+        onFocus={() => setHighlightedItemKey(project.projectKey)}
         onContextMenu={(event) => {
           event.preventDefault();
           closeOverview();
@@ -402,6 +446,76 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
               {`Alt+${shortcutDigit}`}
             </kbd>
           ) : null)}
+      </button>
+    );
+  };
+
+  const renderRecentCard = (item: RecentCompletedOverviewItem, flatIndex: number) => {
+    const isCurrent = activeThreadKey === item.threadKey;
+    const isHighlighted = effectiveHighlight === flatIndex;
+    let statusDotClass = "bg-success/65";
+    let statusTextClass = "text-muted-foreground";
+    let metaText = item.project.displayName;
+
+    if (item.status === "failed") {
+      statusDotClass = "bg-destructive";
+      statusTextClass = "font-medium text-destructive";
+      metaText = `${item.project.displayName} · ${gt("Failed")}`;
+    } else if (isCurrent) {
+      statusDotClass = "bg-success";
+      statusTextClass = "font-medium text-foreground/85";
+      metaText = `${item.project.displayName} · ${gt("Current", {
+        $context: "currently open conversation badge",
+      })}`;
+    } else if (item.isUnread) {
+      statusDotClass = "bg-primary";
+      statusTextClass = "font-medium text-primary";
+      metaText = `${item.project.displayName} · ${gt("Unread")}`;
+    }
+
+    return (
+      <button
+        key={item.threadKey}
+        type="button"
+        data-testid={`project-overview-recent-card-${item.threadRef.threadId}`}
+        data-project-overview-key={item.threadKey}
+        aria-current={isCurrent ? "page" : undefined}
+        onClick={() => activateRecentThread(item)}
+        onFocus={() => setHighlightedItemKey(item.threadKey)}
+        onContextMenu={(event) => {
+          if (!onRecentThreadContextMenu) return;
+          event.preventDefault();
+          closeOverview();
+          onRecentThreadContextMenu(
+            item.threadRef,
+            { x: event.clientX, y: event.clientY },
+            contextMenuSourceOf(event),
+          );
+        }}
+        onKeyDown={onRecentThreadContextMenu ? openContextMenuFromKeyboard : undefined}
+        className={cn(
+          "group/overview-card relative flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          isCurrent
+            ? "border-ring/70 bg-accent/70 text-foreground"
+            : "border-border/75 bg-background/80 text-foreground hover:border-border hover:bg-accent/55",
+          isHighlighted && !isCurrent && "border-ring/60 bg-accent/50",
+        )}
+      >
+        <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-md border border-border/60 bg-muted/50">
+          <ProjectFavicon project={item.project} className="size-4.5 shrink-0" />
+        </span>
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex min-w-0 items-center justify-between gap-1.5">
+            <span className="truncate text-xs font-medium text-foreground">{item.title}</span>
+            <span className="shrink-0 font-mono text-3xs text-muted-foreground tabular-nums">
+              <RelativeTimeLabel timestamp={item.completedAt} />
+            </span>
+          </span>
+          <span className={cn("flex min-w-0 items-center gap-1.5 text-2xs", statusTextClass)}>
+            <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", statusDotClass)} />
+            <span className="truncate">{metaText}</span>
+          </span>
+        </span>
       </button>
     );
   };
@@ -527,12 +641,16 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
                     type="search"
                     size="compact"
                     value={query}
-                    aria-label={gt("Filter projects")}
-                    placeholder={gt("Filter projects...")}
+                    aria-label={
+                      isRecentTab ? gt("Filter recent completions") : gt("Filter projects")
+                    }
+                    placeholder={
+                      isRecentTab ? gt("Filter recent completions...") : gt("Filter projects...")
+                    }
                     onChange={(event) => {
                       const nextValue = event.target.value;
                       setQuery(nextValue);
-                      setHighlightedProjectKey(null);
+                      setHighlightedItemKey(null);
                     }}
                   />
                   {query.length > 0 ? (
@@ -543,7 +661,7 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
                         aria-label={gt("Clear search")}
                         onClick={() => {
                           setQuery("");
-                          setHighlightedProjectKey(null);
+                          setHighlightedItemKey(null);
                           searchInputRef.current?.focus();
                         }}
                       >
@@ -582,6 +700,13 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
                         label: gt("Unread"),
                         count: filtered.unreadCount,
                       },
+                      {
+                        key: "recent",
+                        label: gt("Recent", {
+                          $context: "filter tab for recently completed conversations",
+                        }),
+                        count: recentCompletedItems.length,
+                      },
                     ] as const
                   ).map((tab) => {
                     const isActiveTab = filter === tab.key;
@@ -594,7 +719,7 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
                         data-testid={`project-overview-filter-${tab.key}`}
                         onClick={() => {
                           setFilter(isActiveTab && tab.key !== "all" ? "all" : tab.key);
-                          setHighlightedProjectKey(null);
+                          setHighlightedItemKey(null);
                         }}
                         className={cn(
                           "inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-2 text-2xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
@@ -617,7 +742,32 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
             ) : null}
 
             <div className="max-h-[min(65vh,30rem)] overflow-y-auto pr-0.5">
-              {filtered.visibleCount === 0 ? (
+              {isRecentTab ? (
+                recentVisibleItems.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border/80 px-4 py-6 text-center">
+                    <p className="text-xs text-muted-foreground">
+                      {query.length > 0
+                        ? gt("No matching recent completions.")
+                        : gt("No recently completed conversations.")}
+                    </p>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      data-testid="project-overview-reset-filters"
+                      onClick={() => {
+                        resetLocalState();
+                        searchInputRef.current?.focus();
+                      }}
+                    >
+                      {gt("Reset filters")}
+                    </Button>
+                  </div>
+                ) : (
+                  <div data-project-overview-grid className={GRID_CLASS_BY_COLUMNS[columnCount]}>
+                    {recentVisibleItems.map((item, index) => renderRecentCard(item, index))}
+                  </div>
+                )
+              ) : filtered.visibleCount === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border/80 px-4 py-6 text-center">
                   <p className="text-xs text-muted-foreground">
                     {filtered.totalCount === 0
@@ -681,7 +831,11 @@ export const ProjectRailOverviewPopover = memo(function ProjectRailOverviewPopov
                 <span className="truncate font-medium text-foreground/85">
                   {selectedProjectsLabel}
                 </span>
-                <span>{gt("Shift+click to multi-select · Right-click for menu")}</span>
+                <span>
+                  {isRecentTab
+                    ? gt("Click to open conversation · Right-click for menu")
+                    : gt("Shift+click to multi-select · Right-click for menu")}
+                </span>
               </div>
             ) : null}
           </div>

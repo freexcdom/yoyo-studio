@@ -23,6 +23,7 @@ import {
   type LocalApi,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
@@ -1956,6 +1957,172 @@ describe("sidebar thread card project filter shortcut", () => {
     expect(lastCard.getBoundingClientRect().bottom).toBeLessThanOrEqual(
       scrollBox!.getBoundingClientRect().bottom + 2,
     );
+  });
+
+  it("lists recently completed conversations in both the project overview popover and sidebar filter without vanishing after click", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: true,
+    });
+    setProjectRailEnabled(true);
+    stack.defer(() => setProjectRailEnabled(true));
+
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    const prevEnvImpl = vi.mocked(useEnvironmentIdentities).getMockImplementation();
+    stack.defer(() => {
+      if (prevEnvImpl) vi.mocked(useEnvironmentIdentities).mockImplementation(prevEnvImpl);
+      else vi.mocked(useEnvironmentIdentities).mockReset();
+    });
+    const testServerConfig = {
+      scratchWorkspaceRoot: null,
+      shellThreadFamilies: false,
+      environment: {
+        capabilities: { projectOrganization: true },
+      },
+    } as unknown as EnvironmentServerConfig;
+
+    const alphaProject = project("alpha");
+    const betaProject = project("beta");
+    const newestRead = {
+      ...threadShell(betaProject.id, 0),
+      title: "Beta Build Summary",
+      lastVisitedAt: "2026-12-30T10:12:00.000Z",
+      latestRun: {
+        runId: RunId.make("run-recent-1"),
+        status: "completed",
+        requestedAt: "2026-12-30T10:09:00.000Z",
+        startedAt: "2026-12-30T10:09:00.000Z",
+        completedAt: "2026-12-30T10:10:00.000Z",
+        assistantMessageId: null,
+      },
+    } as unknown as EnvironmentThreadShell;
+    const midUnread = {
+      ...threadShell(alphaProject.id, 1),
+      title: "Alpha Release Draft",
+      lastVisitedAt: "2026-12-30T09:00:00.000Z",
+      latestRun: {
+        runId: RunId.make("run-recent-2"),
+        status: "completed",
+        requestedAt: "2026-12-30T10:04:00.000Z",
+        startedAt: "2026-12-30T10:04:00.000Z",
+        completedAt: "2026-12-30T10:06:00.000Z",
+        assistantMessageId: null,
+      },
+    } as unknown as EnvironmentThreadShell;
+    const runningNow = {
+      ...threadShell(alphaProject.id, 2),
+      title: "Alpha Live Sync",
+      runtime: {
+        status: "running",
+        activeRunId: null,
+        activityStartedAt: "2026-12-30T10:14:00.000Z",
+      },
+      latestRun: {
+        runId: RunId.make("run-recent-3"),
+        status: "completed",
+        requestedAt: "2026-12-30T10:00:00.000Z",
+        startedAt: "2026-12-30T10:00:00.000Z",
+        completedAt: "2026-12-30T10:01:00.000Z",
+        assistantMessageId: null,
+      },
+    } as unknown as EnvironmentThreadShell;
+
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: alphaProject.environmentId, label: "local-dev" },
+    ] as unknown as ReturnType<typeof useEnvironmentIdentities>);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[alphaProject.environmentId, testServerConfig]]),
+    );
+    vi.mocked(useProjects).mockReturnValue([alphaProject, betaProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([midUnread, runningNow, newestRead]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: scopeThreadRef(alphaProject.environmentId, midUnread.id),
+    });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: {
+        environmentId: alphaProject.environmentId,
+        projectId: alphaProject.id,
+      },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: scopeThreadRef(alphaProject.environmentId, midUnread.id),
+    });
+
+    const originalViewport = { width: window.innerWidth, height: window.innerHeight };
+    await page.viewport(1280, 800);
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(originalViewport.width, originalViewport.height),
+    };
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+      { router: `/local/${midUnread.id}` },
+    );
+
+    // 1. Sidebar filter bar Recent tab lists both read & unread completions newest-first, excluding running.
+    await userEvent.click(screen.getByTestId("sidebar-filter-recent"));
+    const recentRows = Array.from(
+      document.querySelectorAll<HTMLElement>("li[data-thread-item]"),
+    ).map((el) => el.dataset.threadItem);
+    expect(recentRows).toEqual([
+      `${betaProject.environmentId}:${newestRead.id}`,
+      `${alphaProject.environmentId}:${midUnread.id}`,
+    ]);
+
+    // 2. Focus alpha project on the rail, then open ProjectRailOverviewPopover -> Recent tab.
+    await userEvent.click(screen.getByTestId(`project-rail-item-${alphaProject.id}`));
+    await expect
+      .element(screen.getByTestId(`project-rail-item-${alphaProject.id}`))
+      .toHaveAttribute("aria-pressed", "true");
+
+    await userEvent.hover(screen.getByTestId("project-rail-all"));
+    const overview = page.getByTestId("project-rail-overview-popover");
+    await expect.element(overview).toBeVisible();
+
+    await userEvent.click(page.getByTestId("project-overview-filter-recent"));
+    const recentCards = Array.from(
+      overview.element().querySelectorAll<HTMLElement>("[data-project-overview-key]"),
+    ).map((el) => el.getAttribute("data-project-overview-key"));
+    expect(recentCards).toEqual([
+      `${betaProject.environmentId}:${newestRead.id}`,
+      `${alphaProject.environmentId}:${midUnread.id}`,
+    ]);
+    expect(
+      overview
+        .element()
+        .querySelector(`[data-testid="project-overview-recent-card-${runningNow.id}"]`),
+    ).toBeNull();
+    // Active thread is clearly marked Current on its card.
+    await expect
+      .element(page.getByTestId(`project-overview-recent-card-${midUnread.id}`))
+      .toHaveAttribute("aria-current", "page");
+
+    // 3. Search filters recent completions by thread title; clicking jumps directly to that thread & project.
+    await userEvent.fill(page.getByTestId("project-overview-search"), "Summary");
+    expect(
+      overview
+        .element()
+        .querySelector(`[data-testid="project-overview-recent-card-${midUnread.id}"]`),
+    ).toBeNull();
+    await userEvent.click(page.getByTestId(`project-overview-recent-card-${newestRead.id}`));
+    await expect.element(overview).not.toBeInTheDocument();
+    expect(screen.router?.state.location.pathname).toContain(`/${newestRead.id}`);
+    // Cross-project jump switched rail focus directly to betaProject rather than dumping to All.
+    await expect
+      .element(screen.getByTestId(`project-rail-item-${betaProject.id}`))
+      .toHaveAttribute("aria-pressed", "true");
   });
 
   it("shows the department quick filter bar in single-project scope, flattens collapsed departments, and routes + to the active department", async () => {

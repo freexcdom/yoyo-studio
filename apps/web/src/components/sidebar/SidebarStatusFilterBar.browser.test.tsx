@@ -124,6 +124,35 @@ describe("SidebarStatusFilterBar & SidebarThreadRow unread visual contract", () 
 
     await screen.getByTestId("sidebar-filter-running").click();
     expect(onFilterChange).toHaveBeenCalledWith("running");
+
+    await screen.getByTestId("sidebar-filter-recent").click();
+    expect(onFilterChange).toHaveBeenCalledWith("recent");
+  });
+
+  it("toggles Recent tab back to All when clicked while active", async () => {
+    const onFilterChange = vi.fn();
+
+    await using screen = await render(
+      <I18nProvider>
+        <TooltipProvider>
+          <SidebarStatusFilterBar
+            filter="recent"
+            unreadCount={0}
+            runningCount={0}
+            jumpTarget={null}
+            jumpProjectName={null}
+            onFilterChange={onFilterChange}
+            onMarkAllRead={vi.fn()}
+            onJumpToLatest={vi.fn()}
+          />
+        </TooltipProvider>
+      </I18nProvider>,
+    );
+
+    const recentTab = screen.getByTestId("sidebar-filter-recent");
+    expect(recentTab.element().getAttribute("aria-selected")).toBe("true");
+    await recentTab.click();
+    expect(onFilterChange).toHaveBeenCalledWith("all");
   });
 
   it("renders semantic Failed and Needs attention labels on the jump banner instead of green Just finished", async () => {

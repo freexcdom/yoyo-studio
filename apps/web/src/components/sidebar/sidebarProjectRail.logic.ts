@@ -1,6 +1,6 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { isDelegatedAppThread } from "@t3tools/contracts";
+import { isDelegatedAppThread, type ScopedThreadRef } from "@t3tools/contracts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 import { isLatestRunSettled } from "../../session-logic";
@@ -14,6 +14,10 @@ import {
   resolveSidebarRowStatus,
   resolveThreadLastVisitedAt,
 } from "../Sidebar.logic";
+import {
+  compareRecentCompletedThreads,
+  resolveFinishedThreadInfo,
+} from "./sidebarStatusFilter.logic";
 
 export type ProjectRailDot = "attention" | "failed" | "unread" | "working" | null;
 
@@ -271,7 +275,112 @@ export function resolveProjectRailShortcutAction(
   return null;
 }
 
-export type ProjectRailOverviewFilter = "all" | "activity" | "running" | "unread";
+export type ProjectRailOverviewFilter = "all" | "activity" | "running" | "unread" | "recent";
+
+const MAX_PROJECT_OVERVIEW_RECENT_ITEMS = 24;
+
+export interface RecentCompletedOverviewItem {
+  readonly threadKey: string;
+  readonly threadRef: ScopedThreadRef;
+  readonly projectId: EnvironmentThreadShell["projectId"];
+  readonly title: string;
+  readonly branch: string | null;
+  readonly completedAt: string;
+  readonly completedAtMs: number;
+  readonly status: "completed" | "failed";
+  readonly isUnread: boolean;
+  readonly project: SidebarProjectSnapshot;
+}
+
+export function deriveRecentCompletedOverviewItems(input: {
+  readonly scopeGroups: readonly SidebarProjectSnapshot[];
+  readonly threads: readonly EnvironmentThreadShell[];
+  readonly localLastVisitedAtById: Readonly<Record<string, string>>;
+  readonly optimisticReadByKey?: ReadonlyMap<string, OptimisticCompletedRead>;
+  readonly delegatedUnderParent: ReadonlySet<string>;
+  readonly muteAgentTriggeredCompletions?: boolean;
+}): readonly RecentCompletedOverviewItem[] {
+  const scopeGroupByPhysicalKey = new Map<string, SidebarProjectSnapshot>();
+  for (const group of input.scopeGroups) {
+    for (const ref of group.memberProjectRefs) {
+      scopeGroupByPhysicalKey.set(`${ref.environmentId}:${ref.projectId}`, group);
+    }
+  }
+
+  const matched: Array<{
+    readonly thread: EnvironmentThreadShell;
+    readonly item: RecentCompletedOverviewItem;
+  }> = [];
+
+  for (const thread of input.threads) {
+    if (!isCountedRailThread(thread, input.delegatedUnderParent)) continue;
+    const project = scopeGroupByPhysicalKey.get(`${thread.environmentId}:${thread.projectId}`);
+    if (!project) continue;
+    const finished = resolveFinishedThreadInfo(thread);
+    if (!finished) continue;
+
+    const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+    const threadKey = scopedThreadKey(threadRef);
+    const statusInput = {
+      ...thread,
+      lastVisitedAt: resolveThreadLastVisitedAt(
+        thread.lastVisitedAt,
+        input.localLastVisitedAtById[threadKey],
+      ),
+    };
+    const rowStatus = resolveSidebarRowStatus(statusInput);
+    const optimisticallyRead = isThreadOptimisticallyRead(
+      threadKey,
+      thread,
+      input.optimisticReadByKey,
+    );
+    const isUnread =
+      finished.status === "completed" &&
+      rowStatus === "ready" &&
+      !optimisticallyRead &&
+      hasUnseenCompletion(statusInput, {
+        muteAgentTriggeredCompletions: input.muteAgentTriggeredCompletions ?? false,
+      });
+
+    matched.push({
+      thread,
+      item: {
+        threadKey,
+        threadRef,
+        projectId: thread.projectId,
+        title: thread.title,
+        branch: thread.branch ?? null,
+        completedAt: finished.completedAt,
+        completedAtMs: finished.completedAtMs,
+        status: finished.status,
+        isUnread,
+        project,
+      },
+    });
+  }
+
+  matched.sort((left, right) => compareRecentCompletedThreads(left.thread, right.thread));
+  return matched.map((entry) => entry.item);
+}
+
+export function filterRecentCompletedOverviewItems(
+  items: readonly RecentCompletedOverviewItem[],
+  query: string,
+  limit = MAX_PROJECT_OVERVIEW_RECENT_ITEMS,
+): readonly RecentCompletedOverviewItem[] {
+  const normalizedQuery = query.trim().toLowerCase();
+  const filtered =
+    normalizedQuery.length === 0
+      ? items
+      : items.filter(
+          (item) =>
+            item.title.toLowerCase().includes(normalizedQuery) ||
+            item.project.displayName.toLowerCase().includes(normalizedQuery) ||
+            item.project.workspaceRoot.toLowerCase().includes(normalizedQuery) ||
+            (item.branch?.toLowerCase().includes(normalizedQuery) ?? false),
+        );
+  return filtered.slice(0, Math.max(0, limit));
+}
 
 export function resolveProjectOverviewColumnCount(projectCount: number): 1 | 2 | 3 {
   if (projectCount <= 1) return 1;

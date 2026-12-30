@@ -5,7 +5,9 @@ import { describe, expect, it } from "vite-plus/test";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import {
   deriveProjectRailStatuses,
+  deriveRecentCompletedOverviewItems,
   filterProjectOverviewGroups,
+  filterRecentCompletedOverviewItems,
   hasProjectRailActivity,
   orderProjectRailGroups,
   resolveProjectOverviewColumnCount,
@@ -742,5 +744,135 @@ describe("sidebarProjectRail.logic", () => {
     expect(resolveProjectOverviewGridKeyNav("ArrowDown", 1, [1, 6], 3)).toBe(4);
     expect(resolveProjectOverviewGridKeyNav("ArrowUp", 3, [1, 6], 3)).toBe(0);
     expect(resolveProjectOverviewGridKeyNav("ArrowUp", 6, [1, 6], 3)).toBe(3);
+  });
+
+  it("derives and filters cross-project recent completed items newest-first regardless of read state", () => {
+    const ENV2 = EnvironmentId.make("env-2");
+    const alpha = makeGroup("alpha", "Alpha App", true);
+    const betaIdRemote = ProjectId.make("beta-remote");
+    const beta = {
+      ...makeGroup("beta", "Beta Tools", false),
+      memberProjectRefs: [
+        { environmentId: ENV, projectId: ProjectId.make("beta") },
+        { environmentId: ENV2, projectId: betaIdRemote },
+      ],
+    } as SidebarProjectSnapshot;
+
+    const completedRuntime = {
+      status: "completed",
+      activeRunId: null,
+      activityStartedAt: null,
+    } as unknown as EnvironmentThreadShell["runtime"];
+    const remoteReadNewest = {
+      ...makeThread("t-remote-read", "beta-remote", {
+        title: "Schema audit",
+        branch: "feat/audit-v2",
+        runtime: completedRuntime,
+        latestRun: {
+          runId: "r-1",
+          status: "completed",
+          requestedAt: null,
+          startedAt: null,
+          completedAt: "2026-12-30T10:12:00.000Z",
+          assistantMessageId: null,
+        } as unknown as EnvironmentThreadShell["latestRun"],
+        lastVisitedAt: "2026-12-30T10:13:00.000Z",
+      }),
+      environmentId: ENV2,
+      projectId: betaIdRemote,
+    };
+    const alphaUnreadMid = makeThread("t-alpha-unread", "alpha", {
+      title: "Release notes",
+      runtime: completedRuntime,
+      latestRun: {
+        runId: "r-2",
+        status: "completed",
+        requestedAt: null,
+        startedAt: null,
+        completedAt: "2026-12-30T10:08:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+      lastVisitedAt: "2026-12-30T09:00:00.000Z",
+    });
+    const alphaFailedOldest = makeThread("t-alpha-failed", "alpha", {
+      title: "Nightly build",
+      runtime: {
+        status: "failed",
+        activeRunId: null,
+        activityStartedAt: null,
+      } as unknown as EnvironmentThreadShell["runtime"],
+      latestRun: {
+        runId: "r-3",
+        status: "failed",
+        requestedAt: null,
+        startedAt: null,
+        completedAt: "2026-12-30T10:04:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+      lastVisitedAt: "2026-12-30T10:05:00.000Z",
+    });
+    const alphaRunning = makeThread("t-alpha-running", "alpha", {
+      runtime: {
+        status: "running",
+        activeRunId: null,
+        activityStartedAt: "2026-12-30T10:15:00.000Z",
+      } as unknown as EnvironmentThreadShell["runtime"],
+      latestRun: {
+        runId: "r-4",
+        status: "completed",
+        requestedAt: null,
+        startedAt: null,
+        completedAt: "2026-12-30T10:14:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+    });
+    const archivedProjectThread = makeThread("t-archived-proj", "gone-proj", {
+      runtime: completedRuntime,
+      latestRun: {
+        runId: "r-5",
+        status: "completed",
+        requestedAt: null,
+        startedAt: null,
+        completedAt: "2026-12-30T10:20:00.000Z",
+        assistantMessageId: null,
+      } as unknown as EnvironmentThreadShell["latestRun"],
+    });
+
+    const items = deriveRecentCompletedOverviewItems({
+      scopeGroups: [alpha, beta],
+      threads: [
+        alphaFailedOldest,
+        alphaUnreadMid,
+        remoteReadNewest,
+        alphaRunning,
+        archivedProjectThread,
+      ],
+      localLastVisitedAtById: {},
+      delegatedUnderParent: new Set(),
+    });
+
+    expect(items.map((item) => item.threadRef.threadId)).toEqual([
+      "t-remote-read",
+      "t-alpha-unread",
+      "t-alpha-failed",
+    ]);
+    // Preserves the physical projectId on env-2 for multi-environment grouped projects.
+    expect(items[0]).toMatchObject({
+      projectId: betaIdRemote,
+      branch: "feat/audit-v2",
+      status: "completed",
+      isUnread: false,
+    });
+    expect(items[1]).toMatchObject({ status: "completed", isUnread: true });
+    expect(items[2]).toMatchObject({ status: "failed", isUnread: false });
+
+    expect(filterRecentCompletedOverviewItems(items, "audit-v2").map((i) => i.title)).toEqual([
+      "Schema audit",
+    ]);
+    expect(filterRecentCompletedOverviewItems(items, "alpha app").map((i) => i.title)).toEqual([
+      "Release notes",
+      "Nightly build",
+    ]);
+    expect(filterRecentCompletedOverviewItems(items, "", 2)).toHaveLength(2);
   });
 });
