@@ -3,11 +3,16 @@ import * as Schema from "effect/Schema";
 
 import {
   AGENT_SKILL_MAX_BYTES,
+  AGENT_SKILL_MAX_IMPORT_BYTES,
   AgentSkillError,
   AgentSkillTarget,
+  AutoDescribeAgentSkillsInput,
   DeleteAgentSkillInput,
+  ImportAgentSkillInput,
   ListAgentSkillsInput,
   ReadAgentSkillInput,
+  SyncGlobalAgentSkillInput,
+  UpdateAgentSkillCatalogMetaInput,
   WriteAgentSkillInput,
   estimateAgentSkillCatalogTokens,
   isValidAgentSkillSlug,
@@ -22,6 +27,10 @@ const decodeListInput = Schema.decodeUnknownSync(ListAgentSkillsInput);
 const decodeReadInput = Schema.decodeUnknownSync(ReadAgentSkillInput);
 const decodeWriteInput = Schema.decodeUnknownSync(WriteAgentSkillInput);
 const decodeDeleteInput = Schema.decodeUnknownSync(DeleteAgentSkillInput);
+const decodeUpdateMetaInput = Schema.decodeUnknownSync(UpdateAgentSkillCatalogMetaInput);
+const decodeAutoDescribeInput = Schema.decodeUnknownSync(AutoDescribeAgentSkillsInput);
+const decodeImportInput = Schema.decodeUnknownSync(ImportAgentSkillInput);
+const decodeSyncGlobalInput = Schema.decodeUnknownSync(SyncGlobalAgentSkillInput);
 
 describe("agentSkills contracts", () => {
   it("validates skill slugs strictly against traversal and invalid characters", () => {
@@ -167,16 +176,109 @@ describe("agentSkills contracts", () => {
     expect(AGENT_SKILL_MAX_BYTES).toBe(256 * 1024);
   });
 
-  it("registers filesystem:read for list/read and settings:write for write/delete RPCs", () => {
+  it("registers filesystem:read for list/read and settings:write for write/delete/catalog/import/sync RPCs", () => {
     expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.agentSkillsList]).toBe(AuthFilesystemReadScope);
     expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.agentSkillsRead]).toBe(AuthFilesystemReadScope);
     expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.agentSkillsWrite]).toBe(AuthSettingsWriteScope);
     expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.agentSkillsDelete]).toBe(AuthSettingsWriteScope);
+    expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.agentSkillsUpdateMeta]).toBe(
+      AuthSettingsWriteScope,
+    );
+    expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.agentSkillsAutoDescribe]).toBe(
+      AuthSettingsWriteScope,
+    );
+    expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.agentSkillsImport]).toBe(AuthSettingsWriteScope);
+    expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.agentSkillsSyncGlobal]).toBe(
+      AuthSettingsWriteScope,
+    );
     expect(clientRpcRequiredScopes(WS_METHODS.agentSkillsWrite, undefined)).toEqual([
       AuthSettingsWriteScope,
     ]);
     expect(clientRpcRequiredScopes(WS_METHODS.agentSkillsDelete, undefined)).toEqual([
       AuthSettingsWriteScope,
     ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.agentSkillsImport, undefined)).toEqual([
+      AuthSettingsWriteScope,
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.agentSkillsSyncGlobal, undefined)).toEqual([
+      AuthSettingsWriteScope,
+    ]);
+  });
+
+  it("decodes catalog meta, auto-describe, import, and global sync RPC payloads", () => {
+    expect(
+      decodeUpdateMetaInput({
+        target: { scope: "builtin", location: "antigravity", skillSlug: "run-workflow" },
+        meta: {
+          title: "Workflow Runner",
+          summary: "Orchestrate multi-agent Python workflows.",
+          category: "productivity",
+          starred: true,
+        },
+      }),
+    ).toMatchObject({
+      meta: { title: "Workflow Runner", category: "productivity", starred: true },
+    });
+
+    expect(
+      decodeAutoDescribeInput({
+        targets: [{ scope: "global", location: "codex", skillSlug: "code-review" }],
+        locale: "zh",
+        overwriteExisting: false,
+      }),
+    ).toMatchObject({ locale: "zh", overwriteExisting: false });
+
+    expect(
+      decodeImportInput({
+        source: { kind: "paste", content: "# Hello\n\nInstructions." },
+        scope: "global",
+        globalLocations: ["antigravity", "codex", "claudeAgent"],
+        autoDescribe: true,
+      }),
+    ).toMatchObject({
+      scope: "global",
+      globalLocations: ["antigravity", "codex", "claudeAgent"],
+    });
+
+    expect(
+      decodeSyncGlobalInput({
+        skillSlug: "human-writing",
+        sourceLocation: "antigravity",
+        targetLocations: ["codex", "claudeAgent"],
+      }),
+    ).toMatchObject({
+      skillSlug: "human-writing",
+      targetLocations: ["codex", "claudeAgent"],
+    });
+
+    const importErr = new AgentSkillError({
+      code: "invalid_import",
+      detail: "Missing SKILL.md",
+    });
+    expect(importErr.message).toBe("Missing SKILL.md");
+    expect(AGENT_SKILL_MAX_IMPORT_BYTES).toBe(10 * 1024 * 1024);
+
+    // Partial 2-engine syncGlobalExpectedHashes must decode cleanly without requiring all 3 engines.
+    expect(
+      decodeWriteInput({
+        target: { scope: "global", location: "antigravity", skillSlug: "two-engine" },
+        content: "# Updated\n",
+        expectedHash: "hash-a",
+        syncGlobalLocations: ["antigravity", "codex"],
+        syncGlobalExpectedHashes: { antigravity: "hash-a", codex: "hash-a" },
+      }),
+    ).toMatchObject({
+      syncGlobalExpectedHashes: { antigravity: "hash-a", codex: "hash-a" },
+    });
+    expect(
+      decodeDeleteInput({
+        target: { scope: "global", location: "antigravity", skillSlug: "two-engine" },
+        expectedHash: "hash-a",
+        syncGlobalLocations: ["antigravity", "codex"],
+        syncGlobalExpectedHashes: { antigravity: "hash-a", codex: "hash-a" },
+      }),
+    ).toMatchObject({
+      syncGlobalExpectedHashes: { antigravity: "hash-a", codex: "hash-a" },
+    });
   });
 });

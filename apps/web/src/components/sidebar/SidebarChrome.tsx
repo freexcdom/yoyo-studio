@@ -1,6 +1,7 @@
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
+  BookOpenIcon,
   ChartNoAxesColumnIcon,
   MessagesSquareIcon,
   SettingsIcon,
@@ -317,6 +318,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
     void navigate({ to: "/rooms" });
   };
 
+  const handleSkillsClick = () => {
+    closeMobileSidebar();
+    void navigate({ to: "/skills" });
+  };
+
   const handleBackClick = () => {
     closeMobileSidebar();
     void navigateToMainApp();
@@ -367,6 +373,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
             badgeCount={roomsBadge.totalUnread}
             activeDot={roomsBadge.totalUnread === 0 && roomsBadge.totalRunning > 0}
             onClick={handleRoomsClick}
+          />
+          <SidebarUtilityItem
+            icon={<BookOpenIcon />}
+            label={gt("Skills")}
+            onClick={handleSkillsClick}
           />
         </div>
       )}

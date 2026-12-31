@@ -2438,6 +2438,22 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:delete-agent-skill",
       tag: WS_METHODS.agentSkillsDelete,
     }),
+    updateAgentSkillCatalogMeta: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:update-agent-skill-catalog-meta",
+      tag: WS_METHODS.agentSkillsUpdateMeta,
+    }),
+    autoDescribeAgentSkills: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:auto-describe-agent-skills",
+      tag: WS_METHODS.agentSkillsAutoDescribe,
+    }),
+    importAgentSkill: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:import-agent-skill",
+      tag: WS_METHODS.agentSkillsImport,
+    }),
+    syncGlobalAgentSkill: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:sync-global-agent-skill",
+      tag: WS_METHODS.agentSkillsSyncGlobal,
+    }),
     readRoleProfile: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:read-role-profile",
       tag: WS_METHODS.roleProfileRead,

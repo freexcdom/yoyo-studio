@@ -11,12 +11,20 @@ import {
 } from "./agentRules.ts";
 import {
   AgentSkillError,
+  AutoDescribeAgentSkillsInput,
+  AutoDescribeAgentSkillsResult,
   DeleteAgentSkillInput,
   DeleteAgentSkillResult,
+  ImportAgentSkillInput,
+  ImportAgentSkillResult,
   ListAgentSkillsInput,
   ListAgentSkillsResult,
   ReadAgentSkillInput,
   ReadAgentSkillResult,
+  SyncGlobalAgentSkillInput,
+  SyncGlobalAgentSkillResult,
+  UpdateAgentSkillCatalogMetaInput,
+  UpdateAgentSkillCatalogMetaResult,
   WriteAgentSkillInput,
   WriteAgentSkillResult,
 } from "./agentSkills.ts";
@@ -759,6 +767,10 @@ export const WS_METHODS = {
   agentSkillsRead: "agentSkills.read",
   agentSkillsWrite: "agentSkills.write",
   agentSkillsDelete: "agentSkills.delete",
+  agentSkillsUpdateMeta: "agentSkills.updateMeta",
+  agentSkillsAutoDescribe: "agentSkills.autoDescribe",
+  agentSkillsImport: "agentSkills.import",
+  agentSkillsSyncGlobal: "agentSkills.syncGlobal",
   roleProfileRead: "roleProfile.read",
   roleProfileWrite: "roleProfile.write",
   roleProfileDelete: "roleProfile.delete",
@@ -1435,6 +1447,30 @@ const WsAgentSkillsWriteRpc = Rpc.make(WS_METHODS.agentSkillsWrite, {
 const WsAgentSkillsDeleteRpc = Rpc.make(WS_METHODS.agentSkillsDelete, {
   payload: DeleteAgentSkillInput,
   success: DeleteAgentSkillResult,
+  error: Schema.Union([AgentSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentSkillsUpdateMetaRpc = Rpc.make(WS_METHODS.agentSkillsUpdateMeta, {
+  payload: UpdateAgentSkillCatalogMetaInput,
+  success: UpdateAgentSkillCatalogMetaResult,
+  error: Schema.Union([AgentSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentSkillsAutoDescribeRpc = Rpc.make(WS_METHODS.agentSkillsAutoDescribe, {
+  payload: AutoDescribeAgentSkillsInput,
+  success: AutoDescribeAgentSkillsResult,
+  error: Schema.Union([AgentSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentSkillsImportRpc = Rpc.make(WS_METHODS.agentSkillsImport, {
+  payload: ImportAgentSkillInput,
+  success: ImportAgentSkillResult,
+  error: Schema.Union([AgentSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentSkillsSyncGlobalRpc = Rpc.make(WS_METHODS.agentSkillsSyncGlobal, {
+  payload: SyncGlobalAgentSkillInput,
+  success: SyncGlobalAgentSkillResult,
   error: Schema.Union([AgentSkillError, EnvironmentAuthorizationError]),
 });
 
@@ -2983,6 +3019,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsAgentSkillsReadRpc,
   WsAgentSkillsWriteRpc,
   WsAgentSkillsDeleteRpc,
+  WsAgentSkillsUpdateMetaRpc,
+  WsAgentSkillsAutoDescribeRpc,
+  WsAgentSkillsImportRpc,
+  WsAgentSkillsSyncGlobalRpc,
   WsRoleProfileReadRpc,
   WsRoleProfileWriteRpc,
   WsRoleProfileDeleteRpc,

@@ -3,11 +3,14 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  AGENT_SKILL_BUILTIN_CATEGORIES,
   AGENT_SKILL_MAX_BYTES,
   AuthSettingsWriteScope,
+  type AgentSkillCatalogMeta,
   type AgentSkillScope,
   type EnvironmentId,
   type GlobalAgentSkillLocation,
+  type ImportAgentSkillInput,
   type ListAgentSkillsResult,
   type ManagedAgentSkillSummary,
   type ProjectAgentSkillLocation,
@@ -15,19 +18,25 @@ import {
   type ReadAgentSkillResult,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
-import { T, useGT, useMessages, Var } from "gt-react";
+import { T, useGT, useLocale, useMessages, Var } from "gt-react";
 import {
   AlertTriangleIcon,
   BookOpenIcon,
+  CheckIcon,
   ChevronRightIcon,
   Edit3Icon,
+  ExternalLinkIcon,
   EyeIcon,
   FilePlus2Icon,
   FolderIcon,
+  FolderUpIcon,
+  LayersIcon,
   LockIcon,
   RefreshCwIcon,
   SaveIcon,
   SearchIcon,
+  StarIcon,
+  TagIcon,
   Trash2Icon,
 } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
@@ -38,6 +47,7 @@ import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import ChatMarkdown from "../ChatMarkdown";
+import { SkillImportDialog } from "../skills/SkillImportDialog";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
@@ -57,19 +67,29 @@ import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "../ui/sheet";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import {
+  ALL_GLOBAL_SKILL_LOCATIONS,
+  type AgentSkillCategoryFilter,
+  type MergedManagedSkillItem,
+  agentSkillCategoryLabel,
   agentSkillLocationLabel,
   agentSkillLocationPathPreview,
   agentSkillProviderLabel,
   agentSkillTargetFromSummary,
   buildSkillMarkdownTemplate,
+  buildSyncGlobalExpectedHashes,
+  collectSkillCategoryFacets,
   computeSkillCatalogStats,
   exceedsAgentSkillMaxBytes,
   filterManagedSkills,
   findProjectConflictingGlobalSkillIds,
   groupManagedSkillsForView,
   isSkillActiveInView,
+  isSkillMissingHumanCard,
   isSkillSlugValidForCreate,
+  mergeManagedSkillsForDisplay,
   parseAgentSkillError,
+  resolveSkillHumanSummary,
+  resolveSkillHumanTitle,
   setProjectGlobalSkillsDisabled,
   toggleGlobalSkillDisabled,
   toggleProjectSkillDisabled,
@@ -80,6 +100,7 @@ import { SettingsPageContainer } from "./settingsLayout";
 export interface AgentSkillsSettingsPanelProps {
   readonly environmentId: EnvironmentId;
   readonly initialProjectId?: ProjectId | undefined;
+  readonly embeddedInHub?: boolean | undefined;
 }
 
 type InspectorMode = "preview" | "edit";
@@ -90,12 +111,28 @@ interface SkillDraftEntry {
   readonly revision: number;
 }
 
+interface CatalogCardEditorDraft {
+  readonly skillId: string;
+  readonly baseUpdatedAt: AgentSkillCatalogMeta["updatedAt"] | null;
+  readonly title: string;
+  readonly summary: string;
+  readonly whenToUse: string;
+  readonly category: string;
+  readonly customCategory: string;
+  readonly tagsText: string;
+  readonly sourceUrl: string;
+}
+
+const CUSTOM_CATEGORY_VALUE = "__custom__";
+
 export function AgentSkillsSettingsPanel({
   environmentId,
   initialProjectId,
+  embeddedInHub = false,
 }: AgentSkillsSettingsPanelProps) {
   const gt = useGT();
   const m = useMessages();
+  const locale = useLocale();
   const serverConfigs = useServerConfigs();
   const serverConfig = serverConfigs.get(environmentId);
   const canWrite = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
@@ -121,15 +158,41 @@ export function AgentSkillsSettingsPanel({
     label: "update skill visibility settings",
     reportFailure: false,
   });
+  const updateAgentSkillCatalogMeta = useAtomCommand(
+    serverEnvironment.updateAgentSkillCatalogMeta,
+    {
+      label: "update agent skill catalog meta",
+      reportFailure: false,
+    },
+  );
+  const autoDescribeAgentSkills = useAtomCommand(serverEnvironment.autoDescribeAgentSkills, {
+    label: "auto describe agent skills",
+    reportFailure: false,
+  });
+  const importAgentSkill = useAtomCommand(serverEnvironment.importAgentSkill, {
+    label: "import agent skill",
+    reportFailure: false,
+  });
+  const syncGlobalAgentSkill = useAtomCommand(serverEnvironment.syncGlobalAgentSkill, {
+    label: "sync global agent skill",
+    reportFailure: false,
+  });
 
-  const [listResult, setListResult] = useState<ListAgentSkillsResult | null>(null);
+  const [listResultState, setListResultState] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly data: ListAgentSkillsResult;
+  } | null>(null);
   const [listReloadNonce, setListReloadNonce] = useState(0);
   const [settledListKey, setSettledListKey] = useState<string | null>(null);
-  const [listError, setListError] = useState<string | null>(null);
+  const [listErrorState, setListErrorState] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly message: string;
+  } | null>(null);
 
   const [projectIdFilter, setProjectIdFilter] = useState<ProjectId | null>(
     initialProjectId ?? null,
   );
+  const [categoryFilter, setCategoryFilter] = useState<AgentSkillCategoryFilter>("all");
   const [query, setQuery] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<
     Readonly<Record<AgentSkillScope, boolean>>
@@ -177,6 +240,14 @@ export function AgentSkillsSettingsPanel({
     syncedFrom: undefined,
   });
 
+  const [updatingMetaKey, setUpdatingMetaKey] = useState<string | null>(null);
+  const [autoDescribing, setAutoDescribing] = useState(false);
+  const [syncingSkillId, setSyncingSkillId] = useState<string | null>(null);
+  const [cardEditorDraft, setCardEditorDraft] = useState<CatalogCardEditorDraft | null>(null);
+
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [importing, setImporting] = useState(false);
+
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -186,11 +257,13 @@ export function AgentSkillsSettingsPanel({
   );
   const [createGlobalLocation, setCreateGlobalLocation] =
     useState<GlobalAgentSkillLocation>("antigravity");
+  const [createSyncAllGlobal, setCreateSyncAllGlobal] = useState(true);
   const [createProjectLocation, setCreateProjectLocation] =
     useState<ProjectAgentSkillLocation>("agents");
   const [createProjectId, setCreateProjectId] = useState<ProjectId | "">(initialProjectId ?? "");
   const [createName, setCreateName] = useState("");
   const [createDescription, setCreateDescription] = useState("");
+  const [createCategory, setCreateCategory] = useState<string>("__auto__");
   const [createAdvancedOpen, setCreateAdvancedOpen] = useState(false);
   const [creating, setCreating] = useState(false);
 
@@ -205,16 +278,21 @@ export function AgentSkillsSettingsPanel({
   );
 
   const handleListLoaded = useEffectEvent(
-    (requestKey: string, result: Awaited<ReturnType<typeof listAgentSkills>>) => {
+    (
+      targetEnvironmentId: EnvironmentId,
+      requestKey: string,
+      result: Awaited<ReturnType<typeof listAgentSkills>>,
+    ) => {
       setSettledListKey(requestKey);
       if (result._tag === "Failure") {
         if (isAtomCommandInterrupted(result)) return;
         const parsed = parseAgentSkillError(squashAtomCommandFailure(result));
-        setListError(parsed.message);
+        setListErrorState({ environmentId: targetEnvironmentId, message: parsed.message });
+        setListResultState((prev) => (prev?.environmentId === targetEnvironmentId ? prev : null));
         return;
       }
-      setListError(null);
-      setListResult(result.value);
+      setListErrorState(null);
+      setListResultState({ environmentId: targetEnvironmentId, data: result.value });
       if (result.value.skills.length === 0) {
         setSelectedSkillId(null);
         setLoadedSkillsByKey({});
@@ -246,13 +324,16 @@ export function AgentSkillsSettingsPanel({
     let cancelled = false;
     void invokeListSkills(environmentId).then((result) => {
       if (cancelled) return;
-      handleListLoaded(currentListKey, result);
+      handleListLoaded(environmentId, currentListKey, result);
     });
     return () => {
       cancelled = true;
     };
   }, [currentListKey, environmentId, supportsSkillsPanel]);
 
+  const listResult = listResultState?.environmentId === environmentId ? listResultState.data : null;
+  const listError = listErrorState?.environmentId === environmentId ? listErrorState.message : null;
+  const listReady = listResult !== null && !listLoading;
   const hasLoadedProjectList = listResult !== null;
   const allSkills = listResult?.skills ?? [];
   const projects = listResult?.projects ?? [];
@@ -262,9 +343,27 @@ export function AgentSkillsSettingsPanel({
       : (projects.find((project) => project.projectId === projectIdFilter) ?? null);
   const effectiveProjectIdFilter: ProjectId | null =
     hasLoadedProjectList && activeProject !== null ? activeProject.projectId : null;
+
+  const mergedItems = mergeManagedSkillsForDisplay(allSkills);
+  const mergedPrimarySkills = mergedItems.map((item) => item.primary);
+  const mergedByPrimaryId = new Map<string, MergedManagedSkillItem>(
+    mergedItems.map((item) => [item.primary.id, item]),
+  );
+  const mergedByAnyId = new Map<string, MergedManagedSkillItem>();
+  for (const item of mergedItems) {
+    for (const variant of item.variants) {
+      mergedByAnyId.set(variant.id, item);
+    }
+  }
+
+  const categoryFacets = collectSkillCategoryFacets(mergedPrimarySkills, effectiveProjectIdFilter);
+  const unorganizedSkills = mergedPrimarySkills.filter(isSkillMissingHumanCard);
+
   const hasSearchQuery = query.trim().length > 0;
-  const filteredSkills = filterManagedSkills(allSkills, {
+  const hasActiveFilter = hasSearchQuery || categoryFilter !== "all";
+  const filteredSkills = filterManagedSkills(mergedPrimarySkills, {
     projectIdFilter: effectiveProjectIdFilter,
+    categoryFilter,
     query,
   });
   const skillGroups = groupManagedSkillsForView(filteredSkills, effectiveProjectIdFilter);
@@ -291,10 +390,12 @@ export function AgentSkillsSettingsPanel({
           skill.disabledProjectIds.includes(effectiveProjectIdFilter),
         ).length;
 
+  const selectedMerged =
+    selectedSkillId === null ? null : (mergedByAnyId.get(selectedSkillId) ?? null);
   const selectedSkill =
     selectedSkillId === null
       ? null
-      : (allSkills.find((item) => item.id === selectedSkillId) ?? null);
+      : (allSkills.find((item) => item.id === selectedSkillId) ?? selectedMerged?.primary ?? null);
   const activeSelectedSkillId = selectedSkill?.id ?? null;
 
   const activeDraftKey = selectedSkill ? `${environmentId}::${selectedSkill.id}` : null;
@@ -376,7 +477,9 @@ export function AgentSkillsSettingsPanel({
     };
   }, [activeSelectedSkillId, currentReadKey, environmentId, supportsSkillsPanel]);
 
-  const stats = computeSkillCatalogStats(allSkills, { projectIdFilter: effectiveProjectIdFilter });
+  const stats = computeSkillCatalogStats(mergedPrimarySkills, {
+    projectIdFilter: effectiveProjectIdFilter,
+  });
   const currentDisabledGlobal = serverConfig?.settings.disabledGlobalSkillNames ?? [];
   const currentDisabledByProject = serverConfig?.settings.disabledSkillsByProject ?? {};
 
@@ -413,6 +516,34 @@ export function AgentSkillsSettingsPanel({
     selectedSkill?.scope === "project" && selectedSkill.projectId
       ? projects.filter((project) => project.projectId === selectedSkill.projectId)
       : projects;
+
+  const isEditingCard =
+    selectedSkill !== null &&
+    cardEditorDraft !== null &&
+    cardEditorDraft.skillId === selectedSkill.id;
+
+  function formatCategoryDisplay(category: string): string {
+    const label = agentSkillCategoryLabel(category);
+    return label ? m(label) : category;
+  }
+
+  function openCardEditor(skill: ManagedAgentSkillSummary) {
+    const existingCat = skill.catalogMeta?.category?.trim() ?? "other";
+    const isBuiltin = (AGENT_SKILL_BUILTIN_CATEGORIES as ReadonlyArray<string>).includes(
+      existingCat,
+    );
+    setCardEditorDraft({
+      skillId: skill.id,
+      baseUpdatedAt: skill.catalogMeta?.updatedAt ?? null,
+      title: skill.catalogMeta?.title ?? "",
+      summary: skill.catalogMeta?.summary ?? "",
+      whenToUse: skill.catalogMeta?.whenToUse ?? "",
+      category: isBuiltin ? existingCat : CUSTOM_CATEGORY_VALUE,
+      customCategory: isBuiltin ? "" : existingCat,
+      tagsText: (skill.catalogMeta?.tags ?? []).join(", "),
+      sourceUrl: skill.catalogMeta?.sourceUrl ?? "",
+    });
+  }
 
   function setSkillDraft(skillId: string, nextContent: string, baseHash: string) {
     const key = `${environmentId}::${skillId}`;
@@ -611,6 +742,250 @@ export function AgentSkillsSettingsPanel({
     }
   }
 
+  async function handleToggleStar(skill: ManagedAgentSkillSummary) {
+    if (!canWrite || !listReady) return;
+    const key = `star:${skill.id}`;
+    setUpdatingMetaKey(key);
+    const nextStarred = skill.catalogMeta?.starred !== true;
+    const result = await updateAgentSkillCatalogMeta({
+      environmentId,
+      input: {
+        target: agentSkillTargetFromSummary(skill),
+        meta: { starred: nextStarred },
+        merge: true,
+      },
+    });
+    setUpdatingMetaKey((prev) => (prev === key ? null : prev));
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) return;
+      toastManager.add({
+        type: "error",
+        title: gt("Failed to update favorite"),
+        description: parseAgentSkillError(squashAtomCommandFailure(result)).message,
+      });
+      return;
+    }
+    refreshList();
+  }
+
+  async function handleSaveCatalogCard() {
+    if (!canWrite || !listReady || !selectedSkill || !cardEditorDraft) return;
+    const key = `card:${selectedSkill.id}`;
+    const resolvedCategory =
+      cardEditorDraft.category === CUSTOM_CATEGORY_VALUE
+        ? cardEditorDraft.customCategory.trim() || "other"
+        : cardEditorDraft.category.trim() || "other";
+    const tags = cardEditorDraft.tagsText
+      .split(/[,，\n]+/)
+      .map((tag) => tag.trim())
+      .filter((tag) => tag.length > 0);
+
+    const nextMeta: AgentSkillCatalogMeta = {
+      ...(cardEditorDraft.title.trim() ? { title: cardEditorDraft.title.trim() } : {}),
+      ...(cardEditorDraft.summary.trim() ? { summary: cardEditorDraft.summary.trim() } : {}),
+      ...(cardEditorDraft.whenToUse.trim() ? { whenToUse: cardEditorDraft.whenToUse.trim() } : {}),
+      category: resolvedCategory,
+      ...(tags.length > 0 ? { tags } : {}),
+      ...(selectedSkill.catalogMeta?.starred ? { starred: true } : {}),
+      ...(cardEditorDraft.sourceUrl.trim() ? { sourceUrl: cardEditorDraft.sourceUrl.trim() } : {}),
+      autoGenerated: false,
+    };
+
+    setUpdatingMetaKey(key);
+    const result = await updateAgentSkillCatalogMeta({
+      environmentId,
+      input: {
+        target: agentSkillTargetFromSummary(selectedSkill),
+        meta: nextMeta,
+        expectedUpdatedAt: cardEditorDraft.baseUpdatedAt,
+      },
+    });
+    setUpdatingMetaKey((prev) => (prev === key ? null : prev));
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) return;
+      toastManager.add({
+        type: "error",
+        title: gt("Failed to save skill card"),
+        description: parseAgentSkillError(squashAtomCommandFailure(result)).message,
+      });
+      return;
+    }
+    setCardEditorDraft(null);
+    toastManager.add({
+      type: "success",
+      title: gt("Skill card saved"),
+      description: resolveSkillHumanTitle({
+        ...selectedSkill,
+        catalogMeta: result.value.catalogMeta ?? undefined,
+      }),
+    });
+    refreshList();
+  }
+
+  async function handleAutoDescribeBatch() {
+    if (!canWrite || autoDescribing || mergedPrimarySkills.length === 0) return;
+    const targets = unorganizedSkills.map(agentSkillTargetFromSummary);
+    if (targets.length === 0) {
+      toastManager.add({
+        type: "info",
+        title: gt("All skills are already organized"),
+        description: gt("Open any skill card to refresh or customize its summary."),
+      });
+      return;
+    }
+    setAutoDescribing(true);
+    const result = await autoDescribeAgentSkills({
+      environmentId,
+      input: {
+        targets,
+        locale,
+        overwriteExisting: false,
+      },
+    });
+    setAutoDescribing(false);
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) return;
+      toastManager.add({
+        type: "error",
+        title: gt("Failed to organize skills"),
+        description: parseAgentSkillError(squashAtomCommandFailure(result)).message,
+      });
+      return;
+    }
+    toastManager.add({
+      type: "success",
+      title: gt("Organized {count} skills", { count: result.value.updated.length }),
+      description: gt("Plain titles, summaries, and categories are ready."),
+    });
+    refreshList();
+  }
+
+  async function handleAutoDescribeSingle(skill: ManagedAgentSkillSummary) {
+    if (!canWrite || autoDescribing) return;
+    setAutoDescribing(true);
+    const result = await autoDescribeAgentSkills({
+      environmentId,
+      input: {
+        targets: [agentSkillTargetFromSummary(skill)],
+        locale,
+        overwriteExisting: true,
+      },
+    });
+    setAutoDescribing(false);
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) return;
+      toastManager.add({
+        type: "error",
+        title: gt("Failed to auto-fill skill card"),
+        description: parseAgentSkillError(squashAtomCommandFailure(result)).message,
+      });
+      return;
+    }
+    const generated = result.value.updated[0]?.catalogMeta;
+    if (generated && cardEditorDraft?.skillId === skill.id) {
+      const cat = generated.category ?? "other";
+      const isBuiltin = (AGENT_SKILL_BUILTIN_CATEGORIES as ReadonlyArray<string>).includes(cat);
+      setCardEditorDraft({
+        skillId: skill.id,
+        baseUpdatedAt: generated.updatedAt ?? null,
+        title: generated.title ?? "",
+        summary: generated.summary ?? "",
+        whenToUse: generated.whenToUse ?? "",
+        category: isBuiltin ? cat : CUSTOM_CATEGORY_VALUE,
+        customCategory: isBuiltin ? "" : cat,
+        tagsText: (generated.tags ?? []).join(", "),
+        sourceUrl: generated.sourceUrl ?? cardEditorDraft.sourceUrl,
+      });
+    }
+    toastManager.add({
+      type: "success",
+      title: gt("Skill card updated"),
+      description: generated?.title ?? skill.displayName,
+    });
+    refreshList();
+  }
+
+  async function handleImportSkill(input: ImportAgentSkillInput): Promise<boolean> {
+    if (!canWrite || importing) return false;
+    setImporting(true);
+    const result = await importAgentSkill({
+      environmentId,
+      input,
+    });
+    setImporting(false);
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) return false;
+      toastManager.add({
+        type: "error",
+        title: gt("Failed to import skill"),
+        description: parseAgentSkillError(squashAtomCommandFailure(result)).message,
+      });
+      return false;
+    }
+    const first = result.value.imported[0];
+    toastManager.add({
+      type: result.value.partialFallback ? "info" : "success",
+      title: result.value.partialFallback
+        ? gt("Skill imported (SKILL.md only)")
+        : gt("Skill imported"),
+      description: result.value.partialFallback
+        ? gt(
+            "{title} was imported from raw SKILL.md because the full GitHub archive could not be downloaded.",
+            {
+              title: result.value.catalogMeta?.title ?? first?.displayName ?? result.value.slug,
+            },
+          )
+        : gt("{title} ({files} files synced to {engines} targets)", {
+            title: result.value.catalogMeta?.title ?? first?.displayName ?? result.value.slug,
+            files: result.value.importedFileCount,
+            engines: result.value.imported.length,
+          }),
+    });
+    refreshList(first?.id ?? null);
+    return true;
+  }
+
+  async function handleSyncGlobalSkill(merged: MergedManagedSkillItem) {
+    if (
+      !canWrite ||
+      merged.primary.scope !== "global" ||
+      merged.missingGlobalLocations.length === 0
+    ) {
+      return;
+    }
+    const sourceLocation = merged.syncedGlobalLocations[0];
+    if (!sourceLocation) return;
+    setSyncingSkillId(merged.primary.id);
+    const result = await syncGlobalAgentSkill({
+      environmentId,
+      input: {
+        skillSlug: merged.primary.slug,
+        sourceLocation,
+        targetLocations: merged.missingGlobalLocations,
+        overwriteExisting: false,
+      },
+    });
+    setSyncingSkillId((prev) => (prev === merged.primary.id ? null : prev));
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) return;
+      toastManager.add({
+        type: "error",
+        title: gt("Failed to sync skill across models"),
+        description: parseAgentSkillError(squashAtomCommandFailure(result)).message,
+      });
+      return;
+    }
+    toastManager.add({
+      type: "success",
+      title: gt("Synced across models"),
+      description: gt("{title} is now available in {count} more engines.", {
+        title: resolveSkillHumanTitle(merged.primary),
+        count: result.value.synced.length,
+      }),
+    });
+    refreshList();
+  }
+
   async function handleSaveSkill() {
     if (
       !selectedSkill ||
@@ -629,6 +1004,17 @@ export function AgentSkillsSettingsPanel({
     const expectedHash = currentDraft?.baseHash ?? loadedSkill.summary.contentHash;
     if (expectedHash === null) return;
 
+    const syncedGlobalLocations =
+      selectedSkill.scope === "global" &&
+      selectedMerged &&
+      selectedMerged.syncedGlobalLocations.length > 1
+        ? selectedMerged.syncedGlobalLocations
+        : undefined;
+    const syncGlobalExpectedHashes =
+      syncedGlobalLocations && selectedMerged
+        ? buildSyncGlobalExpectedHashes(selectedMerged, expectedHash)
+        : undefined;
+
     const requestSeq = saveRequestSeqRef.current + 1;
     saveRequestSeqRef.current = requestSeq;
     latestSaveSeqByKeyRef.current[saveKey] = requestSeq;
@@ -645,6 +1031,8 @@ export function AgentSkillsSettingsPanel({
         content: saveContent,
         expectedHash,
         createIfMissing: false,
+        ...(syncedGlobalLocations ? { syncGlobalLocations: syncedGlobalLocations } : {}),
+        ...(syncGlobalExpectedHashes ? { syncGlobalExpectedHashes } : {}),
       },
     });
     setSavingBySkillKey((previous) => {
@@ -696,7 +1084,7 @@ export function AgentSkillsSettingsPanel({
     toastManager.add({
       type: "success",
       title: gt("Skill saved"),
-      description: result.value.summary.displayName,
+      description: resolveSkillHumanTitle(result.value.summary),
     });
     refreshList();
   }
@@ -707,7 +1095,18 @@ export function AgentSkillsSettingsPanel({
     const deleteKey = `${environmentId}::${deletedSkillId}`;
     const expectedHash = draftsRef.current[deleteKey]?.baseHash ?? loadedSkill.summary.contentHash;
     if (expectedHash === null) return;
-    const deletedDisplayName = selectedSkill.displayName;
+    const deletedDisplayName = resolveSkillHumanTitle(selectedSkill);
+
+    const syncedGlobalLocations =
+      selectedSkill.scope === "global" &&
+      selectedMerged &&
+      selectedMerged.syncedGlobalLocations.length > 1
+        ? selectedMerged.syncedGlobalLocations
+        : undefined;
+    const syncGlobalExpectedHashes =
+      syncedGlobalLocations && selectedMerged
+        ? buildSyncGlobalExpectedHashes(selectedMerged, expectedHash)
+        : undefined;
 
     setDeleting(true);
     const result = await deleteAgentSkill({
@@ -715,6 +1114,8 @@ export function AgentSkillsSettingsPanel({
       input: {
         target: agentSkillTargetFromSummary(selectedSkill),
         expectedHash,
+        ...(syncedGlobalLocations ? { syncGlobalLocations: syncedGlobalLocations } : {}),
+        ...(syncGlobalExpectedHashes ? { syncGlobalExpectedHashes } : {}),
       },
     });
     setDeleting(false);
@@ -757,6 +1158,8 @@ export function AgentSkillsSettingsPanel({
     } else {
       setCreateScope("global");
     }
+    setCreateCategory("__auto__");
+    setCreateSyncAllGlobal(true);
     setCreateAdvancedOpen(false);
     setCreateDialogOpen(true);
   }
@@ -792,6 +1195,16 @@ export function AgentSkillsSettingsPanel({
       description: createDescription,
     });
 
+    const catalogMeta: AgentSkillCatalogMeta | undefined =
+      createCategory !== "__auto__" || createDescription.trim().length > 0
+        ? {
+            title: createName.trim(),
+            ...(createDescription.trim() ? { summary: createDescription.trim() } : {}),
+            ...(createCategory !== "__auto__" ? { category: createCategory } : {}),
+            autoGenerated: false,
+          }
+        : undefined;
+
     setCreating(true);
     const result = await writeAgentSkill({
       environmentId,
@@ -800,6 +1213,10 @@ export function AgentSkillsSettingsPanel({
         content: template,
         expectedHash: null,
         createIfMissing: true,
+        ...(createScope === "global" && createSyncAllGlobal
+          ? { syncGlobalLocations: ALL_GLOBAL_SKILL_LOCATIONS }
+          : {}),
+        ...(catalogMeta ? { catalogMeta } : {}),
       },
     });
     setCreating(false);
@@ -817,6 +1234,7 @@ export function AgentSkillsSettingsPanel({
     setCreateDialogOpen(false);
     setCreateName("");
     setCreateDescription("");
+    setCreateCategory("__auto__");
     setCreateAdvancedOpen(false);
     setInspectorMode("edit");
     toastManager.add({
@@ -839,24 +1257,29 @@ export function AgentSkillsSettingsPanel({
     return gt("Built-in ({count})", { count });
   }
 
+  const wrapContent = (node: React.ReactNode) =>
+    embeddedInHub ? (
+      <>{node}</>
+    ) : (
+      <SettingsPageContainer width="readable">{node}</SettingsPageContainer>
+    );
+
   if (!supportsSkillsPanel) {
-    return (
-      <SettingsPageContainer width="readable">
-        <div
-          data-testid="skills-unsupported-server"
-          className="rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground"
-        >
-          <T>
-            This environment is running an older server that does not support Skills management yet.
-            Update the server to manage global, project, and built-in skills here.
-          </T>
-        </div>
-      </SettingsPageContainer>
+    return wrapContent(
+      <div
+        data-testid="skills-unsupported-server"
+        className="rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground"
+      >
+        <T>
+          This environment is running an older server that does not support Skills management yet.
+          Update the server to manage global, project, and built-in skills here.
+        </T>
+      </div>,
     );
   }
 
-  return (
-    <SettingsPageContainer width="readable">
+  return wrapContent(
+    <>
       <div data-testid="agent-skills-settings-panel" className="space-y-4">
         {/* Header, compact status line & controls */}
         <section className="space-y-3 rounded-xl border border-border bg-card p-4">
@@ -865,13 +1288,13 @@ export function AgentSkillsSettingsPanel({
               <div className="flex items-center gap-2">
                 <BookOpenIcon aria-hidden className="size-4 text-muted-foreground" />
                 <h2 className="text-base font-semibold text-foreground">
-                  <T>Skills</T>
+                  {embeddedInHub ? <T>Skills Hub</T> : <T>Skills</T>}
                 </h2>
               </div>
               <p className="text-xs text-muted-foreground">
                 <T>
-                  Turn skills on or off globally or per project, and click any skill to inspect or
-                  edit its instructions.
+                  Import, categorize, and manage skills across all models and projects. Click any
+                  skill to inspect or edit its card and instructions.
                 </T>
               </p>
             </div>
@@ -888,9 +1311,37 @@ export function AgentSkillsSettingsPanel({
               </Button>
               <Button
                 size="xs"
+                variant="outline"
+                data-testid="skills-auto-describe-button"
+                disabled={
+                  !canWrite || listLoading || autoDescribing || mergedPrimarySkills.length === 0
+                }
+                onClick={() => void handleAutoDescribeBatch()}
+              >
+                <TagIcon aria-hidden className="size-3.5" />
+                {autoDescribing ? (
+                  <T>Organizing…</T>
+                ) : unorganizedSkills.length > 0 ? (
+                  <span>{gt("Auto-organize ({count})", { count: unorganizedSkills.length })}</span>
+                ) : (
+                  <T>Auto-organize</T>
+                )}
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                data-testid="skills-import-button"
+                disabled={!canWrite || !listReady}
+                onClick={() => setImportDialogOpen(true)}
+              >
+                <FolderUpIcon aria-hidden className="size-3.5" />
+                <T>Import skill</T>
+              </Button>
+              <Button
+                size="xs"
                 variant="default"
                 data-testid="skills-new-button"
-                disabled={!canWrite}
+                disabled={!canWrite || !listReady}
                 onClick={handleOpenCreateDialog}
               >
                 <FilePlus2Icon aria-hidden className="size-3.5" />
@@ -938,7 +1389,7 @@ export function AgentSkillsSettingsPanel({
                   data-testid="skills-search-input"
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  placeholder={gt("Search skills by name or description…")}
+                  placeholder={gt("Search skills by title, category, or description…")}
                   aria-label={gt("Search skills")}
                 />
               </InputGroup>
@@ -977,6 +1428,71 @@ export function AgentSkillsSettingsPanel({
               </div>
             ) : null}
           </div>
+
+          {/* Category filter pills */}
+          {categoryFacets.total > 0 ? (
+            <div data-testid="skills-category-bar" className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="skills-category-pill-all"
+                onClick={() => setCategoryFilter("all")}
+                className={cn(
+                  "inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-2xs font-medium transition-colors",
+                  categoryFilter === "all"
+                    ? "border-primary/40 bg-primary/10 text-foreground"
+                    : "border-border/70 bg-background/60 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <T>All</T>
+                <span className="text-3xs opacity-70 tabular-nums">{categoryFacets.total}</span>
+              </button>
+
+              {categoryFacets.starredCount > 0 || categoryFilter === "starred" ? (
+                <button
+                  type="button"
+                  data-testid="skills-category-pill-starred"
+                  onClick={() =>
+                    setCategoryFilter((prev) => (prev === "starred" ? "all" : "starred"))
+                  }
+                  className={cn(
+                    "inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-2xs font-medium transition-colors",
+                    categoryFilter === "starred"
+                      ? "border-warning/50 bg-warning/12 text-foreground"
+                      : "border-border/70 bg-background/60 text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <StarIcon aria-hidden className="size-3 fill-current text-warning" />
+                  <T>Starred</T>
+                  <span className="text-3xs opacity-70 tabular-nums">
+                    {categoryFacets.starredCount}
+                  </span>
+                </button>
+              ) : null}
+
+              {categoryFacets.categories.map((facet) => {
+                const active = categoryFilter === facet.key;
+                return (
+                  <button
+                    key={facet.key}
+                    type="button"
+                    data-testid={`skills-category-pill-${facet.key}`}
+                    onClick={() =>
+                      setCategoryFilter((prev) => (prev === facet.key ? "all" : facet.key))
+                    }
+                    className={cn(
+                      "inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-2xs font-medium transition-colors",
+                      active
+                        ? "border-primary/40 bg-primary/10 text-foreground"
+                        : "border-border/70 bg-background/60 text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <span>{formatCategoryDisplay(facet.key)}</span>
+                    <span className="text-3xs opacity-70 tabular-nums">{facet.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
 
           {/* Project-view bulk global skill actions */}
           {effectiveProjectIdFilter !== null && globalSkills.length > 0 ? (
@@ -1059,7 +1575,7 @@ export function AgentSkillsSettingsPanel({
             </div>
           ) : (
             visibleGroups.map((group) => {
-              const isOpen = hasSearchQuery || !collapsedGroups[group.scope];
+              const isOpen = hasActiveFilter || !collapsedGroups[group.scope];
               return (
                 <section
                   key={group.scope}
@@ -1069,7 +1585,7 @@ export function AgentSkillsSettingsPanel({
                   <Collapsible
                     open={isOpen}
                     onOpenChange={(nextOpen) => {
-                      if (hasSearchQuery) return;
+                      if (hasActiveFilter) return;
                       setCollapsedGroups((previous) => ({
                         ...previous,
                         [group.scope]: !nextOpen,
@@ -1092,7 +1608,10 @@ export function AgentSkillsSettingsPanel({
                     <CollapsiblePanel>
                       <div className="divide-y divide-border/60 border-t border-border/60">
                         {group.skills.map((skill) => {
-                          const isSelected = selectedSkill?.id === skill.id;
+                          const merged = mergedByPrimaryId.get(skill.id);
+                          const isSelected =
+                            selectedSkill?.id === skill.id ||
+                            (selectedMerged !== null && merged?.key === selectedMerged.key);
                           const isActive = isSkillActiveInView(skill, effectiveProjectIdFilter);
                           const isProjectView = effectiveProjectIdFilter !== null;
                           const isGloballyOffInProjectView = isProjectView && !skill.enabled;
@@ -1102,6 +1621,17 @@ export function AgentSkillsSettingsPanel({
                           const toggleKey = isProjectView
                             ? `project:${effectiveProjectIdFilter}:${skill.id}`
                             : `global:${skill.id}`;
+                          const humanTitle = resolveSkillHumanTitle(skill);
+                          const humanSummary = resolveSkillHumanSummary(skill);
+                          const explicitCategory = skill.catalogMeta?.category?.trim() || null;
+                          const isStarred = skill.catalogMeta?.starred === true;
+                          const showSlugSub =
+                            humanTitle.toLowerCase() !== skill.slug.toLowerCase() &&
+                            humanTitle.toLowerCase() !== skill.displayName.toLowerCase();
+                          const companionCount =
+                            merged?.companionFileCount ?? skill.companionFileCount ?? 0;
+                          const isMultiEngineSynced =
+                            merged !== undefined && merged.syncedGlobalLocations.length > 1;
 
                           return (
                             <div
@@ -1110,10 +1640,35 @@ export function AgentSkillsSettingsPanel({
                               data-skill-scope={skill.scope}
                               data-skill-active={isActive ? "true" : "false"}
                               className={cn(
-                                "flex items-center justify-between gap-3 px-4 py-2.5 transition-colors",
+                                "flex items-center justify-between gap-2.5 px-4 py-2.5 transition-colors",
                                 isSelected ? "bg-primary/8" : "hover:bg-muted/30",
                               )}
                             >
+                              <button
+                                type="button"
+                                data-testid={`skill-star-button-${skill.slug}`}
+                                disabled={
+                                  !canWrite || !listReady || updatingMetaKey === `star:${skill.id}`
+                                }
+                                aria-label={
+                                  isStarred
+                                    ? gt("Remove {skill} from starred", { skill: humanTitle })
+                                    : gt("Star {skill}", { skill: humanTitle })
+                                }
+                                onClick={() => void handleToggleStar(skill)}
+                                className={cn(
+                                  "flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-40",
+                                  isStarred
+                                    ? "text-warning"
+                                    : "text-muted-foreground/45 hover:text-muted-foreground",
+                                )}
+                              >
+                                <StarIcon
+                                  aria-hidden
+                                  className={cn("size-3.5", isStarred && "fill-current")}
+                                />
+                              </button>
+
                               <button
                                 type="button"
                                 data-testid={`skill-row-button-${skill.slug}`}
@@ -1127,16 +1682,37 @@ export function AgentSkillsSettingsPanel({
                                   setSelectedSkillId(skill.id);
                                 }}
                               >
-                                <div className="flex items-center gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   <span className="truncate text-sm font-medium text-foreground">
-                                    {skill.displayName}
+                                    {humanTitle}
                                   </span>
+                                  {showSlugSub ? (
+                                    <span className="truncate font-mono text-3xs text-muted-foreground">
+                                      {skill.slug}
+                                    </span>
+                                  ) : null}
+                                  {explicitCategory ? (
+                                    <Badge variant="secondary" size="sm">
+                                      {formatCategoryDisplay(explicitCategory)}
+                                    </Badge>
+                                  ) : null}
                                   {!isProjectView &&
                                   skill.scope === "project" &&
                                   skill.projectTitle ? (
                                     <Badge variant="outline" size="sm">
                                       <FolderIcon aria-hidden />
                                       {skill.projectTitle}
+                                    </Badge>
+                                  ) : null}
+                                  {companionCount > 0 ? (
+                                    <Badge variant="outline" size="sm">
+                                      {gt("+{count} files", { count: companionCount })}
+                                    </Badge>
+                                  ) : null}
+                                  {isMultiEngineSynced ? (
+                                    <Badge variant="outline" size="sm">
+                                      <LayersIcon aria-hidden />
+                                      {`${merged.syncedGlobalLocations.length}/${ALL_GLOBAL_SKILL_LOCATIONS.length}`}
                                     </Badge>
                                   ) : null}
                                   {!isProjectView && skill.disabledProjectIds.length > 0 ? (
@@ -1151,9 +1727,16 @@ export function AgentSkillsSettingsPanel({
                                     </span>
                                   ) : null}
                                 </div>
-                                {skill.description ? (
+                                {humanSummary ? (
                                   <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                                    {skill.description}
+                                    {humanSummary}
+                                  </p>
+                                ) : null}
+                                {skill.catalogMeta?.whenToUse ? (
+                                  <p className="mt-0.5 truncate text-3xs text-muted-foreground/80">
+                                    {gt("When to use: {when}", {
+                                      when: skill.catalogMeta.whenToUse,
+                                    })}
                                   </p>
                                 ) : null}
                               </button>
@@ -1177,7 +1760,7 @@ export function AgentSkillsSettingsPanel({
                                       updatingToggleKey === toggleKey
                                     }
                                     aria-label={gt("Enable {skill} in {project}", {
-                                      skill: skill.displayName,
+                                      skill: humanTitle,
                                       project: activeProject?.projectTitle ?? gt("this project"),
                                     })}
                                     onCheckedChange={(checked) => {
@@ -1195,7 +1778,7 @@ export function AgentSkillsSettingsPanel({
                                     checked={skill.enabled}
                                     disabled={!canWrite || updatingToggleKey === toggleKey}
                                     aria-label={gt("Enable {skill} globally", {
-                                      skill: skill.displayName,
+                                      skill: humanTitle,
                                     })}
                                     onCheckedChange={(checked) =>
                                       void handleToggleGlobalEnabled(skill, Boolean(checked))
@@ -1222,6 +1805,7 @@ export function AgentSkillsSettingsPanel({
         onOpenChange={(open) => {
           if (!open) {
             setSelectedSkillId(null);
+            setCardEditorDraft(null);
           }
         }}
       >
@@ -1229,13 +1813,20 @@ export function AgentSkillsSettingsPanel({
           side="right"
           keepMounted={false}
           data-testid="skill-detail-drawer"
-          className="w-[min(92vw,40rem)] max-w-2xl"
+          className="w-[min(92vw,42rem)] max-w-2xl"
         >
           {selectedSkill ? (
             <>
               <SheetHeader>
                 <div className="flex flex-wrap items-center gap-2 pe-8">
-                  <SheetTitle>{selectedSkill.displayName}</SheetTitle>
+                  <SheetTitle>{resolveSkillHumanTitle(selectedSkill)}</SheetTitle>
+                  {selectedSkill.catalogMeta?.title &&
+                  selectedSkill.catalogMeta.title.toLowerCase() !==
+                    selectedSkill.slug.toLowerCase() ? (
+                    <span className="font-mono text-2xs text-muted-foreground">
+                      {selectedSkill.slug}
+                    </span>
+                  ) : null}
                   {!selectedSkill.writable ? (
                     <Badge variant="outline" size="sm" data-testid="skill-readonly-badge">
                       <LockIcon aria-hidden />
@@ -1256,7 +1847,7 @@ export function AgentSkillsSettingsPanel({
                       checked={selectedSkill.enabled}
                       disabled={!canWrite || updatingToggleKey === `global:${selectedSkill.id}`}
                       aria-label={gt("Enable {skill} globally", {
-                        skill: selectedSkill.displayName,
+                        skill: resolveSkillHumanTitle(selectedSkill),
                       })}
                       onCheckedChange={(checked) =>
                         void handleToggleGlobalEnabled(selectedSkill, Boolean(checked))
@@ -1279,6 +1870,321 @@ export function AgentSkillsSettingsPanel({
                     {selectedSkill.description}
                   </p>
                 ) : null}
+
+                {/* Plain-language skill card & category editor */}
+                <section
+                  data-testid="skill-catalog-card-section"
+                  className="space-y-2.5 rounded-lg border border-border/70 bg-muted/20 p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                      <TagIcon aria-hidden className="size-3.5 text-muted-foreground" />
+                      <span>
+                        <T>Skill card &amp; category</T>
+                      </span>
+                      {selectedSkill.catalogMeta?.category ? (
+                        <Badge variant="secondary" size="sm">
+                          {formatCategoryDisplay(selectedSkill.catalogMeta.category)}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        data-testid="skill-card-auto-fill-button"
+                        disabled={!canWrite || autoDescribing}
+                        onClick={() => void handleAutoDescribeSingle(selectedSkill)}
+                      >
+                        <TagIcon aria-hidden className="size-3" />
+                        <T>Auto-fill</T>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        data-testid="skill-card-edit-toggle"
+                        disabled={!canWrite}
+                        onClick={() => {
+                          if (isEditingCard) {
+                            setCardEditorDraft(null);
+                          } else {
+                            openCardEditor(selectedSkill);
+                          }
+                        }}
+                      >
+                        {isEditingCard ? <T>Cancel</T> : <T>Edit card</T>}
+                      </Button>
+                    </div>
+                  </div>
+
+                  {isEditingCard && cardEditorDraft ? (
+                    <div className="space-y-2.5 pt-1">
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <div className="space-y-1">
+                          <label className="text-3xs text-muted-foreground">
+                            <T>Plain title</T>
+                          </label>
+                          <Input
+                            data-testid="skill-card-title-input"
+                            value={cardEditorDraft.title}
+                            onChange={(event) =>
+                              setCardEditorDraft({
+                                ...cardEditorDraft,
+                                title: event.target.value,
+                              })
+                            }
+                            placeholder={selectedSkill.displayName}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-3xs text-muted-foreground">
+                            <T>Category</T>
+                          </label>
+                          <Select
+                            value={cardEditorDraft.category}
+                            onValueChange={(value) => {
+                              if (value) {
+                                setCardEditorDraft({
+                                  ...cardEditorDraft,
+                                  category: value,
+                                });
+                              }
+                            }}
+                          >
+                            <SelectTrigger size="sm" data-testid="skill-card-category-select">
+                              <SelectValue>
+                                {cardEditorDraft.category === CUSTOM_CATEGORY_VALUE
+                                  ? gt("Custom category")
+                                  : formatCategoryDisplay(cardEditorDraft.category)}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectPopup>
+                              {AGENT_SKILL_BUILTIN_CATEGORIES.map((cat) => (
+                                <SelectItem key={cat} value={cat}>
+                                  {formatCategoryDisplay(cat)}
+                                </SelectItem>
+                              ))}
+                              <SelectItem value={CUSTOM_CATEGORY_VALUE}>
+                                {gt("Custom category")}
+                              </SelectItem>
+                            </SelectPopup>
+                          </Select>
+                        </div>
+                      </div>
+
+                      {cardEditorDraft.category === CUSTOM_CATEGORY_VALUE ? (
+                        <div className="space-y-1">
+                          <label className="text-3xs text-muted-foreground">
+                            <T>Custom category name</T>
+                          </label>
+                          <Input
+                            data-testid="skill-card-custom-category-input"
+                            value={cardEditorDraft.customCategory}
+                            onChange={(event) =>
+                              setCardEditorDraft({
+                                ...cardEditorDraft,
+                                customCategory: event.target.value,
+                              })
+                            }
+                            placeholder={gt("e.g. Marketing")}
+                          />
+                        </div>
+                      ) : null}
+
+                      <div className="space-y-1">
+                        <label className="text-3xs text-muted-foreground">
+                          <T>One-line summary</T>
+                        </label>
+                        <Input
+                          data-testid="skill-card-summary-input"
+                          value={cardEditorDraft.summary}
+                          onChange={(event) =>
+                            setCardEditorDraft({
+                              ...cardEditorDraft,
+                              summary: event.target.value,
+                            })
+                          }
+                          placeholder={gt("Explain in plain language what this skill does")}
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="text-3xs text-muted-foreground">
+                          <T>When to use</T>
+                        </label>
+                        <Input
+                          data-testid="skill-card-when-input"
+                          value={cardEditorDraft.whenToUse}
+                          onChange={(event) =>
+                            setCardEditorDraft({
+                              ...cardEditorDraft,
+                              whenToUse: event.target.value,
+                            })
+                          }
+                          placeholder={gt("e.g. Use when drafting long-form posts or guides")}
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <div className="space-y-1">
+                          <label className="text-3xs text-muted-foreground">
+                            <T>Tags (comma separated)</T>
+                          </label>
+                          <Input
+                            data-testid="skill-card-tags-input"
+                            value={cardEditorDraft.tagsText}
+                            onChange={(event) =>
+                              setCardEditorDraft({
+                                ...cardEditorDraft,
+                                tagsText: event.target.value,
+                              })
+                            }
+                            placeholder={gt("writing, editing")}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-3xs text-muted-foreground">
+                            <T>Source link (optional)</T>
+                          </label>
+                          <Input
+                            data-testid="skill-card-source-input"
+                            value={cardEditorDraft.sourceUrl}
+                            onChange={(event) =>
+                              setCardEditorDraft({
+                                ...cardEditorDraft,
+                                sourceUrl: event.target.value,
+                              })
+                            }
+                            placeholder="https://github.com/..."
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end gap-2 pt-1">
+                        <Button
+                          size="xs"
+                          variant="default"
+                          data-testid="skill-card-save-button"
+                          disabled={updatingMetaKey === `card:${selectedSkill.id}`}
+                          onClick={() => void handleSaveCatalogCard()}
+                        >
+                          <SaveIcon aria-hidden className="size-3" />
+                          <T>Save card</T>
+                        </Button>
+                      </div>
+                    </div>
+                  ) : selectedSkill.catalogMeta ? (
+                    <div className="space-y-1.5 text-2xs">
+                      {selectedSkill.catalogMeta.summary ? (
+                        <p className="text-foreground">{selectedSkill.catalogMeta.summary}</p>
+                      ) : null}
+                      {selectedSkill.catalogMeta.whenToUse ? (
+                        <p className="text-muted-foreground">
+                          <span className="font-medium text-foreground">
+                            <T>When to use:</T>{" "}
+                          </span>
+                          {selectedSkill.catalogMeta.whenToUse}
+                        </p>
+                      ) : null}
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {(selectedSkill.catalogMeta.tags ?? []).map((tag) => (
+                          <Badge key={tag} variant="outline" size="sm">
+                            {tag}
+                          </Badge>
+                        ))}
+                        {selectedSkill.catalogMeta.sourceUrl ? (
+                          <a
+                            href={selectedSkill.catalogMeta.sourceUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-3xs text-primary hover:underline"
+                          >
+                            <ExternalLinkIcon aria-hidden className="size-3" />
+                            <T>Source</T>
+                          </a>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-2xs text-muted-foreground">
+                      <T>
+                        No plain card yet. Click Auto-fill or Edit card to add a readable title,
+                        summary, and category without changing the original file.
+                      </T>
+                    </p>
+                  )}
+                </section>
+
+                {/* Cross-model sync section for global skills */}
+                {selectedSkill.scope === "global" && selectedMerged ? (
+                  <section
+                    data-testid="skill-global-sync-section"
+                    className="space-y-2 rounded-lg border border-border/70 bg-background/60 p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                        <LayersIcon aria-hidden className="size-3.5 text-muted-foreground" />
+                        <span>
+                          <T>Cross-model sync</T>
+                        </span>
+                      </div>
+                      {selectedMerged.missingGlobalLocations.length > 0 ? (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          data-testid="skill-sync-all-button"
+                          disabled={
+                            !canWrite || !listReady || syncingSkillId === selectedMerged.primary.id
+                          }
+                          onClick={() => void handleSyncGlobalSkill(selectedMerged)}
+                        >
+                          {syncingSkillId === selectedMerged.primary.id ? (
+                            <T>Syncing…</T>
+                          ) : (
+                            <T>Sync to all models</T>
+                          )}
+                        </Button>
+                      ) : selectedMerged.divergedGlobalLocations.length > 0 ? (
+                        <Badge variant="warning" size="sm" data-testid="skill-diverged-badge">
+                          <AlertTriangleIcon aria-hidden />
+                          <T>Different versions across models</T>
+                        </Badge>
+                      ) : (
+                        <Badge variant="secondary" size="sm" data-testid="skill-synced-all-badge">
+                          <CheckIcon aria-hidden />
+                          <T>Synced to all models</T>
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {ALL_GLOBAL_SKILL_LOCATIONS.map((loc) => {
+                        const synced = selectedMerged.syncedGlobalLocations.includes(loc);
+                        const diverged = selectedMerged.divergedGlobalLocations.includes(loc);
+                        return (
+                          <Badge
+                            key={loc}
+                            variant={synced ? "success" : diverged ? "warning" : "outline"}
+                            size="sm"
+                          >
+                            {synced ? <CheckIcon aria-hidden /> : null}
+                            {diverged ? <AlertTriangleIcon aria-hidden /> : null}
+                            {agentSkillProviderLabel(loc)}
+                            {diverged ? ` (${gt("different")})` : ""}
+                          </Badge>
+                        );
+                      })}
+                    </div>
+                    {selectedMerged.divergedGlobalLocations.length > 0 ? (
+                      <p className="text-3xs text-muted-foreground">
+                        <T>
+                          Another model has a different skill with the same folder ID. Edits and
+                          deletes here will only apply to matching copies.
+                        </T>
+                      </p>
+                    ) : null}
+                  </section>
+                ) : null}
+
                 {/* Markdown preview & editor */}
                 <section data-testid="skill-detail-card" className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1482,7 +2388,7 @@ export function AgentSkillsSettingsPanel({
                                   updatingToggleKey === toggleKey
                                 }
                                 aria-label={gt("Enable {skill} in {project}", {
-                                  skill: selectedSkill.displayName,
+                                  skill: resolveSkillHumanTitle(selectedSkill),
                                   project: project.projectTitle,
                                 })}
                                 onCheckedChange={(checked) =>
@@ -1523,13 +2429,31 @@ export function AgentSkillsSettingsPanel({
                         <T>Available in</T>
                       </span>
                       <div className="flex flex-wrap items-center gap-1">
-                        {selectedSkill.visibleProviders.map((provider) => (
-                          <Badge key={provider} variant="secondary" size="sm">
-                            {agentSkillProviderLabel(provider)}
-                          </Badge>
-                        ))}
+                        {(selectedMerged?.visibleProviders ?? selectedSkill.visibleProviders).map(
+                          (provider) => (
+                            <Badge key={provider} variant="secondary" size="sm">
+                              {agentSkillProviderLabel(provider)}
+                            </Badge>
+                          ),
+                        )}
                       </div>
                     </div>
+                    {(selectedMerged?.companionFileCount ?? selectedSkill.companionFileCount ?? 0) >
+                    0 ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 tabular-nums">
+                        <span className="text-muted-foreground">
+                          <T>Companion files</T>
+                        </span>
+                        <span className="text-foreground">
+                          {gt("{count} additional files", {
+                            count:
+                              selectedMerged?.companionFileCount ??
+                              selectedSkill.companionFileCount ??
+                              0,
+                          })}
+                        </span>
+                      </div>
+                    ) : null}
                     <div className="flex flex-wrap items-center justify-between gap-2 tabular-nums">
                       <span className="text-muted-foreground">
                         <T>Size</T>
@@ -1558,10 +2482,19 @@ export function AgentSkillsSettingsPanel({
               </DialogTitle>
               <DialogDescription>
                 {selectedSkill ? (
-                  <T>
-                    Remove <Var>{selectedSkill.displayName}</Var> (<Var>{selectedSkill.slug}</Var>)
-                    from disk? This cannot be undone.
-                  </T>
+                  selectedMerged && selectedMerged.syncedGlobalLocations.length > 1 ? (
+                    <T>
+                      Remove <Var>{resolveSkillHumanTitle(selectedSkill)}</Var> (
+                      <Var>{selectedSkill.slug}</Var>) from all{" "}
+                      <Var>{selectedMerged.syncedGlobalLocations.length}</Var> synced model folders?
+                      This cannot be undone.
+                    </T>
+                  ) : (
+                    <T>
+                      Remove <Var>{resolveSkillHumanTitle(selectedSkill)}</Var> (
+                      <Var>{selectedSkill.slug}</Var>) from disk? This cannot be undone.
+                    </T>
+                  )
                 ) : null}
               </DialogDescription>
             </DialogHeader>
@@ -1582,6 +2515,16 @@ export function AgentSkillsSettingsPanel({
           </DialogPopup>
         </Dialog>
       </Sheet>
+
+      {/* Import skill dialog */}
+      <SkillImportDialog
+        open={importDialogOpen}
+        onOpenChange={setImportDialogOpen}
+        projects={projects}
+        defaultProjectId={effectiveProjectIdFilter}
+        submitting={importing}
+        onSubmit={handleImportSkill}
+      />
 
       {/* Create new skill dialog */}
       <Dialog open={createDialogOpen} onOpenChange={setCreateDialogOpen}>
@@ -1629,6 +2572,34 @@ export function AgentSkillsSettingsPanel({
 
               <div className="space-y-1">
                 <label className="font-medium text-foreground">
+                  <T>Category</T>
+                </label>
+                <Select
+                  value={createCategory}
+                  onValueChange={(value) => {
+                    if (value) setCreateCategory(value);
+                  }}
+                >
+                  <SelectTrigger size="sm" data-testid="create-skill-category-select">
+                    <SelectValue>
+                      {createCategory === "__auto__"
+                        ? gt("Auto detect")
+                        : formatCategoryDisplay(createCategory)}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="__auto__">{gt("Auto detect")}</SelectItem>
+                    {AGENT_SKILL_BUILTIN_CATEGORIES.map((cat) => (
+                      <SelectItem key={cat} value={cat}>
+                        {formatCategoryDisplay(cat)}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-medium text-foreground">
                   <T>Where to use it</T>
                 </label>
                 <div className="flex gap-2">
@@ -1651,6 +2622,19 @@ export function AgentSkillsSettingsPanel({
                   </Button>
                 </div>
               </div>
+
+              {createScope === "global" ? (
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/20 px-3 py-2">
+                  <span className="text-2xs text-foreground">
+                    <T>Sync to all models (Antigravity, Codex, Claude)</T>
+                  </span>
+                  <Switch
+                    data-testid="create-skill-sync-all-switch"
+                    checked={createSyncAllGlobal}
+                    onCheckedChange={(checked) => setCreateSyncAllGlobal(Boolean(checked))}
+                  />
+                </label>
+              ) : null}
 
               {createScope === "project" ? (
                 <div className="space-y-1">
@@ -1786,6 +2770,6 @@ export function AgentSkillsSettingsPanel({
           </DialogFooter>
         </DialogPopup>
       </Dialog>
-    </SettingsPageContainer>
+    </>,
   );
 }

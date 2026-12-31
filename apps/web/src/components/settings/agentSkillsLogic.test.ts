@@ -5,14 +5,20 @@ import {
   CATALOG_TOKEN_WARNING_THRESHOLD,
   agentSkillLocationPathPreview,
   buildSkillMarkdownTemplate,
+  collectSkillCategoryFacets,
   computeSkillCatalogStats,
   filterManagedSkills,
   findProjectConflictingGlobalSkillIds,
   groupManagedSkillsForView,
   isSkillActiveInView,
+  isSkillMissingHumanCard,
   isSkillSlugValidForCreate,
+  mergeManagedSkillsForDisplay,
   normalizeSkillSlugInput,
   parseAgentSkillError,
+  resolveSkillCategory,
+  resolveSkillHumanSummary,
+  resolveSkillHumanTitle,
   setProjectGlobalSkillsDisabled,
   toggleGlobalSkillDisabled,
   toggleProjectSkillDisabled,
@@ -407,9 +413,130 @@ describe("agentSkillsLogic", () => {
       code: "conflict",
       message: "Changed on disk",
     });
+    expect(parseAgentSkillError({ code: "invalid_import", message: "Missing SKILL.md" })).toEqual({
+      code: "invalid_import",
+      message: "Missing SKILL.md",
+    });
     expect(parseAgentSkillError(new Error("Boom"))).toEqual({
       code: null,
       message: "Boom",
     });
+  });
+
+  it("deduplicates synced global skills, tracks missing engines, computes category facets, and searches/sorts by human cards", () => {
+    const syncedSkills: ReadonlyArray<ManagedAgentSkillSummary> = [
+      {
+        ...sampleSkills[0]!,
+        id: "global:codex:human-writing",
+        location: "codex",
+        visibleProviders: ["codex"],
+        companionFileCount: 3,
+        catalogMeta: {
+          title: "自然写作助手",
+          summary: "把技术文章改写得更自然流畅。",
+          whenToUse: "写长文或改稿时使用",
+          category: "writing",
+          tags: ["写作", "润色"],
+          starred: true,
+        },
+      },
+      {
+        ...sampleSkills[0]!,
+        id: "global:antigravity:human-writing",
+        location: "antigravity",
+        visibleProviders: ["antigravity"],
+        companionFileCount: 3,
+        catalogMeta: {
+          title: "自然写作助手",
+          summary: "把技术文章改写得更自然流畅。",
+          whenToUse: "写长文或改稿时使用",
+          category: "writing",
+          tags: ["写作", "润色"],
+          starred: true,
+        },
+      },
+      {
+        ...sampleSkills[0]!,
+        id: "global:antigravity:release-helper",
+        slug: "release-helper",
+        name: "release-helper",
+        displayName: "Release Helper",
+        description: "Verify release checklist.",
+        location: "antigravity",
+        visibleProviders: ["antigravity"],
+        catalogMeta: {
+          summary: "发版前核对清单",
+          category: "custom-ops",
+        },
+      },
+      sampleSkills[1]!,
+    ];
+
+    const merged = mergeManagedSkillsForDisplay(syncedSkills);
+    expect(merged).toHaveLength(3);
+    const writingMerged = merged.find((item) => item.primary.slug === "human-writing");
+    expect(writingMerged?.primary.location).toBe("antigravity");
+    expect(writingMerged?.syncedGlobalLocations).toEqual(["antigravity", "codex"]);
+    expect(writingMerged?.missingGlobalLocations).toEqual(["claudeAgent"]);
+    expect(writingMerged?.companionFileCount).toBe(3);
+
+    expect(resolveSkillHumanTitle(writingMerged!.primary)).toBe("自然写作助手");
+    expect(resolveSkillHumanSummary(writingMerged!.primary)).toBe("把技术文章改写得更自然流畅。");
+    expect(resolveSkillCategory(writingMerged!.primary)).toBe("writing");
+    expect(isSkillMissingHumanCard(writingMerged!.primary)).toBe(false);
+    expect(isSkillMissingHumanCard(sampleSkills[1]!)).toBe(true);
+
+    const primaries = merged.map((item) => item.primary);
+    const facets = collectSkillCategoryFacets(primaries);
+    expect(facets.total).toBe(3);
+    expect(facets.starredCount).toBe(1);
+    expect(facets.categories.map((c) => c.key)).toEqual(["writing", "other", "custom-ops"]);
+
+    expect(filterManagedSkills(primaries, { query: "润色" }).map((s) => s.slug)).toEqual([
+      "human-writing",
+    ]);
+    expect(
+      filterManagedSkills(primaries, { query: "", categoryFilter: "starred" }).map((s) => s.slug),
+    ).toEqual(["human-writing"]);
+    expect(
+      filterManagedSkills(primaries, { query: "", categoryFilter: "custom-ops" }).map(
+        (s) => s.slug,
+      ),
+    ).toEqual(["release-helper"]);
+
+    // Starred skill sorts above non-starred active skill in its group.
+    const groups = groupManagedSkillsForView(primaries, null);
+    expect(groups[1]!.skills.map((s) => s.slug)).toEqual(["human-writing", "release-helper"]);
+  });
+
+  it("keeps diverged same-slug global skills separate and marks diverged engines without overwriting", () => {
+    const diverged: ReadonlyArray<ManagedAgentSkillSummary> = [
+      {
+        ...sampleSkills[0]!,
+        id: "global:antigravity:shared-name",
+        slug: "shared-name",
+        location: "antigravity",
+        contentHash: "hash-ag-v1",
+      },
+      {
+        ...sampleSkills[0]!,
+        id: "global:codex:shared-name",
+        slug: "shared-name",
+        location: "codex",
+        visibleProviders: ["codex"],
+        contentHash: "hash-codex-different",
+      },
+    ];
+
+    const merged = mergeManagedSkillsForDisplay(diverged);
+    expect(merged).toHaveLength(2);
+    const agItem = merged.find((item) => item.primary.location === "antigravity");
+    const codexItem = merged.find((item) => item.primary.location === "codex");
+    expect(agItem?.syncedGlobalLocations).toEqual(["antigravity"]);
+    expect(agItem?.divergedGlobalLocations).toEqual(["codex"]);
+    expect(agItem?.missingGlobalLocations).toEqual(["claudeAgent"]);
+    expect(codexItem?.syncedGlobalLocations).toEqual(["codex"]);
+    expect(codexItem?.divergedGlobalLocations).toEqual(["antigravity"]);
+    expect(codexItem?.missingGlobalLocations).toEqual(["claudeAgent"]);
   });
 });

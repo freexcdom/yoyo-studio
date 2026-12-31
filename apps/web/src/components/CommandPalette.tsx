@@ -2081,17 +2081,21 @@ function OpenCommandPaletteDialog(props: {
     searchTerms: [
       "skills",
       "skill",
+      "skills hub",
       "skills library",
+      "import skill",
       "skill.md",
       "context tokens",
       "技能",
+      "技能中心",
       "技能库",
+      "导入技能",
       "上下文",
     ],
-    title: gt("Open Skills library"),
+    title: gt("Open Skills Hub"),
     icon: <BookOpenIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/settings/skills" });
+      await navigate({ to: "/skills" });
     },
   });
 

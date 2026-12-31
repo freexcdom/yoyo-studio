@@ -1,19 +1,265 @@
 import {
+  AGENT_SKILL_BUILTIN_CATEGORIES,
   AGENT_SKILL_MAX_BYTES,
   isValidAgentSkillSlug,
+  type AgentSkillBuiltinCategory,
   type AgentSkillErrorCode,
   type AgentSkillLocation,
   type AgentSkillProvider,
   type AgentSkillScope,
   type AgentSkillTarget,
+  type GlobalAgentSkillLocation,
   type ManagedAgentSkillSummary,
   type ProjectId,
 } from "@t3tools/contracts";
 import { msg } from "gt-react";
 
 export const CATALOG_TOKEN_WARNING_THRESHOLD = 1_500;
+export const ALL_GLOBAL_SKILL_LOCATIONS: ReadonlyArray<GlobalAgentSkillLocation> = [
+  "antigravity",
+  "codex",
+  "claudeAgent",
+];
 
 export type AgentSkillScopeFilter = "all" | AgentSkillScope;
+export type AgentSkillCategoryFilter = "all" | "starred" | string;
+
+export function resolveSkillHumanTitle(skill: ManagedAgentSkillSummary): string {
+  const custom = skill.catalogMeta?.title?.trim();
+  return custom && custom.length > 0 ? custom : skill.displayName;
+}
+
+export function resolveSkillHumanSummary(skill: ManagedAgentSkillSummary): string {
+  const custom = skill.catalogMeta?.summary?.trim();
+  return custom && custom.length > 0 ? custom : skill.description;
+}
+
+export function resolveSkillCategory(skill: ManagedAgentSkillSummary): string {
+  const cat = skill.catalogMeta?.category?.trim();
+  return cat && cat.length > 0 ? cat : "other";
+}
+
+export function isSkillMissingHumanCard(skill: ManagedAgentSkillSummary): boolean {
+  return !skill.catalogMeta?.summary?.trim() || !skill.catalogMeta?.category?.trim();
+}
+
+export function agentSkillCategoryLabel(category: string) {
+  switch (category as AgentSkillBuiltinCategory) {
+    case "writing":
+      return msg("Writing", { $context: "skill category" });
+    case "media":
+      return msg("Video & Design", { $context: "skill category" });
+    case "coding":
+      return msg("Coding & Dev", { $context: "skill category" });
+    case "research":
+      return msg("Research & Browser", { $context: "skill category" });
+    case "productivity":
+      return msg("Workflow & Productivity", { $context: "skill category" });
+    case "ops":
+      return msg("Release & Ops", { $context: "skill category" });
+    case "other":
+      return msg("Other", { $context: "skill category" });
+    default:
+      return null;
+  }
+}
+
+export interface MergedManagedSkillItem {
+  readonly key: string;
+  readonly primary: ManagedAgentSkillSummary;
+  readonly variants: ReadonlyArray<ManagedAgentSkillSummary>;
+  readonly syncedGlobalLocations: ReadonlyArray<GlobalAgentSkillLocation>;
+  readonly divergedGlobalLocations: ReadonlyArray<GlobalAgentSkillLocation>;
+  readonly missingGlobalLocations: ReadonlyArray<GlobalAgentSkillLocation>;
+  readonly visibleProviders: ReadonlyArray<AgentSkillProvider>;
+  readonly companionFileCount: number;
+}
+
+const GLOBAL_LOCATION_PRIORITY: Readonly<Record<GlobalAgentSkillLocation, number>> = {
+  antigravity: 0,
+  codex: 1,
+  claudeAgent: 2,
+};
+
+/**
+ * Collapses truly identical global skills (same folder slug, non-null contentHash, and same
+ * companionFileCount) across Antigravity / Codex / Claude into a single visual item.
+ * Same-slug global skills whose content has diverged remain distinct rows and expose
+ * `divergedGlobalLocations` so saves/deletes never silently overwrite an independent skill.
+ */
+export function mergeManagedSkillsForDisplay(
+  skills: ReadonlyArray<ManagedAgentSkillSummary>,
+): ReadonlyArray<MergedManagedSkillItem> {
+  const globalBySlug = new Map<string, ManagedAgentSkillSummary[]>();
+  const nonGlobalItems: MergedManagedSkillItem[] = [];
+
+  for (const skill of skills) {
+    if (skill.scope === "global") {
+      const slugKey = skill.slug.toLowerCase();
+      const bucket = globalBySlug.get(slugKey);
+      if (bucket) {
+        bucket.push(skill);
+      } else {
+        globalBySlug.set(slugKey, [skill]);
+      }
+    } else {
+      nonGlobalItems.push({
+        key: skill.id,
+        primary: skill,
+        variants: [skill],
+        syncedGlobalLocations: [],
+        divergedGlobalLocations: [],
+        missingGlobalLocations: [],
+        visibleProviders: skill.visibleProviders,
+        companionFileCount: skill.companionFileCount ?? 0,
+      });
+    }
+  }
+
+  const mergedGlobals: MergedManagedSkillItem[] = [];
+  for (const [slugKey, slugVariants] of globalBySlug) {
+    const allSlugLocations = new Set<GlobalAgentSkillLocation>(
+      slugVariants
+        .map((item) => item.location)
+        .filter(
+          (loc): loc is GlobalAgentSkillLocation =>
+            loc === "antigravity" || loc === "codex" || loc === "claudeAgent",
+        ),
+    );
+
+    // Group only variants with identical non-null contentHash and companion file count.
+    const equivalenceGroups = new Map<string, ManagedAgentSkillSummary[]>();
+    for (const variant of slugVariants) {
+      const eqKey =
+        variant.contentHash !== null
+          ? `${variant.contentHash}::${variant.companionFileCount ?? 0}`
+          : `unhashed::${variant.id}`;
+      const group = equivalenceGroups.get(eqKey);
+      if (group) {
+        group.push(variant);
+      } else {
+        equivalenceGroups.set(eqKey, [variant]);
+      }
+    }
+
+    const isMultiGroup = equivalenceGroups.size > 1;
+    let groupIndex = 0;
+    for (const variants of equivalenceGroups.values()) {
+      const sorted = [...variants].sort((a, b) => {
+        const rankA =
+          GLOBAL_LOCATION_PRIORITY[a.location as GlobalAgentSkillLocation] ??
+          Number.MAX_SAFE_INTEGER;
+        const rankB =
+          GLOBAL_LOCATION_PRIORITY[b.location as GlobalAgentSkillLocation] ??
+          Number.MAX_SAFE_INTEGER;
+        return rankA - rankB;
+      });
+      const primary = sorted[0]!;
+      const syncedLocations = sorted
+        .map((item) => item.location)
+        .filter(
+          (loc): loc is GlobalAgentSkillLocation =>
+            loc === "antigravity" || loc === "codex" || loc === "claudeAgent",
+        );
+      const syncedSet = new Set(syncedLocations);
+      const divergedGlobalLocations = ALL_GLOBAL_SKILL_LOCATIONS.filter(
+        (loc) => !syncedSet.has(loc) && allSlugLocations.has(loc),
+      );
+      const missingGlobalLocations = ALL_GLOBAL_SKILL_LOCATIONS.filter(
+        (loc) => !allSlugLocations.has(loc),
+      );
+      const providerSet = new Set<AgentSkillProvider>();
+      let maxCompanion = 0;
+      for (const variant of sorted) {
+        for (const provider of variant.visibleProviders) {
+          providerSet.add(provider);
+        }
+        maxCompanion = Math.max(maxCompanion, variant.companionFileCount ?? 0);
+      }
+      mergedGlobals.push({
+        key: isMultiGroup ? `global-diverged:${slugKey}:${groupIndex}` : `global-merged:${slugKey}`,
+        primary,
+        variants: sorted,
+        syncedGlobalLocations: syncedLocations,
+        divergedGlobalLocations,
+        missingGlobalLocations,
+        visibleProviders: ALL_GLOBAL_SKILL_LOCATIONS.filter((p) => providerSet.has(p)),
+        companionFileCount: maxCompanion,
+      });
+      groupIndex += 1;
+    }
+  }
+
+  return [...nonGlobalItems, ...mergedGlobals];
+}
+
+export function buildSyncGlobalExpectedHashes(
+  merged: MergedManagedSkillItem,
+  primaryExpectedHash: string | null,
+): Partial<Record<GlobalAgentSkillLocation, string | null>> {
+  const map: Partial<Record<GlobalAgentSkillLocation, string | null>> = {};
+  for (const variant of merged.variants) {
+    if (
+      variant.location === "antigravity" ||
+      variant.location === "codex" ||
+      variant.location === "claudeAgent"
+    ) {
+      map[variant.location] =
+        variant.id === merged.primary.id
+          ? primaryExpectedHash
+          : (variant.contentHash ?? primaryExpectedHash);
+    }
+  }
+  return map;
+}
+
+export interface SkillCategoryFacet {
+  readonly key: string;
+  readonly count: number;
+  readonly isBuiltin: boolean;
+}
+
+export function collectSkillCategoryFacets(
+  skills: ReadonlyArray<ManagedAgentSkillSummary>,
+  projectIdFilter: ProjectId | null = null,
+): {
+  readonly total: number;
+  readonly starredCount: number;
+  readonly categories: ReadonlyArray<SkillCategoryFacet>;
+} {
+  const counts = new Map<string, number>();
+  let total = 0;
+  let starredCount = 0;
+  for (const skill of skills) {
+    if (
+      projectIdFilter !== null &&
+      skill.scope === "project" &&
+      skill.projectId !== projectIdFilter
+    ) {
+      continue;
+    }
+    total += 1;
+    if (skill.catalogMeta?.starred === true) starredCount += 1;
+    const cat = resolveSkillCategory(skill);
+    counts.set(cat, (counts.get(cat) ?? 0) + 1);
+  }
+
+  const builtinSet = new Set<string>(AGENT_SKILL_BUILTIN_CATEGORIES);
+  const categories: SkillCategoryFacet[] = [];
+  for (const cat of AGENT_SKILL_BUILTIN_CATEGORIES) {
+    const count = counts.get(cat) ?? 0;
+    if (count > 0) {
+      categories.push({ key: cat, count, isBuiltin: true });
+    }
+  }
+  const customCats = [...counts.keys()]
+    .filter((cat) => !builtinSet.has(cat))
+    .sort((a, b) => a.localeCompare(b));
+  for (const cat of customCats) {
+    categories.push({ key: cat, count: counts.get(cat) ?? 0, isBuiltin: false });
+  }
+  return { total, starredCount, categories };
+}
 
 const utf8Encoder = new TextEncoder();
 
@@ -100,10 +346,12 @@ export function filterManagedSkills(
   options: {
     readonly scopeFilter?: AgentSkillScopeFilter;
     readonly projectIdFilter?: ProjectId | null;
+    readonly categoryFilter?: AgentSkillCategoryFilter;
     readonly query: string;
   },
 ): ReadonlyArray<ManagedAgentSkillSummary> {
   const scopeFilter = options.scopeFilter ?? "all";
+  const categoryFilter = options.categoryFilter ?? "all";
   const q = options.query.trim().toLowerCase();
   return skills.filter((skill) => {
     if (scopeFilter !== "all" && skill.scope !== scopeFilter) {
@@ -116,14 +364,25 @@ export function filterManagedSkills(
         return false;
       }
     }
+    if (categoryFilter === "starred") {
+      if (skill.catalogMeta?.starred !== true) return false;
+    } else if (categoryFilter !== "all") {
+      if (resolveSkillCategory(skill) !== categoryFilter) return false;
+    }
     if (q.length === 0) return true;
+    const meta = skill.catalogMeta;
     return (
       skill.name.toLowerCase().includes(q) ||
       skill.displayName.toLowerCase().includes(q) ||
       skill.slug.toLowerCase().includes(q) ||
       skill.description.toLowerCase().includes(q) ||
       skill.displayPath.toLowerCase().includes(q) ||
-      (skill.projectTitle?.toLowerCase().includes(q) ?? false)
+      (skill.projectTitle?.toLowerCase().includes(q) ?? false) ||
+      (meta?.title?.toLowerCase().includes(q) ?? false) ||
+      (meta?.summary?.toLowerCase().includes(q) ?? false) ||
+      (meta?.whenToUse?.toLowerCase().includes(q) ?? false) ||
+      (meta?.category?.toLowerCase().includes(q) ?? false) ||
+      (meta?.tags?.some((tag) => tag.toLowerCase().includes(q)) ?? false)
     );
   });
 }
@@ -161,11 +420,15 @@ export function groupManagedSkillsForView(
 
   return SKILL_GROUP_ORDER.map((scope) => ({
     scope,
-    skills: buckets[scope].toSorted(
-      (a, b) =>
+    skills: buckets[scope].toSorted((a, b) => {
+      const starDiff =
+        (a.catalogMeta?.starred === true ? 0 : 1) - (b.catalogMeta?.starred === true ? 0 : 1);
+      if (starDiff !== 0) return starDiff;
+      return (
         (isSkillActiveInView(a, projectIdFilter) ? 0 : 1) -
-        (isSkillActiveInView(b, projectIdFilter) ? 0 : 1),
-    ),
+        (isSkillActiveInView(b, projectIdFilter) ? 0 : 1)
+      );
+    }),
   }));
 }
 
@@ -492,6 +755,8 @@ const KNOWN_SKILL_ERROR_CODES = new Set<AgentSkillErrorCode>([
   "conflict",
   "too_large",
   "not_found",
+  "invalid_import",
+  "network_error",
   "io_error",
 ]);
 

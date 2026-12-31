@@ -815,4 +815,689 @@ describe("AgentSkillsService", () => {
         }).pipe(Effect.provide(serviceLayer));
       }).pipe(Effect.provide(testRuntimeLayer)),
   );
+
+  it.effect(
+    "persists non-destructive catalog cards (including read-only builtins), auto-describes skills, imports packages, and syncs across all global engines",
+    () =>
+      Effect.gen(function* () {
+        const fsEffect = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const root = yield* fsEffect.makeTempDirectoryScoped({ prefix: "t3-agent-skills-hub-" });
+        const fakeHome = path.join(root, "home");
+        const projRoot = path.join(root, "proj-main");
+        const builtinRoot = path.join(root, "builtin-ag");
+        const catalogFilePath = path.join(root, "skills-catalog.json");
+
+        writeSkillFile(
+          builtinRoot,
+          "run-workflow",
+          "---\nname: run-workflow\ndescription: Orchestrate multi-step Python workflows.\n---\n# Run Workflow\n",
+        );
+
+        const projId = ProjectId.make("proj-main");
+        const serviceLayer = AgentSkillsService.layerWithOptions({
+          builtinRoots: { antigravity: [builtinRoot], codex: [], claudeAgent: [] },
+          catalogFilePath,
+          fetchImpl: (async () =>
+            new Response(
+              "---\nname: remote-guide\ndescription: Guide imported from GitHub.\n---\n# Remote Guide\n",
+              { status: 200 },
+            )) as typeof fetch,
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              testRuntimeLayer,
+              makeHostProcessLayer({ platform, homeDirectory: fakeHome }),
+              makeProjectStoreLayer([
+                makeProjectRow({
+                  id: "proj-main",
+                  title: "Main Workspace",
+                  workspaceRoot: projRoot,
+                }),
+              ]),
+              makeServerSettingsLayer(DEFAULT_SERVER_SETTINGS),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentSkillsService.AgentSkillsService;
+
+          // 1. Annotate a read-only builtin skill via skills-catalog.json without touching builtin SKILL.md.
+          const updatedBuiltin = yield* svc.updateCatalogMeta({
+            target: { scope: "builtin", location: "antigravity", skillSlug: "run-workflow" },
+            meta: {
+              title: "Workflow Runner",
+              summary: "Run scripted multi-agent pipelines.",
+              category: "productivity",
+              starred: true,
+            },
+          });
+          assert.strictEqual(updatedBuiltin.catalogMeta?.title, "Workflow Runner");
+          assert.strictEqual(updatedBuiltin.catalogMeta?.starred, true);
+          assert.isTrue(NodeFS.existsSync(catalogFilePath));
+
+          // 2. Import pasted skill across all 3 global engines with auto-describe.
+          const pasted = yield* svc.importSkill({
+            source: {
+              kind: "paste",
+              content:
+                "# Editorial Polish\n\nRewrite drafts into natural, clear prose. Use when editing long articles.\n",
+            },
+            scope: "global",
+            globalLocations: ["antigravity", "codex", "claudeAgent"],
+            autoDescribe: true,
+            locale: "en",
+          });
+          assert.strictEqual(pasted.slug, "editorial-polish");
+          assert.strictEqual(pasted.imported.length, 3);
+          assert.strictEqual(pasted.catalogMeta?.category, "writing");
+          assert.isTrue(
+            NodeFS.existsSync(
+              NodePath.join(
+                fakeHome,
+                ".gemini",
+                "config",
+                "skills",
+                "editorial-polish",
+                "SKILL.md",
+              ),
+            ),
+          );
+          assert.isTrue(
+            NodeFS.existsSync(
+              NodePath.join(fakeHome, ".codex", "skills", "editorial-polish", "SKILL.md"),
+            ),
+          );
+          assert.isTrue(
+            NodeFS.existsSync(
+              NodePath.join(fakeHome, ".claude", "skills", "editorial-polish", "SKILL.md"),
+            ),
+          );
+
+          // 3. Re-importing same slug without overwrite fails cleanly with conflict.
+          const conflictErr = yield* Effect.flip(
+            svc.importSkill({
+              source: { kind: "paste", content: "# Duplicate\n\nBody.\n" },
+              skillSlug: "editorial-polish",
+              scope: "global",
+              globalLocations: ["antigravity"],
+              overwriteExisting: false,
+            }),
+          );
+          assert.strictEqual((conflictErr as AgentSkillError).code, "conflict");
+
+          // 4. Import multi-file package with companion scripts into Antigravity only, then syncGlobalSkill to Codex & Claude.
+          const multiFile = yield* svc.importSkill({
+            source: {
+              kind: "files",
+              files: [
+                {
+                  relativePath: "qa-suite/SKILL.md",
+                  contentBase64: Buffer.from(
+                    "---\nname: qa-suite\ndescription: Automated QA suite.\n---\n# QA Suite\n",
+                  ).toString("base64"),
+                },
+                {
+                  relativePath: "qa-suite/scripts/run.mjs",
+                  contentBase64: Buffer.from("console.log('qa');\n").toString("base64"),
+                },
+              ],
+            },
+            scope: "global",
+            globalLocations: ["antigravity"],
+            autoDescribe: false,
+          });
+          assert.strictEqual(multiFile.importedFileCount, 2);
+          assert.strictEqual(multiFile.imported[0]?.companionFileCount, 1);
+
+          const synced = yield* svc.syncGlobalSkill({
+            skillSlug: "qa-suite",
+            sourceLocation: "antigravity",
+            targetLocations: ["codex", "claudeAgent"],
+          });
+          assert.strictEqual(synced.synced.length, 2);
+          assert.strictEqual(synced.skippedLocations.length, 0);
+          assert.isTrue(
+            NodeFS.existsSync(
+              NodePath.join(fakeHome, ".codex", "skills", "qa-suite", "scripts", "run.mjs"),
+            ),
+          );
+          assert.isTrue(
+            NodeFS.existsSync(
+              NodePath.join(fakeHome, ".claude", "skills", "qa-suite", "scripts", "run.mjs"),
+            ),
+          );
+
+          // Second sync without overwrite skips both existing targets.
+          const syncedAgain = yield* svc.syncGlobalSkill({
+            skillSlug: "qa-suite",
+            sourceLocation: "antigravity",
+            targetLocations: ["codex", "claudeAgent"],
+            overwriteExisting: false,
+          });
+          assert.strictEqual(syncedAgain.synced.length, 0);
+          assert.deepStrictEqual(syncedAgain.skippedLocations, ["codex", "claudeAgent"]);
+
+          // 5. Auto-describe skips already-described skills and fills unorganized ones.
+          const described = yield* svc.autoDescribeSkills({
+            targets: [
+              { scope: "builtin", location: "antigravity", skillSlug: "run-workflow" },
+              { scope: "global", location: "antigravity", skillSlug: "qa-suite" },
+            ],
+            locale: "en",
+            overwriteExisting: false,
+          });
+          assert.strictEqual(described.updated.length, 1);
+          assert.strictEqual(described.skippedCount, 1);
+          assert.strictEqual(described.updated[0]?.catalogKey, "global:qa-suite");
+
+          // 6. GitHub raw URL import stores sourceUrl on catalog meta and saves into project scope.
+          const githubImported = yield* svc.importSkill({
+            source: {
+              kind: "github",
+              url: "https://raw.githubusercontent.com/acme/skills/main/remote-guide/SKILL.md",
+            },
+            scope: "project",
+            projectId: projId,
+            projectLocation: "agents",
+            autoDescribe: true,
+          });
+          assert.strictEqual(githubImported.slug, "remote-guide");
+          assert.strictEqual(
+            githubImported.catalogMeta?.sourceUrl,
+            "https://raw.githubusercontent.com/acme/skills/main/remote-guide/SKILL.md",
+          );
+
+          // 7. Synced delete removes all synced global copies and prunes orphaned catalog metadata.
+          const qaRead = yield* svc.readSkill({
+            target: { scope: "global", location: "antigravity", skillSlug: "qa-suite" },
+          });
+          const deleted = yield* svc.deleteSkill({
+            target: { scope: "global", location: "antigravity", skillSlug: "qa-suite" },
+            expectedHash: qaRead.summary.contentHash!,
+            syncGlobalLocations: ["antigravity", "codex", "claudeAgent"],
+          });
+          assert.strictEqual(deleted.deleted, true);
+          assert.strictEqual(deleted.deletedLocations?.length, 3);
+          assert.isFalse(
+            NodeFS.existsSync(NodePath.join(fakeHome, ".codex", "skills", "qa-suite")),
+          );
+          const persistedCatalog = JSON.parse(NodeFS.readFileSync(catalogFilePath, "utf8")) as {
+            entries: Record<string, unknown>;
+          };
+          assert.isUndefined(persistedCatalog.entries["global:qa-suite"]);
+          assert.isDefined(persistedCatalog.entries["global:run-workflow"]);
+        }).pipe(Effect.provide(serviceLayer));
+      }).pipe(Effect.provide(testRuntimeLayer)),
+  );
+
+  it.effect(
+    "enforces per-target hash checks on synced write/delete, rejects intermediate project symlink escapes, and rolls back failed multi-engine imports/writes/deletes",
+    () =>
+      Effect.gen(function* () {
+        const fsEffect = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const root = yield* fsEffect.makeTempDirectoryScoped({ prefix: "t3-agent-skills-r1-" });
+        const fakeHome = path.join(root, "home");
+        const projRoot = path.join(root, "proj-boundary");
+        const outsideRoot = path.join(root, "outside-target");
+        const catalogFilePath = path.join(root, "skills-catalog.json");
+
+        NodeFS.mkdirSync(fakeHome, { recursive: true });
+        NodeFS.mkdirSync(projRoot, { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(outsideRoot, "skills", "outside-skill"), {
+          recursive: true,
+        });
+        NodeFS.writeFileSync(
+          NodePath.join(outsideRoot, "skills", "outside-skill", "SKILL.md"),
+          "---\nname: outside-skill\n---\n# Outside Secret\n",
+          "utf8",
+        );
+        // P1 #2: Project `.agents` is a symlink/junction pointing outside workspaceRoot where `skills/` already exists.
+        NodeFS.symlinkSync(
+          outsideRoot,
+          NodePath.join(projRoot, ".agents"),
+          platform === "win32" ? "junction" : "dir",
+        );
+
+        let failRenameSubstring: string | null = null;
+        const serviceLayer = AgentSkillsService.layerWithOptions({
+          builtinRoots: { antigravity: [], codex: [], claudeAgent: [] },
+          catalogFilePath,
+          renameSync: (oldPath, newPath) => {
+            if (
+              failRenameSubstring &&
+              oldPath.includes(".t3-skill-import-") &&
+              newPath.includes(failRenameSubstring)
+            ) {
+              const err = Object.assign(new Error("Simulated EACCES"), { code: "EACCES" });
+              throw err;
+            }
+            NodeFS.renameSync(oldPath, newPath);
+          },
+          fetchImpl: (async (url: string | URL | Request) => {
+            if (String(url).includes("codeload.github.com")) {
+              return new Response(null, { status: 503 });
+            }
+            return new Response("---\nname: companion-skill\n---\n# Fallback Only\n", {
+              status: 200,
+            });
+          }) as typeof fetch,
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              testRuntimeLayer,
+              makeHostProcessLayer({ platform, homeDirectory: fakeHome }),
+              makeProjectStoreLayer([
+                makeProjectRow({ id: "proj-boundary", title: "Boundary", workspaceRoot: projRoot }),
+                makeProjectRow({
+                  id: "proj-arch",
+                  title: "Archived",
+                  workspaceRoot: path.join(root, "proj-arch"),
+                  archivedAt: "2026-12-01T00:00:00.000Z",
+                }),
+              ]),
+              makeServerSettingsLayer(DEFAULT_SERVER_SETTINGS),
+            ),
+          ),
+        );
+
+        // Create archived project skill & normal project `.claude` skill for P2 #1 & P2 #7 tests
+        const archProjRoot = path.join(root, "proj-arch");
+        writeSkillFile(
+          path.join(archProjRoot, ".agents", "skills"),
+          "arch-skill",
+          "---\nname: arch-skill\n---\n# Archived\n",
+        );
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentSkillsService.AgentSkillsService;
+
+          // P1 #2: Intermediate `.agents` symlink escape blocked for list, read, write, import, delete.
+          const listed = yield* svc.listSkills({});
+          assert.isFalse(listed.skills.some((s) => s.slug === "outside-skill"));
+
+          const readEscapeErr = yield* Effect.flip(
+            svc.readSkill({
+              target: {
+                scope: "project",
+                projectId: ProjectId.make("proj-boundary"),
+                location: "agents",
+                skillSlug: "outside-skill",
+              },
+            }),
+          );
+          assert.strictEqual((readEscapeErr as AgentSkillError).code, "path_escape");
+
+          const importEscapeErr = yield* Effect.flip(
+            svc.importSkill({
+              source: { kind: "paste", content: "# Evil\n\nEscape.\n" },
+              skillSlug: "outside-skill",
+              scope: "project",
+              projectId: ProjectId.make("proj-boundary"),
+              projectLocation: "agents",
+              overwriteExisting: true,
+            }),
+          );
+          assert.strictEqual((importEscapeErr as AgentSkillError).code, "path_escape");
+          assert.include(
+            NodeFS.readFileSync(
+              NodePath.join(outsideRoot, "skills", "outside-skill", "SKILL.md"),
+              "utf8",
+            ),
+            "Outside Secret",
+          );
+
+          // P1 #1: Diverged same-slug global skills must NOT be overwritten on synced write or deleted on synced delete.
+          writeSkillFile(
+            path.join(fakeHome, ".gemini", "config", "skills"),
+            "same-slug",
+            "---\nname: same-slug\n---\n# AG Original\n",
+          );
+          writeSkillFile(
+            path.join(fakeHome, ".codex", "skills"),
+            "same-slug",
+            "---\nname: same-slug\n---\n# Codex Independent\n",
+          );
+          const agRead = yield* svc.readSkill({
+            target: { scope: "global", location: "antigravity", skillSlug: "same-slug" },
+          });
+
+          const divergedWriteErr = yield* Effect.flip(
+            svc.writeSkill({
+              target: { scope: "global", location: "antigravity", skillSlug: "same-slug" },
+              content: "---\nname: same-slug\n---\n# Overwrite Attempt\n",
+              expectedHash: agRead.summary.contentHash,
+              syncGlobalLocations: ["antigravity", "codex"],
+            }),
+          );
+          assert.strictEqual((divergedWriteErr as AgentSkillError).code, "conflict");
+          assert.include(
+            NodeFS.readFileSync(
+              NodePath.join(fakeHome, ".gemini", "config", "skills", "same-slug", "SKILL.md"),
+              "utf8",
+            ),
+            "AG Original",
+          );
+          assert.include(
+            NodeFS.readFileSync(
+              NodePath.join(fakeHome, ".codex", "skills", "same-slug", "SKILL.md"),
+              "utf8",
+            ),
+            "Codex Independent",
+          );
+
+          const divergedDeleteErr = yield* Effect.flip(
+            svc.deleteSkill({
+              target: { scope: "global", location: "antigravity", skillSlug: "same-slug" },
+              expectedHash: agRead.summary.contentHash!,
+              syncGlobalLocations: ["antigravity", "codex"],
+            }),
+          );
+          assert.strictEqual((divergedDeleteErr as AgentSkillError).code, "conflict");
+          // Even when both expectedHash & syncGlobalExpectedHashes are omitted, diverged siblings must still reject!
+          const omittedHashWriteErr = yield* Effect.flip(
+            svc.writeSkill({
+              target: { scope: "global", location: "antigravity", skillSlug: "same-slug" },
+              content: "---\nname: same-slug\n---\n# Omitted Hash Overwrite\n",
+              syncGlobalLocations: ["antigravity", "codex"],
+            }),
+          );
+          assert.strictEqual((omittedHashWriteErr as AgentSkillError).code, "conflict");
+          const omittedHashDeleteErr = yield* Effect.flip(
+            svc.deleteSkill({
+              target: { scope: "global", location: "antigravity", skillSlug: "same-slug" },
+              syncGlobalLocations: ["antigravity", "codex"],
+            }),
+          );
+          assert.strictEqual((omittedHashDeleteErr as AgentSkillError).code, "conflict");
+          assert.isTrue(
+            NodeFS.existsSync(
+              NodePath.join(fakeHome, ".gemini", "config", "skills", "same-slug", "SKILL.md"),
+            ),
+          );
+          assert.isTrue(
+            NodeFS.existsSync(NodePath.join(fakeHome, ".codex", "skills", "same-slug", "SKILL.md")),
+          );
+
+          // P1 #3: Multi-engine overwrite import rolls back ALL prior engines when the final engine throws EACCES.
+          yield* svc.importSkill({
+            source: { kind: "paste", content: "---\nname: tri-sync\n---\n# Version 1\n" },
+            scope: "global",
+            globalLocations: ["antigravity", "codex", "claudeAgent"],
+            autoDescribe: false,
+          });
+          failRenameSubstring = NodePath.join(".codex", "skills", "tri-sync");
+          const rollbackErr = yield* Effect.flip(
+            svc.importSkill({
+              source: { kind: "paste", content: "---\nname: tri-sync\n---\n# Version 2\n" },
+              scope: "global",
+              globalLocations: ["antigravity", "codex", "claudeAgent"],
+              overwriteExisting: true,
+              autoDescribe: false,
+            }),
+          );
+          failRenameSubstring = null;
+          assert.strictEqual((rollbackErr as AgentSkillError).code, "io_error");
+          for (const filePath of [
+            NodePath.join(fakeHome, ".gemini", "config", "skills", "tri-sync", "SKILL.md"),
+            NodePath.join(fakeHome, ".claude", "skills", "tri-sync", "SKILL.md"),
+            NodePath.join(fakeHome, ".codex", "skills", "tri-sync", "SKILL.md"),
+          ]) {
+            assert.include(NodeFS.readFileSync(filePath, "utf8"), "Version 1");
+          }
+
+          // P2 #1: Archived project rejects updateCatalogMeta and is skipped by autoDescribeSkills.
+          const archMetaErr = yield* Effect.flip(
+            svc.updateCatalogMeta({
+              target: {
+                scope: "project",
+                projectId: ProjectId.make("proj-arch"),
+                location: "agents",
+                skillSlug: "arch-skill",
+              },
+              meta: { title: "Should Fail" },
+            }),
+          );
+          assert.strictEqual((archMetaErr as AgentSkillError).code, "read_only");
+
+          const archAuto = yield* svc.autoDescribeSkills({
+            targets: [
+              {
+                scope: "project",
+                projectId: ProjectId.make("proj-arch"),
+                location: "agents",
+                skillSlug: "arch-skill",
+              },
+            ],
+            overwriteExisting: true,
+          });
+          assert.strictEqual(archAuto.updated.length, 0);
+          assert.strictEqual(archAuto.skippedCount, 1);
+
+          // P2 #2: syncGlobalSkill rejects oversized SKILL.md BEFORE creating destination folder.
+          writeSkillFile(
+            path.join(fakeHome, ".gemini", "config", "skills"),
+            "huge-skill",
+            `---\nname: huge-skill\n---\n${"x".repeat(AGENT_SKILL_MAX_BYTES + 100)}`,
+          );
+          const hugeSyncErr = yield* Effect.flip(
+            svc.syncGlobalSkill({
+              skillSlug: "huge-skill",
+              sourceLocation: "antigravity",
+              targetLocations: ["codex"],
+            }),
+          );
+          assert.strictEqual((hugeSyncErr as AgentSkillError).code, "too_large");
+          assert.isFalse(
+            NodeFS.existsSync(NodePath.join(fakeHome, ".codex", "skills", "huge-skill")),
+          );
+
+          // P2 #4: GitHub raw fallback refuses to overwrite an existing skill with companion files.
+          yield* svc.importSkill({
+            source: {
+              kind: "files",
+              files: [
+                {
+                  relativePath: "companion-skill/SKILL.md",
+                  contentBase64: Buffer.from("---\nname: companion-skill\n---\n# V1\n").toString(
+                    "base64",
+                  ),
+                },
+                {
+                  relativePath: "companion-skill/scripts/tool.mjs",
+                  contentBase64: Buffer.from("export const keep = true;\n").toString("base64"),
+                },
+              ],
+            },
+            scope: "global",
+            globalLocations: ["antigravity"],
+            autoDescribe: false,
+          });
+          const partialOverwriteErr = yield* Effect.flip(
+            svc.importSkill({
+              source: {
+                kind: "github",
+                url: "https://github.com/acme/skills/blob/main/skills/companion-skill/SKILL.md",
+              },
+              scope: "global",
+              globalLocations: ["antigravity"],
+              overwriteExisting: true,
+            }),
+          );
+          assert.strictEqual((partialOverwriteErr as AgentSkillError).code, "network_error");
+          assert.isTrue(
+            NodeFS.existsSync(
+              NodePath.join(
+                fakeHome,
+                ".gemini",
+                "config",
+                "skills",
+                "companion-skill",
+                "scripts",
+                "tool.mjs",
+              ),
+            ),
+          );
+
+          // P2 #6: Non-destructive autoDescribe preserves manual title/category/tags; field-level merge preserves saved fields.
+          const manualCard = yield* svc.updateCatalogMeta({
+            target: { scope: "global", location: "antigravity", skillSlug: "tri-sync" },
+            meta: {
+              title: "My Custom Name",
+              category: "ops",
+              tags: ["deploy"],
+            },
+          });
+          const filled = yield* svc.autoDescribeSkills({
+            targets: [{ scope: "global", location: "antigravity", skillSlug: "tri-sync" }],
+            overwriteExisting: false,
+          });
+          assert.strictEqual(filled.updated[0]?.catalogMeta.title, "My Custom Name");
+          assert.strictEqual(filled.updated[0]?.catalogMeta.category, "ops");
+          assert.deepStrictEqual(filled.updated[0]?.catalogMeta.tags, ["deploy"]);
+          assert.isDefined(filled.updated[0]?.catalogMeta.summary);
+          assert.strictEqual(filled.updated[0]?.catalogMeta.autoGenerated, false);
+
+          const mergedStar = yield* svc.updateCatalogMeta({
+            target: { scope: "global", location: "antigravity", skillSlug: "tri-sync" },
+            meta: { starred: true },
+            merge: true,
+          });
+          assert.strictEqual(mergedStar.catalogMeta?.title, "My Custom Name");
+          assert.strictEqual(mergedStar.catalogMeta?.starred, true);
+
+          // Stale expectedUpdatedAt is rejected with conflict.
+          const staleCardErr = yield* Effect.flip(
+            svc.updateCatalogMeta({
+              target: { scope: "global", location: "antigravity", skillSlug: "tri-sync" },
+              meta: { title: "Stale Overwrite" },
+              expectedUpdatedAt: manualCard.catalogMeta?.updatedAt ?? null,
+            }),
+          );
+          assert.strictEqual((staleCardErr as AgentSkillError).code, "conflict");
+
+          // P2 #5: One malformed entry preserves sibling cards; corrupted JSON refuses overwrite.
+          const rawCatalog = JSON.parse(NodeFS.readFileSync(catalogFilePath, "utf8")) as {
+            version: number;
+            entries: Record<string, unknown>;
+          };
+          rawCatalog.entries["global:bad-entry"] = { title: "Broken", tags: "not-an-array" };
+          NodeFS.writeFileSync(catalogFilePath, JSON.stringify(rawCatalog), "utf8");
+          const listedAfterBadEntry = yield* svc.listSkills({});
+          const triSkill = listedAfterBadEntry.skills.find((s) => s.slug === "tri-sync");
+          assert.strictEqual(triSkill?.catalogMeta?.title, "My Custom Name");
+
+          const corruptJson = "{ broken json";
+          NodeFS.writeFileSync(catalogFilePath, corruptJson, "utf8");
+          const corruptWriteErr = yield* Effect.flip(
+            svc.updateCatalogMeta({
+              target: { scope: "global", location: "antigravity", skillSlug: "tri-sync" },
+              meta: { starred: false },
+              merge: true,
+            }),
+          );
+          assert.strictEqual((corruptWriteErr as AgentSkillError).code, "io_error");
+          assert.strictEqual(NodeFS.readFileSync(catalogFilePath, "utf8"), corruptJson);
+
+          // P2 #7: Deleting one project location preserves the shared catalog card while another location exists.
+          const healthyCatalogFile = path.join(root, "skills-catalog-p27.json");
+          const dualProjRoot = path.join(root, "proj-dual");
+          writeSkillFile(
+            path.join(dualProjRoot, ".agents", "skills"),
+            "shared-proj",
+            "---\nname: shared-proj\n---\n# Agents Copy\n",
+          );
+          writeSkillFile(
+            path.join(dualProjRoot, ".claude", "skills"),
+            "shared-proj",
+            "---\nname: shared-proj\n---\n# Claude Copy\n",
+          );
+          const dualLayer = AgentSkillsService.layerWithOptions({
+            builtinRoots: { antigravity: [], codex: [], claudeAgent: [] },
+            catalogFilePath: healthyCatalogFile,
+          }).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                testRuntimeLayer,
+                makeHostProcessLayer({ platform, homeDirectory: fakeHome }),
+                makeProjectStoreLayer([
+                  makeProjectRow({ id: "proj-dual", title: "Dual", workspaceRoot: dualProjRoot }),
+                ]),
+                makeServerSettingsLayer(DEFAULT_SERVER_SETTINGS),
+              ),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const dualSvc = yield* AgentSkillsService.AgentSkillsService;
+            const dualProjId = ProjectId.make("proj-dual");
+            yield* dualSvc.updateCatalogMeta({
+              target: {
+                scope: "project",
+                projectId: dualProjId,
+                location: "agents",
+                skillSlug: "shared-proj",
+              },
+              meta: { title: "Shared Project Card", category: "coding" },
+            });
+            yield* dualSvc.deleteSkill({
+              target: {
+                scope: "project",
+                projectId: dualProjId,
+                location: "agents",
+                skillSlug: "shared-proj",
+              },
+            });
+            const claudeRead = yield* dualSvc.readSkill({
+              target: {
+                scope: "project",
+                projectId: dualProjId,
+                location: "claudeAgent",
+                skillSlug: "shared-proj",
+              },
+            });
+            assert.strictEqual(claudeRead.summary.catalogMeta?.title, "Shared Project Card");
+
+            // P2 #6: Importing a same-slug skill into a new engine with overwriteExisting:false preserves existing manual card.
+            yield* dualSvc.importSkill({
+              source: { kind: "paste", content: "---\nname: keep-card\n---\n# Initial\n" },
+              scope: "global",
+              globalLocations: ["antigravity"],
+              autoDescribe: false,
+            });
+            yield* dualSvc.updateCatalogMeta({
+              target: { scope: "global", location: "antigravity", skillSlug: "keep-card" },
+              meta: {
+                title: "Handcrafted Title",
+                summary: "Handcrafted summary.",
+                whenToUse: "When doing custom reviews.",
+                category: "ops",
+                tags: ["manual"],
+              },
+            });
+            const importedSecondEngine = yield* dualSvc.importSkill({
+              source: {
+                kind: "paste",
+                content: "---\nname: keep-card\ndescription: Auto generated noise.\n---\n# Noise\n",
+              },
+              scope: "global",
+              globalLocations: ["codex"],
+              overwriteExisting: false,
+              autoDescribe: true,
+            });
+            assert.strictEqual(importedSecondEngine.catalogMeta?.title, "Handcrafted Title");
+            assert.strictEqual(importedSecondEngine.catalogMeta?.summary, "Handcrafted summary.");
+            assert.strictEqual(
+              importedSecondEngine.catalogMeta?.whenToUse,
+              "When doing custom reviews.",
+            );
+            assert.strictEqual(importedSecondEngine.catalogMeta?.category, "ops");
+            assert.deepStrictEqual(importedSecondEngine.catalogMeta?.tags, ["manual"]);
+          }).pipe(Effect.provide(dualLayer));
+        }).pipe(Effect.provide(serviceLayer));
+      }).pipe(Effect.provide(testRuntimeLayer)),
+  );
 });

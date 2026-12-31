@@ -1,7 +1,13 @@
 import type { ContextMenuSource, ScopedThreadRef } from "@t3tools/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
-import { ChartNoAxesColumnIcon, MessagesSquareIcon, PlusIcon, SettingsIcon } from "lucide-react";
+import {
+  BookOpenIcon,
+  ChartNoAxesColumnIcon,
+  MessagesSquareIcon,
+  PlusIcon,
+  SettingsIcon,
+} from "lucide-react";
 import { memo, type ReactNode, type RefObject } from "react";
 
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
@@ -180,6 +186,7 @@ export const SidebarProjectRail = memo(function SidebarProjectRail({
     }),
   });
   const isRoomsPage = locationInfo.pathname.startsWith("/rooms");
+  const isSkillsPage = locationInfo.pathname === "/skills";
   const isSettingsPage = locationInfo.pathname.startsWith("/settings");
   const isUsagePage = locationInfo.pathname.startsWith("/usage");
   const isPullRequestsPage = locationInfo.pathname.startsWith("/pull-requests");
@@ -356,6 +363,16 @@ export const SidebarProjectRail = memo(function SidebarProjectRail({
           }
         >
           <MessagesSquareIcon className="size-4" />
+        </RailIconButton>
+
+        <RailIconButton
+          testId="project-rail-skills"
+          label={gt("Skills")}
+          active={isSkillsPage}
+          onClick={() => void navigate({ to: "/skills" })}
+          tooltip={gt("Skills")}
+        >
+          <BookOpenIcon className="size-4" />
         </RailIconButton>
 
         {pullRequestsSupported && !hiddenEntries.includes("pullRequests") ? (
