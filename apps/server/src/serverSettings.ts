@@ -600,6 +600,11 @@ export class ServerSettingsService extends Context.Service<
       },
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /** Atomically computes and persists a settings patch from the latest snapshot under the write lock. */
+    readonly updateSettingsFromLatest?: (
+      computePatch: (current: ServerSettings) => ServerSettingsPatch,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
     /** Atomically clears codexBoostMode under the write lock only if it is still expired. */
     readonly disableExpiredCodexBoost: (
       nowMs?: number,
@@ -782,6 +787,10 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       updateTestSettings(
         (currentSettings) => Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
         options,
+      ),
+    updateSettingsFromLatest: (computePatch) =>
+      updateTestSettings((currentSettings) =>
+        Effect.succeed(applyServerSettingsPatch(currentSettings, computePatch(currentSettings))),
       ),
     disableExpiredCodexBoost: (nowMs) =>
       updateTestSettings((currentSettings) =>
@@ -2008,8 +2017,11 @@ const make = Effect.gen(function* () {
   };
 
   const updateAndPersistSettings = (
-    patch: ServerSettingsPatch,
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
+    patchOrCompute: ServerSettingsPatch | ((current: ServerSettings) => ServerSettingsPatch),
+    update: (
+      current: ServerSettings,
+      patch: ServerSettingsPatch,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>,
     options?: {
       readonly skipWhenUnchanged?: boolean;
       readonly beforeCommit?:
@@ -2027,13 +2039,15 @@ const make = Effect.gen(function* () {
             cause: parseFailure.value,
           });
         }
+        const patch =
+          typeof patchOrCompute === "function" ? patchOrCompute(current) : patchOrCompute;
         // An older client echoes a reference as the redacted marker; restore it before vetting so
         // a removed provider's reference is cleared below rather than restored by persistence.
         const updated = restoreRedactedMcpServerUrls(
           current,
           withoutRedirectedSimlockTokens(
             current,
-            withEchoedSecretReferences(current, yield* update(current)),
+            withEchoedSecretReferences(current, yield* update(current, patch)),
           ),
         );
         if (options?.skipWhenUnchanged && Equal.equals(current, updated)) {
@@ -2373,11 +2387,17 @@ const make = Effect.gen(function* () {
     updateSettings: (patch, options) =>
       updateAndPersistSettings(
         patch,
-        (current) =>
-          ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
-            Effect.as(applyServerSettingsPatch(current, patch)),
+        (current, resolvedPatch) =>
+          ensureSecretProviderWritesAllowed(resolvedPatch, settingsPath).pipe(
+            Effect.as(applyServerSettingsPatch(current, resolvedPatch)),
           ),
         options,
+      ),
+    updateSettingsFromLatest: (computePatch) =>
+      updateAndPersistSettings(computePatch, (current, resolvedPatch) =>
+        ensureSecretProviderWritesAllowed(resolvedPatch, settingsPath).pipe(
+          Effect.as(applyServerSettingsPatch(current, resolvedPatch)),
+        ),
       ),
     disableExpiredCodexBoost: (nowMs) => disableExpiredCodexBoostLocked(nowMs),
     updateProviderInstance: (mutation, patch = {}) =>

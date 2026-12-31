@@ -13,10 +13,12 @@ import {
   createProviderWorkspaceSnapshotRefreshAtomFamily,
   getProviderSkillsForSlashMenu,
   hasCompleteProviderWorkspaceSnapshot,
+  isInvocableSkillToken,
   isProviderWorkspaceSnapshotScanning,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
   resolveProvidersForCwd,
+  resolveSkillInvokeToken,
 } from "./providerSkills.ts";
 
 const provider = {
@@ -359,6 +361,96 @@ describe("workspace provider snapshots", () => {
     expect(getProviderSkillsForSlashMenu(resolvedControl, true).map((s) => s.name)).toEqual([
       "report",
     ]);
+  });
+
+  it("keeps standby skills user-invocable while hiding disabled skills, and respects project auto promotion and thread overrides", () => {
+    const projectId = ProjectId.make("proj-standby-client");
+    const claude: ServerProvider = {
+      ...provider,
+      instanceId: ProviderInstanceId.make("claude-standby"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      skills: [
+        {
+          name: "standby-writer",
+          path: "/home/user/.claude/skills/standby-writer/SKILL.md",
+          enabled: false,
+          disabledByPolicy: true,
+          standbyByPolicy: true,
+        },
+        {
+          name: "hard-disabled",
+          path: "/home/user/.claude/skills/hard-disabled/SKILL.md",
+          enabled: false,
+          disabledByPolicy: true,
+        },
+      ],
+      workspaceSnapshots: [],
+    };
+    const settings = {
+      disabledGlobalSkillNames: ["hard-disabled"],
+      standbyGlobalSkillNames: ["standby-writer"],
+      disabledSkillsByProject: {},
+      standbySkillsByProject: {},
+      autoSkillsByProject: {},
+    };
+
+    // Standby remains user-invocable in `$` / slash menu; hard-disabled stays hidden.
+    const resolvedStandby = resolveProviderSkillsForCwd(claude, "/work/other", {
+      settings,
+      projectId,
+      providers: [claude],
+    });
+    expect(getProviderSkillsForSlashMenu(resolvedStandby, true).map((s) => s.name)).toEqual([
+      "standby-writer",
+    ]);
+    expect(resolvedStandby[0]?.enabled).toBe(false);
+    expect(resolvedStandby[0]?.standbyByPolicy).toBe(true);
+
+    // Explicit thread override `false` hides even a standby skill.
+    const resolvedMuted = resolveProviderSkillsForCwd(claude, "/work/other", {
+      settings,
+      projectId,
+      providers: [claude],
+      toolOverrides: { skills: { "standby-writer": false } },
+    });
+    expect(getProviderSkillsForSlashMenu(resolvedMuted, true)).toEqual([]);
+
+    // Project promotion (`autoSkillsByProject`) switches standby -> enabled.
+    const resolvedPromoted = resolveProviderSkillsForCwd(claude, "/work/other", {
+      settings: {
+        ...settings,
+        autoSkillsByProject: { [projectId]: ["standby-writer"] },
+      },
+      projectId,
+      providers: [claude],
+    });
+    expect(resolvedPromoted[0]?.enabled).toBe(true);
+    expect(resolvedPromoted[0]?.standbyByPolicy).toBeUndefined();
+  });
+
+  it("falls back to stable folder slug when skill name contains spaces or unsupported syntax", () => {
+    expect(isInvocableSkillToken("human-writing")).toBe(true);
+    expect(isInvocableSkillToken("superpowers:brainstorming")).toBe(true);
+    expect(isInvocableSkillToken("Writer Pro")).toBe(false);
+    expect(isInvocableSkillToken("100k")).toBe(false);
+    expect(
+      resolveSkillInvokeToken({
+        name: "Writer Pro",
+        slug: "writer-pro",
+      }),
+    ).toBe("writer-pro");
+    expect(
+      resolveSkillInvokeToken({
+        name: "Writer Pro",
+        path: "/home/user/.codex/skills/writer-pro/SKILL.md",
+      }),
+    ).toBe("writer-pro");
+    expect(
+      resolveSkillInvokeToken({
+        name: "human-writing",
+        slug: "other-slug",
+      }),
+    ).toBe("human-writing");
   });
 });
 

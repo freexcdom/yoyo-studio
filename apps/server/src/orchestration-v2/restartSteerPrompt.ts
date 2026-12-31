@@ -67,8 +67,10 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
       })
       .join("\n\n");
     const promptAttachments = promptMessages.flatMap((part) => part.attachments);
+    const rawPromptTexts = promptMessages.map((part) => part.text);
     return {
       promptText,
+      rawPromptTexts,
       promptAttachments,
       carriedSteerMessageIds: carriedSteers.map((steer) => steer.messageId),
     };

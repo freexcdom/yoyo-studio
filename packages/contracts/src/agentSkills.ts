@@ -46,6 +46,9 @@ export function estimateAgentSkillCatalogTokens(name: string, description: strin
 export const AgentSkillScope = Schema.Literals(["global", "project", "builtin"]);
 export type AgentSkillScope = typeof AgentSkillScope.Type;
 
+export const AgentSkillActivationMode = Schema.Literals(["auto", "standby", "disabled"]);
+export type AgentSkillActivationMode = typeof AgentSkillActivationMode.Type;
+
 export const AgentSkillLocation = Schema.Literals([
   "codex",
   "antigravity",
@@ -122,7 +125,10 @@ export const ManagedAgentSkillSummary = Schema.Struct({
   projectTitle: Schema.optional(Schema.String),
   writable: Schema.Boolean,
   enabled: Schema.Boolean,
+  globalMode: Schema.optional(AgentSkillActivationMode),
   disabledProjectIds: Schema.Array(ProjectId),
+  standbyProjectIds: Schema.optional(Schema.Array(ProjectId)),
+  autoProjectIds: Schema.optional(Schema.Array(ProjectId)),
   estimatedCatalogTokens: NonNegativeInt,
   sizeBytes: NonNegativeInt,
   lineCount: NonNegativeInt,
@@ -151,6 +157,7 @@ export const ListAgentSkillsResult = Schema.Struct({
   projects: Schema.Array(ManagedAgentSkillProjectSummary),
   totalCatalogTokens: NonNegativeInt,
   enabledCatalogTokens: NonNegativeInt,
+  standbyCount: Schema.optional(NonNegativeInt),
 });
 export type ListAgentSkillsResult = typeof ListAgentSkillsResult.Type;
 
@@ -278,6 +285,7 @@ export const ImportAgentSkillInput = Schema.Struct({
   projectLocation: Schema.optional(ProjectAgentSkillLocation),
   overwriteExisting: Schema.optional(Schema.Boolean),
   autoDescribe: Schema.optional(Schema.Boolean),
+  initialMode: Schema.optional(Schema.Literals(["auto", "standby"])),
   locale: Schema.optional(Schema.String),
   catalogMeta: Schema.optional(AgentSkillCatalogMeta),
 });

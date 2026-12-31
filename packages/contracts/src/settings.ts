@@ -1741,8 +1741,20 @@ export const ServerSettings = Schema.Struct({
   disabledGlobalSkillNames: Schema.Array(TrimmedNonEmptyString).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  /** Normalized skill names held in 0-token standby globally (not auto-loaded, callable on demand). */
+  standbyGlobalSkillNames: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
   /** Normalized skill names disabled per project id to prevent cross-domain prompt pollution. */
   disabledSkillsByProject: Schema.Record(ProjectId, Schema.Array(TrimmedNonEmptyString)).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Normalized skill names held in 0-token standby per project id. */
+  standbySkillsByProject: Schema.Record(ProjectId, Schema.Array(TrimmedNonEmptyString)).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Normalized skill names promoted to always-on auto mode per project id (overriding global standby). */
+  autoSkillsByProject: Schema.Record(ProjectId, Schema.Array(TrimmedNonEmptyString)).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
   snoozeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
@@ -2229,7 +2241,14 @@ export const ServerSettingsPatch = Schema.Struct({
   autoLightenItemThreshold: Schema.optionalKey(AutoLightenItemThreshold),
   roleMemoryAutoDistill: Schema.optionalKey(Schema.Boolean),
   disabledGlobalSkillNames: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  standbyGlobalSkillNames: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   disabledSkillsByProject: Schema.optionalKey(
+    Schema.Record(ProjectId, Schema.Array(TrimmedNonEmptyString)),
+  ),
+  standbySkillsByProject: Schema.optionalKey(
+    Schema.Record(ProjectId, Schema.Array(TrimmedNonEmptyString)),
+  ),
+  autoSkillsByProject: Schema.optionalKey(
     Schema.Record(ProjectId, Schema.Array(TrimmedNonEmptyString)),
   ),
   sidebarAutoSettleKeepPullRequests: Schema.optionalKey(Schema.Boolean),

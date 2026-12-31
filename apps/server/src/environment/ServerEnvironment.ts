@@ -278,6 +278,7 @@ export const make = Effect.gen(function* () {
       previewTunnelSetting: true,
       relayForceHttp2Setting: true,
       agentSkillsPanel: true,
+      agentSkillsStandby: true,
       roleProfiles: true,
       roleProfileAutoDraft: true,
       workflowGraphs: true,

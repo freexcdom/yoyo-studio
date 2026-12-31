@@ -10,11 +10,15 @@ import {
   DEFAULT_SERVER_SETTINGS,
   IsoDateTime,
   ProjectId,
+  ProviderDriverKind,
+  ServerSettingsError,
   type AgentSkillError,
   type ServerSettings,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -1498,6 +1502,444 @@ describe("AgentSkillsService", () => {
             assert.deepStrictEqual(importedSecondEngine.catalogMeta?.tags, ["manual"]);
           }).pipe(Effect.provide(dualLayer));
         }).pipe(Effect.provide(serviceLayer));
+      }).pipe(Effect.provide(testRuntimeLayer)),
+  );
+
+  it.effect(
+    "supports 3-state standby import, catalog token accounting, and on-demand standby expansion with strict disable guards",
+    () =>
+      Effect.gen(function* () {
+        const fsEffect = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const tmpRoot = yield* fsEffect.makeTempDirectoryScoped({ prefix: "t3-agent-skills-s2-" });
+        const userHome = path.join(tmpRoot, "home");
+        const projectRoot = path.join(tmpRoot, "workspace");
+        NodeFS.mkdirSync(userHome, { recursive: true });
+        NodeFS.mkdirSync(projectRoot, { recursive: true });
+
+        const projectId = ProjectId.make("proj-standby");
+        let currentSettings: ServerSettings = {
+          ...DEFAULT_SERVER_SETTINGS,
+          disabledGlobalSkillNames: ["blocked-skill"],
+          standbyGlobalSkillNames: ["standby-writer"],
+          autoSkillsByProject: {},
+        };
+
+        const agSkillsDir = path.join(userHome, ".gemini", "config", "skills");
+        writeSkillFile(
+          agSkillsDir,
+          "standby-writer",
+          "---\nname: standby-writer\ndescription: Polish prose\n---\n\n# Standby Writer\nWrite vividly.\n",
+        );
+        writeSkillFile(
+          agSkillsDir,
+          "auto-coder",
+          "---\nname: auto-coder\ndescription: Always active coder\n---\n\n# Auto Coder\nAlways on.\n",
+        );
+        writeSkillFile(
+          agSkillsDir,
+          "blocked-skill",
+          "---\nname: blocked-skill\ndescription: Disabled skill\n---\n\n# Blocked\nMust never expand.\n",
+        );
+
+        const settingsLayer = Layer.succeed(ServerSettingsService.ServerSettingsService, {
+          getSettings: Effect.sync(() => currentSettings),
+          updateSettings: (patch: Partial<ServerSettings>) =>
+            Effect.sync(() => {
+              currentSettings = {
+                ...currentSettings,
+                ...(patch.disabledGlobalSkillNames !== undefined
+                  ? { disabledGlobalSkillNames: patch.disabledGlobalSkillNames }
+                  : {}),
+                ...(patch.standbyGlobalSkillNames !== undefined
+                  ? { standbyGlobalSkillNames: patch.standbyGlobalSkillNames }
+                  : {}),
+                ...(patch.disabledSkillsByProject !== undefined
+                  ? { disabledSkillsByProject: patch.disabledSkillsByProject }
+                  : {}),
+                ...(patch.standbySkillsByProject !== undefined
+                  ? { standbySkillsByProject: patch.standbySkillsByProject }
+                  : {}),
+                ...(patch.autoSkillsByProject !== undefined
+                  ? { autoSkillsByProject: patch.autoSkillsByProject }
+                  : {}),
+              };
+              return currentSettings;
+            }),
+        } as unknown as ServerSettingsService.ServerSettingsService["Service"]);
+
+        const serviceLayer = AgentSkillsService.layerWithOptions({
+          builtinRoots: { antigravity: [], codex: [], claudeAgent: [] },
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              testRuntimeLayer,
+              makeHostProcessLayer({ platform, homeDirectory: userHome }),
+              makeProjectStoreLayer([
+                makeProjectRow({
+                  id: "proj-standby",
+                  title: "Standby Workspace",
+                  workspaceRoot: projectRoot,
+                }),
+              ]),
+              settingsLayer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentSkillsService.AgentSkillsService;
+
+          const listed = yield* svc.listSkills({});
+          assert.strictEqual(listed.standbyCount, 1);
+          const standbyItem = listed.skills.find((s) => s.slug === "standby-writer");
+          const autoItem = listed.skills.find((s) => s.slug === "auto-coder");
+          const blockedItem = listed.skills.find((s) => s.slug === "blocked-skill");
+          assert.strictEqual(standbyItem?.globalMode, "standby");
+          assert.strictEqual(standbyItem?.enabled, false);
+          assert.strictEqual(autoItem?.globalMode, "auto");
+          assert.strictEqual(autoItem?.enabled, true);
+          assert.strictEqual(blockedItem?.globalMode, "disabled");
+          assert.strictEqual(blockedItem?.enabled, false);
+          // Only auto-coder counts toward enabledCatalogTokens (standby costs 0).
+          assert.strictEqual(listed.enabledCatalogTokens, autoItem?.estimatedCatalogTokens);
+
+          // Import a new skill directly into standby (0-token default).
+          const imported = yield* svc.importSkill({
+            source: {
+              kind: "paste",
+              content:
+                "---\nname: quick-note\ndescription: Summarize meeting notes\n---\n\n# Quick Note\nSummarize concisely.\n",
+            },
+            scope: "global",
+            globalLocations: ["antigravity"],
+            initialMode: "standby",
+          });
+          assert.strictEqual(imported.imported[0]?.globalMode, "standby");
+          assert.strictEqual(imported.imported[0]?.enabled, false);
+          assert.ok(currentSettings.standbyGlobalSkillNames.includes("quick-note"));
+
+          // On-demand expansion expands standby skills, ignores auto skills, refuses disabled skills,
+          // and skips mentions inside inline code.
+          const expanded = yield* svc.buildOnDemandStandbySkillContext({
+            text: "请用 $standby-writer 和 $auto-coder，不要用 `$quick-note`，也别触发 $blocked-skill",
+            projectId,
+          });
+          assert.ok(expanded.includes("<on_demand_skills>"));
+          assert.ok(expanded.includes('slug="standby-writer"'));
+          assert.ok(expanded.includes("Write vividly."));
+          assert.ok(!expanded.includes('slug="auto-coder"'));
+          assert.ok(!expanded.includes('slug="quick-note"'));
+          assert.ok(!expanded.includes('slug="blocked-skill"'));
+
+          // Thread override `true` (already loaded natively for thread) or `false` skips one-turn injection.
+          const skippedWithOverride = yield* svc.buildOnDemandStandbySkillContext({
+            text: "Use $standby-writer now",
+            projectId,
+            toolOverrides: { skills: { "standby-writer": true } },
+          });
+          assert.strictEqual(skippedWithOverride, "");
+
+          // Promoting standby-writer to auto in projectId also skips standby injection (already auto-loaded).
+          currentSettings = {
+            ...currentSettings,
+            autoSkillsByProject: { [projectId]: ["standby-writer"] },
+          };
+          const skippedWhenAuto = yield* svc.buildOnDemandStandbySkillContext({
+            text: "Use $standby-writer now",
+            projectId,
+          });
+          assert.strictEqual(skippedWhenAuto, "");
+        }).pipe(Effect.provide(serviceLayer));
+      }).pipe(Effect.provide(testRuntimeLayer)),
+  );
+
+  it.effect(
+    "enforces strict project-over-global YAML name precedence, cross-engine pin fallback, atomic concurrent standby imports, rollback on policy failure, and zero full-library reads on unmatched $env:PATH",
+    () =>
+      Effect.gen(function* () {
+        const fsEffect = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const tmpRoot = yield* fsEffect.makeTempDirectoryScoped({ prefix: "t3-agent-skills-r1-" });
+        const userHome = path.join(tmpRoot, "home");
+        const projectRoot = path.join(tmpRoot, "workspace");
+        NodeFS.mkdirSync(userHome, { recursive: true });
+        NodeFS.mkdirSync(projectRoot, { recursive: true });
+
+        const projectId = ProjectId.make("proj-precedence");
+        const projectAgentsDir = path.join(projectRoot, ".agents", "skills");
+        const agSkillsDir = path.join(userHome, ".gemini", "config", "skills");
+        const codexSkillsDir = path.join(userHome, ".codex", "skills");
+
+        // P2-1: project skill in folder `local-writer` with YAML `name: writer` must beat global folder `writer`.
+        writeSkillFile(
+          projectAgentsDir,
+          "local-writer",
+          "---\nname: writer\ndescription: Project writer\n---\n\nPROJECT_WRITER_BODY\n",
+        );
+        writeSkillFile(
+          agSkillsDir,
+          "writer",
+          "---\nname: writer\ndescription: Global writer\n---\n\nGLOBAL_WRITER_BODY\n",
+        );
+
+        // P2-4: standby skill installed ONLY in Antigravity vs installed in Codex.
+        writeSkillFile(
+          agSkillsDir,
+          "ag-only-standby",
+          "---\nname: ag-only-standby\ndescription: Antigravity only\n---\n\nAG_ONLY_BODY\n",
+        );
+        writeSkillFile(
+          codexSkillsDir,
+          "codex-standby",
+          "---\nname: codex-standby\ndescription: Codex native\n---\n\nCODEX_NATIVE_BODY\n",
+        );
+
+        // P2-8: 30 unrelated non-standby skills on disk must NOT be full-read when `$env:PATH` is sent.
+        for (let i = 0; i < 30; i += 1) {
+          writeSkillFile(
+            agSkillsDir,
+            `bulk-skill-${i}`,
+            `---\nname: bulk-skill-${i}\ndescription: Unrelated ${i}\n---\n\nUNRELATED_BODY_${i}\n`,
+          );
+        }
+
+        const realSettingsLayer = ServerSettingsService.layerTest({
+          standbyGlobalSkillNames: ["writer", "ag-only-standby", "codex-standby"],
+        });
+
+        const accessedFiles: Array<{
+          readonly kind: "header" | "body";
+          readonly skillFile: string;
+        }> = [];
+        const serviceLayer = AgentSkillsService.layerWithOptions({
+          builtinRoots: { antigravity: [], codex: [], claudeAgent: [] },
+          onStandbySkillFileAccess: (event) => {
+            accessedFiles.push(event);
+          },
+        }).pipe(
+          Layer.provideMerge(realSettingsLayer),
+          Layer.provide(
+            Layer.mergeAll(
+              testRuntimeLayer,
+              makeHostProcessLayer({ platform, homeDirectory: userHome }),
+              makeProjectStoreLayer([
+                makeProjectRow({
+                  id: "proj-precedence",
+                  title: "Precedence Workspace",
+                  workspaceRoot: projectRoot,
+                }),
+              ]),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentSkillsService.AgentSkillsService;
+          const settingsSvc = yield* ServerSettingsService.ServerSettingsService;
+
+          // P2-1: project YAML name `writer` beats global slug `writer`.
+          const expandedWriter = yield* svc.buildOnDemandStandbySkillContext({
+            text: "Use $writer please",
+            projectId,
+            providerDriver: ProviderDriverKind.make("codex"),
+          });
+          assert.ok(expandedWriter.includes("PROJECT_WRITER_BODY"));
+          assert.ok(!expandedWriter.includes("GLOBAL_WRITER_BODY"));
+
+          // P2-4: thread-pinned skill missing from Codex's folder still expands on demand for Codex,
+          // whereas a thread-pinned skill installed in Codex skips redundant expansion.
+          const fallbackForMissingEngine = yield* svc.buildOnDemandStandbySkillContext({
+            text: "Use $ag-only-standby now",
+            projectId,
+            toolOverrides: { skills: { "ag-only-standby": true } },
+            providerDriver: ProviderDriverKind.make("codex"),
+          });
+          assert.ok(fallbackForMissingEngine.includes("AG_ONLY_BODY"));
+
+          const skippedWhenNativeOnCodex = yield* svc.buildOnDemandStandbySkillContext({
+            text: "Use $codex-standby now",
+            projectId,
+            toolOverrides: { skills: { "codex-standby": true } },
+            providerDriver: ProviderDriverKind.make("codex"),
+          });
+          assert.strictEqual(skippedWhenNativeOnCodex, "");
+
+          // P2-8: common PowerShell `$env:PATH` does not read any of the 30 unrelated skills or any body.
+          accessedFiles.length = 0;
+          const unmatched = yield* svc.buildOnDemandStandbySkillContext({
+            text: "Check $env:PATH and $HOME in PowerShell",
+            projectId,
+            providerDriver: ProviderDriverKind.make("codex"),
+          });
+          assert.strictEqual(unmatched, "");
+          const unrelatedReads = accessedFiles.filter((event) =>
+            event.skillFile.includes("bulk-skill-"),
+          );
+          const bodyReads = accessedFiles.filter((event) => event.kind === "body");
+          assert.strictEqual(unrelatedReads.length, 0);
+          assert.strictEqual(bodyReads.length, 0);
+
+          // P2-6a: two concurrent standby imports against ServerSettings preserve BOTH entries.
+          yield* Effect.all(
+            [
+              svc.importSkill({
+                source: {
+                  kind: "paste",
+                  content: "---\nname: concurrent-a\ndescription: Skill A\n---\nBody A\n",
+                },
+                scope: "global",
+                globalLocations: ["antigravity"],
+                initialMode: "standby",
+              }),
+              svc.importSkill({
+                source: {
+                  kind: "paste",
+                  content: "---\nname: concurrent-b\ndescription: Skill B\n---\nBody B\n",
+                },
+                scope: "global",
+                globalLocations: ["antigravity"],
+                initialMode: "standby",
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const afterConcurrent = yield* settingsSvc.getSettings;
+          assert.ok(afterConcurrent.standbyGlobalSkillNames.includes("concurrent-a"));
+          assert.ok(afterConcurrent.standbyGlobalSkillNames.includes("concurrent-b"));
+        }).pipe(Effect.provide(serviceLayer));
+
+        // P2-6b: settings persistence failure fails importSkill and rolls back newly created files.
+        const failingSettingsLayer = Layer.succeed(ServerSettingsService.ServerSettingsService, {
+          getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+          updateSettings: () =>
+            Effect.fail(
+              new ServerSettingsError({
+                settingsPath: "settings.json",
+                operation: "write-file",
+                cause: new Error("disk full"),
+              }),
+            ),
+        } as unknown as ServerSettingsService.ServerSettingsService["Service"]);
+
+        const failingServiceLayer = AgentSkillsService.layerWithOptions({
+          builtinRoots: { antigravity: [], codex: [], claudeAgent: [] },
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              testRuntimeLayer,
+              makeHostProcessLayer({ platform, homeDirectory: userHome }),
+              makeProjectStoreLayer([]),
+              failingSettingsLayer,
+            ),
+          ),
+        );
+
+        const failedExit = yield* Effect.gen(function* () {
+          const svc = yield* AgentSkillsService.AgentSkillsService;
+          return yield* Effect.result(
+            svc.importSkill({
+              source: {
+                kind: "paste",
+                content: "---\nname: rollback-me\ndescription: Should rollback\n---\nBody\n",
+              },
+              scope: "global",
+              globalLocations: ["antigravity"],
+              initialMode: "standby",
+            }),
+          );
+        }).pipe(Effect.provide(failingServiceLayer));
+
+        assert.strictEqual(failedExit._tag, "Failure");
+        assert.strictEqual(NodeFS.existsSync(path.join(agSkillsDir, "rollback-me")), false);
+
+        // P1 R2 regression: a delayed failing policy rollback on importer A must hold the target
+        // lock until rollback completes so concurrent importer B for the same slug cannot be deleted.
+        const aEnteredPolicy = yield* Deferred.make<void>();
+        const releaseAPolicy = yield* Deferred.make<void>();
+        let policyCalls = 0;
+        let raceSettings: ServerSettings = DEFAULT_SERVER_SETTINGS;
+        const racingSettingsLayer = Layer.succeed(ServerSettingsService.ServerSettingsService, {
+          getSettings: Effect.sync(() => raceSettings),
+          updateSettings: (patch: Partial<ServerSettings>) =>
+            Effect.gen(function* () {
+              policyCalls += 1;
+              if (policyCalls === 1) {
+                yield* Deferred.succeed(aEnteredPolicy, undefined);
+                yield* Deferred.await(releaseAPolicy);
+                return yield* new ServerSettingsError({
+                  settingsPath: "settings.json",
+                  operation: "write-file",
+                  cause: new Error("simulated transient failure for importer A"),
+                });
+              }
+              raceSettings = {
+                ...raceSettings,
+                ...(patch.standbyGlobalSkillNames !== undefined
+                  ? { standbyGlobalSkillNames: patch.standbyGlobalSkillNames }
+                  : {}),
+              };
+              return raceSettings;
+            }),
+        } as unknown as ServerSettingsService.ServerSettingsService["Service"]);
+
+        const racingServiceLayer = AgentSkillsService.layerWithOptions({
+          builtinRoots: { antigravity: [], codex: [], claudeAgent: [] },
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              testRuntimeLayer,
+              makeHostProcessLayer({ platform, homeDirectory: userHome }),
+              makeProjectStoreLayer([]),
+              racingSettingsLayer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentSkillsService.AgentSkillsService;
+          const fiberA = yield* Effect.forkChild(
+            Effect.result(
+              svc.importSkill({
+                source: {
+                  kind: "paste",
+                  content: "---\nname: same-slug-race\ndescription: A\n---\nBODY_FROM_A\n",
+                },
+                scope: "global",
+                globalLocations: ["antigravity"],
+                initialMode: "standby",
+              }),
+            ),
+          );
+          yield* Deferred.await(aEnteredPolicy);
+
+          // Start importer B for the same slug while A is blocked in policy write.
+          const fiberB = yield* Effect.forkChild(
+            Effect.result(
+              svc.importSkill({
+                source: {
+                  kind: "paste",
+                  content: "---\nname: same-slug-race\ndescription: B\n---\nBODY_FROM_B\n",
+                },
+                scope: "global",
+                globalLocations: ["antigravity"],
+                overwriteExisting: true,
+                initialMode: "standby",
+              }),
+            ),
+          );
+
+          yield* Deferred.succeed(releaseAPolicy, undefined);
+          const [resA, resB] = yield* Effect.all([Fiber.join(fiberA), Fiber.join(fiberB)]);
+          assert.strictEqual(resA._tag, "Failure");
+          assert.strictEqual(resB._tag, "Success");
+
+          const finalSkillFile = path.join(agSkillsDir, "same-slug-race", "SKILL.md");
+          assert.strictEqual(NodeFS.existsSync(finalSkillFile), true);
+          assert.ok(NodeFS.readFileSync(finalSkillFile, "utf8").includes("BODY_FROM_B"));
+        }).pipe(Effect.provide(racingServiceLayer));
       }).pipe(Effect.provide(testRuntimeLayer)),
   );
 });

@@ -740,10 +740,47 @@ export function applyServerSettingsPatch(
           ],
         }
       : {}),
+    ...(patch.standbyGlobalSkillNames !== undefined
+      ? {
+          standbyGlobalSkillNames: [
+            ...new Set(patch.standbyGlobalSkillNames.map((name) => name.trim()).filter(Boolean)),
+          ],
+        }
+      : {}),
     ...(patch.disabledSkillsByProject !== undefined
       ? {
           disabledSkillsByProject: Object.fromEntries(
             Object.entries(patch.disabledSkillsByProject)
+              .map(
+                ([projectId, names]) =>
+                  [
+                    projectId,
+                    [...new Set(names.map((name) => name.trim()).filter(Boolean))],
+                  ] as const,
+              )
+              .filter(([, names]) => names.length > 0),
+          ),
+        }
+      : {}),
+    ...(patch.standbySkillsByProject !== undefined
+      ? {
+          standbySkillsByProject: Object.fromEntries(
+            Object.entries(patch.standbySkillsByProject)
+              .map(
+                ([projectId, names]) =>
+                  [
+                    projectId,
+                    [...new Set(names.map((name) => name.trim()).filter(Boolean))],
+                  ] as const,
+              )
+              .filter(([, names]) => names.length > 0),
+          ),
+        }
+      : {}),
+    ...(patch.autoSkillsByProject !== undefined
+      ? {
+          autoSkillsByProject: Object.fromEntries(
+            Object.entries(patch.autoSkillsByProject)
               .map(
                 ([projectId, names]) =>
                   [

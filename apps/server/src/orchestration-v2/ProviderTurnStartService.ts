@@ -72,6 +72,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as RoleProfileService from "../roles/RoleProfileService.ts";
+import * as AgentSkillsService from "../skills/AgentSkillsService.ts";
 import * as WorkflowGraphService from "../workflows/WorkflowGraphService.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -311,6 +312,7 @@ export const layer: Layer.Layer<
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const roleProfileService = yield* Effect.serviceOption(RoleProfileService.RoleProfileService);
+    const agentSkillsService = yield* Effect.serviceOption(AgentSkillsService.AgentSkillsService);
     const workflowGraphService = yield* Effect.serviceOption(
       WorkflowGraphService.WorkflowGraphService,
     );
@@ -1039,13 +1041,14 @@ export const layer: Layer.Layer<
         session.driver === "claudeAgent" ||
         session.providerSession.capabilities.turns.supportsNativeGoals === true;
       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
-      const { promptText, promptAttachments, carriedSteerMessageIds } = yield* restartSteerPrompt({
-        attempt,
-        attempts: projection.attempts,
-        providerMessage,
-        manualResume,
-        supportsReceipts: session.supportsRestartSteerReceipts?.() === true,
-      }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
+      const { promptText, rawPromptTexts, promptAttachments, carriedSteerMessageIds } =
+        yield* restartSteerPrompt({
+          attempt,
+          attempts: projection.attempts,
+          providerMessage,
+          manualResume,
+          supportsReceipts: session.supportsRestartSteerReceipts?.() === true,
+        }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
       const userText =
         run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)
@@ -1975,6 +1978,20 @@ export const layer: Layer.Layer<
             projection.thread.projectId,
           )
         : "";
+      // Parse `$skill` tokens from raw user message text only so quoted terminal/file context
+      // and injected output instructions cannot trigger standby skill expansion.
+      const onDemandSkillContext =
+        !slashCommand &&
+        (!manualResume || unsentResumeMessage !== undefined) &&
+        Option.isSome(agentSkillsService) &&
+        typeof agentSkillsService.value.buildOnDemandStandbySkillContext === "function"
+          ? yield* agentSkillsService.value.buildOnDemandStandbySkillContext({
+              text: rawPromptTexts,
+              projectId: projection.thread.projectId,
+              toolOverrides: projection.thread.toolOverrides,
+              providerDriver: session.driver,
+            })
+          : "";
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
       const carriesPendingContext =
         effectiveHandoffs.length > 0 ||
@@ -1984,7 +2001,8 @@ export const layer: Layer.Layer<
         restartNote !== "" ||
         noteContinuation ||
         roleProfileContext !== "" ||
-        workflowSummaryContext !== "";
+        workflowSummaryContext !== "" ||
+        onDemandSkillContext !== "";
       // Pending context turns the resume into a prompted turn, which needs no native resume.
       if (
         manualResume &&
@@ -2212,9 +2230,11 @@ export const layer: Layer.Layer<
           ];
           const roleContext = compact || slashCommand ? "" : roleProfileContext;
           const workflowContext = compact || slashCommand ? "" : workflowSummaryContext;
+          const standbySkillContext = compact || slashCommand ? "" : onDemandSkillContext;
           const context = [
             roleContext,
             workflowContext,
+            standbySkillContext,
             delivery.context,
             sideChatContext,
             restartNote,

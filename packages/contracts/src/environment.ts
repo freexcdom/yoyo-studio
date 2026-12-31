@@ -152,6 +152,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   relayForceHttp2Setting: Schema.optionalKey(Schema.Boolean),
   /** Serves `agentSkills.*` RPCs and skill disable settings; hide panel actions where absent. */
   agentSkillsPanel: Schema.optionalKey(Schema.Boolean),
+  /** Serves 3-state skill modes (`standby` / per-project `auto`) and on-demand expansion; fall back to 2-state where absent. */
+  agentSkillsStandby: Schema.optionalKey(Schema.Boolean),
   /** Serves `roleProfile.*` RPCs (SOUL.md / MEMORY.md) and `roleMemoryAutoDistill`; degrade cleanly where absent. */
   roleProfiles: Schema.optionalKey(Schema.Boolean),
   /** Serves `roleProfile.autoDraftSoul`; hide auto-draft action on older servers where absent. */

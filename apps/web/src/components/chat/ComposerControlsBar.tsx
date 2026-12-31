@@ -6,6 +6,7 @@ import { useGT, useMessages } from "gt-react";
 import { CircleAlertIcon } from "lucide-react";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { ComposerControl } from "./ComposerControl";
+import { ComposerSkillPicker } from "./ComposerSkillPicker";
 import { ReplyStyleToolbarPicker } from "./ReplyStylePicker";
 import {
   ComposerFooterModeControls,
@@ -16,10 +17,14 @@ import {
   type CodexBoostTier,
   type EnvironmentId,
   type ModelSelection,
+  type ProjectId,
   type ProviderDriverKind,
   type ProviderInstanceId,
   type RuntimeMode,
   type ServerProvider,
+  type ServerProviderSkill,
+  type ThreadId,
+  type ThreadToolOverrides,
 } from "@t3tools/contracts";
 import type { EffortDisplay } from "@t3tools/contracts/settings";
 import { cn } from "~/lib/utils";
@@ -46,6 +51,11 @@ const MODEL_TRIGGER_STATES = "data-popup-open:bg-accent data-popup-open:text-for
 export function ComposerControlsBar(props: {
   environmentId: EnvironmentId;
   workspaceCwd: string | null;
+  projectId: ProjectId | null;
+  threadId: ThreadId | null;
+  threadToolOverrides: ThreadToolOverrides | undefined;
+  selectedProviderSkills: ReadonlyArray<ServerProviderSkill>;
+  onInsertSkill: (skillName: string) => void;
   routeKind: ChatComposerProps["routeKind"];
   routeThreadRef: ChatComposerProps["routeThreadRef"];
   draftId: ChatComposerProps["draftId"];
@@ -274,6 +284,18 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
+      <ComposerSkillPicker
+        environmentId={environmentId}
+        projectId={props.projectId}
+        threadId={props.threadId}
+        threadToolOverrides={props.threadToolOverrides}
+        providerSkills={props.selectedProviderSkills}
+        activeProviderDriver={props.selectedProvider}
+        size={controlSize}
+        hidden={composerControlsHidden}
+        disabled={isSendBusy}
+        onInsertSkill={props.onInsertSkill}
+      />
       <ReplyStyleToolbarPicker
         variant="composer"
         size={controlSize}

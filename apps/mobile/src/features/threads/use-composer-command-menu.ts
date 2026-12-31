@@ -53,6 +53,7 @@ import {
   isProviderSkillUserInvocable,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
+  resolveSkillInvokeToken,
 } from "@t3tools/client-runtime/providerSkills";
 import {
   formatComposerModelMention,
@@ -242,7 +243,7 @@ export function resolveComposerCommandSelection(input: {
   if (item.type === "path") {
     replacement = `${serializeComposerFileLink(item.path)} `;
   } else if (item.type === "skill") {
-    replacement = `$${item.skill.name} `;
+    replacement = `$${resolveSkillInvokeToken(item.skill)} `;
   } else if (item.type === "slash-command") {
     replacement = `/${item.command} `;
   } else if (item.type === "provider-slash-command") {
@@ -299,7 +300,10 @@ export function useComposerCommandMenu({
       | "disabledSkills"
       | "projectSettingsOverrides"
       | "disabledGlobalSkillNames"
+      | "standbyGlobalSkillNames"
       | "disabledSkillsByProject"
+      | "standbySkillsByProject"
+      | "autoSkillsByProject"
     >
   > | null;
   readonly threadToolOverrides?: ThreadToolOverrides | null;

@@ -1,25 +1,42 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId, ProjectId, ScopedThreadRef } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  ListAgentSkillsResult,
+  ProjectId,
+  ScopedThreadRef,
+} from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
 import { AsyncResult } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import {
+  BookOpenIcon,
   CheckCircle2Icon,
+  ExternalLinkIcon,
   FileTextIcon,
   GitBranchIcon,
   ShieldCheckIcon,
   SlidersHorizontalIcon,
   WorkflowIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 
+import {
+  computeSkillCatalogStats,
+  mergeManagedSkillsForDisplay,
+  resolveEffectiveSkillMode,
+  resolveSkillHumanTitle,
+} from "~/components/settings/agentSkillsLogic";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { cn } from "~/lib/utils";
 import { useRightPanelStore } from "~/rightPanelStore";
+import { useServerConfigs } from "~/state/entities";
 import { useFilesystemReadAccess } from "~/state/filesystem";
 import { projectEnvironment } from "~/state/projects";
+import { serverEnvironment } from "~/state/server";
+import { useAtomCommand } from "~/state/use-atom-command";
 import {
   ComputeModeProfileEditor,
   ComputeModeSegmentedControl,
@@ -213,6 +230,132 @@ function ProjectFlowDocsReader({
   );
 }
 
+function ProjectFlowSkillsSummary({
+  environmentId,
+  projectId,
+  supportsStandbyMode,
+  onClose,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId | null;
+  readonly supportsStandbyMode: boolean;
+  readonly onClose: () => void;
+}) {
+  const gt = useGT();
+  const navigate = useNavigate();
+  const [loaded, setLoaded] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly data: ListAgentSkillsResult;
+  } | null>(null);
+  const [settledEnvId, setSettledEnvId] = useState<EnvironmentId | null>(null);
+  const loading = settledEnvId !== environmentId;
+
+  const listAgentSkills = useAtomCommand(serverEnvironment.listAgentSkills, {
+    label: "flow card skills summary",
+    reportFailure: false,
+  });
+
+  const loadSkills = useEffectEvent((targetEnvironmentId: EnvironmentId) =>
+    listAgentSkills({ environmentId: targetEnvironmentId, input: {} }),
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- lazy-loads project skills summary only while the Flow Card popover is open
+  useEffect(() => {
+    let cancelled = false;
+    void loadSkills(environmentId).then((result) => {
+      if (cancelled) return;
+      setSettledEnvId(environmentId);
+      if (result._tag === "Success") {
+        setLoaded({ environmentId, data: result.value });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [environmentId]);
+
+  const data = loaded?.environmentId === environmentId ? loaded.data : null;
+  const merged = data ? mergeManagedSkillsForDisplay(data.skills).map((item) => item.primary) : [];
+  const stats = computeSkillCatalogStats(merged, { projectIdFilter: projectId });
+  const activeAutoSkills = merged
+    .filter(
+      (skill) =>
+        (skill.scope !== "project" || (projectId !== null && skill.projectId === projectId)) &&
+        resolveEffectiveSkillMode(skill, projectId) === "auto",
+    )
+    .slice(0, 4);
+
+  return (
+    <div
+      data-testid="flow-card-skills-summary"
+      className="space-y-1.5 rounded-lg border border-border/60 bg-muted/25 px-2.5 py-2"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 text-2xs">
+          <BookOpenIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+          <span className="font-medium text-foreground">
+            <T>Project skills</T>
+          </span>
+          {data ? (
+            <span className="text-3xs text-muted-foreground tabular-nums">
+              {supportsStandbyMode
+                ? gt("Auto {auto} · Standby {standby} · ~{tokens} tok", {
+                    auto: stats.autoCount,
+                    standby: stats.standbyCount,
+                    tokens: stats.enabledCatalogTokens.toLocaleString(),
+                  })
+                : gt("Auto {auto} · ~{tokens} tok", {
+                    auto: stats.autoCount,
+                    tokens: stats.enabledCatalogTokens.toLocaleString(),
+                  })}
+            </span>
+          ) : loading ? (
+            <span className="text-3xs text-muted-foreground">
+              <T>Reading…</T>
+            </span>
+          ) : null}
+        </div>
+        <Button
+          size="xs"
+          variant="outline"
+          data-testid="flow-card-open-skills"
+          onClick={() => {
+            onClose();
+            void navigate({
+              to: "/skills",
+              search: {
+                environmentId,
+                ...(projectId ? { projectId } : {}),
+              },
+            });
+          }}
+        >
+          <span>{gt("Manage")}</span>
+          <ExternalLinkIcon aria-hidden className="size-3" />
+        </Button>
+      </div>
+      {activeAutoSkills.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1">
+          {activeAutoSkills.map((skill) => (
+            <Badge key={skill.id} variant="secondary" size="sm">
+              {resolveSkillHumanTitle(skill)}
+            </Badge>
+          ))}
+          {stats.autoCount > activeAutoSkills.length ? (
+            <span className="text-3xs text-muted-foreground">
+              {gt("+{count} more", { count: stats.autoCount - activeAutoSkills.length })}
+            </span>
+          ) : null}
+        </div>
+      ) : data ? (
+        <p className="text-3xs text-muted-foreground">
+          <T>No always-on skills in this project; standby skills can still be invoked anytime.</T>
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export function ProjectFlowCardButton({
   environmentId,
   projectId,
@@ -227,6 +370,10 @@ export function ProjectFlowCardButton({
   readonly workspaceRoot: string | null;
 }) {
   const gt = useGT();
+  const serverConfigs = useServerConfigs();
+  const serverConfig = serverConfigs.get(environmentId);
+  const supportsSkillsPanel = serverConfig?.environment?.capabilities?.agentSkillsPanel === true;
+  const supportsStandbyMode = serverConfig?.environment?.capabilities?.agentSkillsStandby === true;
   const [open, setOpen] = useState(false);
   const [editingModels, setEditingModels] = useState(false);
   const resolvedProjectId = projectId ?? null;
@@ -495,6 +642,15 @@ export function ProjectFlowCardButton({
               </div>
             </div>
           </div>
+
+          {open && supportsSkillsPanel ? (
+            <ProjectFlowSkillsSummary
+              environmentId={environmentId}
+              projectId={resolvedProjectId}
+              supportsStandbyMode={supportsStandbyMode}
+              onClose={() => setOpen(false)}
+            />
+          ) : null}
 
           <div className="space-y-1.5">
             <span className="font-medium text-foreground">

@@ -6,6 +6,7 @@ import {
   AGENT_SKILL_BUILTIN_CATEGORIES,
   AGENT_SKILL_MAX_BYTES,
   AuthSettingsWriteScope,
+  type AgentSkillActivationMode,
   type AgentSkillCatalogMeta,
   type AgentSkillScope,
   type EnvironmentId,
@@ -30,9 +31,12 @@ import {
   FilePlus2Icon,
   FolderIcon,
   FolderUpIcon,
+  LayoutGridIcon,
   LayersIcon,
+  ListIcon,
   LockIcon,
   RefreshCwIcon,
+  RotateCcwIcon,
   SaveIcon,
   SearchIcon,
   StarIcon,
@@ -48,6 +52,7 @@ import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import ChatMarkdown from "../ChatMarkdown";
 import { SkillImportDialog } from "../skills/SkillImportDialog";
+import { SkillsProjectMatrix } from "../skills/SkillsProjectMatrix";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
@@ -70,6 +75,7 @@ import {
   ALL_GLOBAL_SKILL_LOCATIONS,
   type AgentSkillCategoryFilter,
   type MergedManagedSkillItem,
+  type SkillPolicySettingsSnapshot,
   agentSkillCategoryLabel,
   agentSkillLocationLabel,
   agentSkillLocationPathPreview,
@@ -85,14 +91,17 @@ import {
   groupManagedSkillsForView,
   isSkillActiveInView,
   isSkillMissingHumanCard,
+  isSkillModeOverriddenInProject,
   isSkillSlugValidForCreate,
   mergeManagedSkillsForDisplay,
   parseAgentSkillError,
+  resolveEffectiveSkillMode,
+  resolveSkillGlobalMode,
   resolveSkillHumanSummary,
   resolveSkillHumanTitle,
-  setProjectGlobalSkillsDisabled,
-  toggleGlobalSkillDisabled,
-  toggleProjectSkillDisabled,
+  setGlobalSkillMode,
+  setProjectGlobalSkillsMode,
+  setProjectSkillMode,
   utf8SkillByteLength,
 } from "./agentSkillsLogic";
 import { SettingsPageContainer } from "./settingsLayout";
@@ -137,6 +146,10 @@ export function AgentSkillsSettingsPanel({
   const serverConfig = serverConfigs.get(environmentId);
   const canWrite = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   const supportsSkillsPanel = serverConfig?.environment.capabilities.agentSkillsPanel === true;
+  const supportsStandbyMode = serverConfig?.environment.capabilities.agentSkillsStandby === true;
+  const modeOptions: ReadonlyArray<AgentSkillActivationMode> = supportsStandbyMode
+    ? ["auto", "standby", "disabled"]
+    : ["auto", "disabled"];
 
   const listAgentSkills = useAtomCommand(serverEnvironment.listAgentSkills, {
     label: "list agent skills",
@@ -192,6 +205,7 @@ export function AgentSkillsSettingsPanel({
   const [projectIdFilter, setProjectIdFilter] = useState<ProjectId | null>(
     initialProjectId ?? null,
   );
+  const [viewMode, setViewMode] = useState<"list" | "matrix">("list");
   const [categoryFilter, setCategoryFilter] = useState<AgentSkillCategoryFilter>("all");
   const [query, setQuery] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<
@@ -229,13 +243,17 @@ export function AgentSkillsSettingsPanel({
   const [updatingToggleKey, setUpdatingToggleKey] = useState<string | null>(null);
   const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingSettingsRef = useRef<{
-    global: ReadonlyArray<string>;
-    byProject: Readonly<Record<string, ReadonlyArray<string>>>;
+    state: SkillPolicySettingsSnapshot;
     inFlight: number;
     syncedFrom: unknown;
   }>({
-    global: [],
-    byProject: {},
+    state: {
+      disabledGlobal: [],
+      standbyGlobal: [],
+      disabledByProject: {},
+      standbyByProject: {},
+      autoByProject: {},
+    },
     inFlight: 0,
     syncedFrom: undefined,
   });
@@ -381,13 +399,19 @@ export function AgentSkillsSettingsPanel({
     effectiveProjectIdFilter === null
       ? 0
       : bulkEligibleGlobalSkills.filter(
-          (skill) => skill.enabled && !skill.disabledProjectIds.includes(effectiveProjectIdFilter),
+          (skill) => resolveEffectiveSkillMode(skill, effectiveProjectIdFilter) === "auto",
         ).length;
-  const blockedGlobalSkillsInProjectCount =
+  const nonDisabledGlobalSkillsInProjectCount =
+    effectiveProjectIdFilter === null
+      ? 0
+      : bulkEligibleGlobalSkills.filter(
+          (skill) => resolveEffectiveSkillMode(skill, effectiveProjectIdFilter) !== "disabled",
+        ).length;
+  const overriddenGlobalSkillsInProjectCount =
     effectiveProjectIdFilter === null
       ? 0
       : bulkEligibleGlobalSkills.filter((skill) =>
-          skill.disabledProjectIds.includes(effectiveProjectIdFilter),
+          isSkillModeOverriddenInProject(skill, effectiveProjectIdFilter),
         ).length;
 
   const selectedMerged =
@@ -480,8 +504,13 @@ export function AgentSkillsSettingsPanel({
   const stats = computeSkillCatalogStats(mergedPrimarySkills, {
     projectIdFilter: effectiveProjectIdFilter,
   });
-  const currentDisabledGlobal = serverConfig?.settings.disabledGlobalSkillNames ?? [];
-  const currentDisabledByProject = serverConfig?.settings.disabledSkillsByProject ?? {};
+  const currentPolicySnapshot: SkillPolicySettingsSnapshot = {
+    disabledGlobal: serverConfig?.settings.disabledGlobalSkillNames ?? [],
+    standbyGlobal: serverConfig?.settings.standbyGlobalSkillNames ?? [],
+    disabledByProject: serverConfig?.settings.disabledSkillsByProject ?? {},
+    standbyByProject: serverConfig?.settings.standbySkillsByProject ?? {},
+    autoByProject: serverConfig?.settings.autoSkillsByProject ?? {},
+  };
 
   const hasLoadedSelectedSkill =
     selectedSkill !== null &&
@@ -603,12 +632,8 @@ export function AgentSkillsSettingsPanel({
 
   function enqueueSettingsMutation(
     key: string,
-    buildPatch: (current: {
-      readonly global: ReadonlyArray<string>;
-      readonly byProject: Readonly<Record<string, ReadonlyArray<string>>>;
-    }) => {
-      readonly nextGlobal: ReadonlyArray<string>;
-      readonly nextByProject: Readonly<Record<string, ReadonlyArray<string>>>;
+    buildPatch: (current: SkillPolicySettingsSnapshot) => {
+      readonly nextState: SkillPolicySettingsSnapshot;
       readonly patch: ServerSettingsPatch;
     },
   ): Promise<boolean> {
@@ -617,21 +642,15 @@ export function AgentSkillsSettingsPanel({
       pendingSettingsRef.current.inFlight === 0 &&
       pendingSettingsRef.current.syncedFrom !== serverSettingsSnapshot
     ) {
-      pendingSettingsRef.current.global = currentDisabledGlobal;
-      pendingSettingsRef.current.byProject = currentDisabledByProject;
+      pendingSettingsRef.current.state = currentPolicySnapshot;
       pendingSettingsRef.current.syncedFrom = serverSettingsSnapshot;
     }
     pendingSettingsRef.current.inFlight += 1;
 
     const run = settingsQueueRef.current.then(async (): Promise<boolean> => {
-      const { nextGlobal, nextByProject, patch } = buildPatch({
-        global: pendingSettingsRef.current.global,
-        byProject: pendingSettingsRef.current.byProject,
-      });
-      const prevGlobal = pendingSettingsRef.current.global;
-      const prevByProject = pendingSettingsRef.current.byProject;
-      pendingSettingsRef.current.global = nextGlobal;
-      pendingSettingsRef.current.byProject = nextByProject;
+      const { nextState, patch } = buildPatch(pendingSettingsRef.current.state);
+      const prevState = pendingSettingsRef.current.state;
+      pendingSettingsRef.current.state = nextState;
 
       setUpdatingToggleKey(key);
       const result = await updateSettings({
@@ -643,8 +662,7 @@ export function AgentSkillsSettingsPanel({
         setUpdatingToggleKey(null);
       }
       if (result._tag === "Failure") {
-        pendingSettingsRef.current.global = prevGlobal;
-        pendingSettingsRef.current.byProject = prevByProject;
+        pendingSettingsRef.current.state = prevState;
         if (isAtomCommandInterrupted(result)) return false;
         toastManager.add({
           type: "error",
@@ -664,22 +682,40 @@ export function AgentSkillsSettingsPanel({
     return run;
   }
 
-  async function handleToggleGlobalEnabled(skill: ManagedAgentSkillSummary, nextEnabled: boolean) {
+  async function handleSetGlobalMode(
+    skill: ManagedAgentSkillSummary,
+    nextMode: AgentSkillActivationMode,
+  ) {
     if (!canWrite) return;
+    if (!supportsStandbyMode && nextMode === "standby") return;
     await enqueueSettingsMutation(`global:${skill.id}`, (current) => {
-      const nextGlobal = toggleGlobalSkillDisabled(current.global, skill, nextEnabled);
+      const { nextDisabledGlobal, nextStandbyGlobal } = setGlobalSkillMode(
+        current,
+        skill,
+        nextMode,
+      );
       return {
-        nextGlobal,
-        nextByProject: current.byProject,
-        patch: { disabledGlobalSkillNames: [...nextGlobal] },
+        nextState: {
+          ...current,
+          disabledGlobal: nextDisabledGlobal,
+          ...(supportsStandbyMode ? { standbyGlobal: nextStandbyGlobal } : {}),
+        },
+        patch: supportsStandbyMode
+          ? {
+              disabledGlobalSkillNames: [...nextDisabledGlobal],
+              standbyGlobalSkillNames: [...nextStandbyGlobal],
+            }
+          : {
+              disabledGlobalSkillNames: [...nextDisabledGlobal],
+            },
       };
     });
   }
 
-  async function handleToggleProjectVisibility(
+  async function handleSetProjectMode(
     skill: ManagedAgentSkillSummary,
     projectId: ProjectId,
-    nextEnabledInProject: boolean,
+    nextMode: AgentSkillActivationMode | "inherit",
   ) {
     if (
       !canWrite ||
@@ -688,24 +724,37 @@ export function AgentSkillsSettingsPanel({
     ) {
       return;
     }
+    if (!supportsStandbyMode && nextMode === "standby") return;
     await enqueueSettingsMutation(`project:${projectId}:${skill.id}`, (current) => {
-      const nextByProject = toggleProjectSkillDisabled(
-        current.byProject,
-        projectId,
-        skill,
-        nextEnabledInProject,
-      );
+      const { nextDisabledByProject, nextStandbyByProject, nextAutoByProject } =
+        setProjectSkillMode(current, projectId, skill, nextMode);
       return {
-        nextGlobal: current.global,
-        nextByProject,
-        patch: { disabledSkillsByProject: nextByProject },
+        nextState: {
+          ...current,
+          disabledByProject: nextDisabledByProject,
+          ...(supportsStandbyMode
+            ? {
+                standbyByProject: nextStandbyByProject,
+                autoByProject: nextAutoByProject,
+              }
+            : {}),
+        },
+        patch: supportsStandbyMode
+          ? {
+              disabledSkillsByProject: nextDisabledByProject,
+              standbySkillsByProject: nextStandbyByProject,
+              autoSkillsByProject: nextAutoByProject,
+            }
+          : {
+              disabledSkillsByProject: nextDisabledByProject,
+            },
       };
     });
   }
 
-  async function handleBulkProjectGlobalSkills(
+  async function handleBulkProjectGlobalMode(
     projectId: ProjectId,
-    nextEnabledInProject: boolean,
+    nextMode: AgentSkillActivationMode | "inherit",
   ) {
     if (
       !canWrite ||
@@ -714,20 +763,31 @@ export function AgentSkillsSettingsPanel({
     ) {
       return;
     }
+    if (!supportsStandbyMode && nextMode === "standby") return;
     let skippedConflictingCount = 0;
     const succeeded = await enqueueSettingsMutation(`bulk-global:${projectId}`, (current) => {
-      const planned = setProjectGlobalSkillsDisabled(
-        current.byProject,
-        current.global,
-        projectId,
-        allSkills,
-        nextEnabledInProject,
-      );
+      const planned = setProjectGlobalSkillsMode(current, projectId, allSkills, nextMode);
       skippedConflictingCount = planned.skippedConflictingCount;
       return {
-        nextGlobal: current.global,
-        nextByProject: planned.nextByProject,
-        patch: { disabledSkillsByProject: planned.nextByProject },
+        nextState: {
+          ...current,
+          disabledByProject: planned.nextDisabledByProject,
+          ...(supportsStandbyMode
+            ? {
+                standbyByProject: planned.nextStandbyByProject,
+                autoByProject: planned.nextAutoByProject,
+              }
+            : {}),
+        },
+        patch: supportsStandbyMode
+          ? {
+              disabledSkillsByProject: planned.nextDisabledByProject,
+              standbySkillsByProject: planned.nextStandbyByProject,
+              autoSkillsByProject: planned.nextAutoByProject,
+            }
+          : {
+              disabledSkillsByProject: planned.nextDisabledByProject,
+            },
       };
     });
     if (succeeded && skippedConflictingCount > 0) {
@@ -1350,22 +1410,43 @@ export function AgentSkillsSettingsPanel({
             </div>
           </div>
 
-          {/* Single-line compact status bar */}
+          {/* Single-line compact 3-state status bar */}
           <div
             data-testid="skills-stats-bar"
             data-high-budget={stats.isTokenBudgetHigh ? "true" : "false"}
             className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-xs"
           >
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground tabular-nums">
-              <span data-testid="skills-stat-enabled" className="font-medium text-foreground">
-                {gt("Enabled {enabled} / {total}", {
-                  enabled: stats.enabledCount,
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-muted-foreground tabular-nums">
+              <span
+                data-testid="skills-stat-enabled"
+                className="inline-flex items-center gap-1.5 font-medium text-foreground"
+              >
+                <span aria-hidden className="size-1.5 rounded-full bg-success" />
+                {gt("Auto {auto} / {total}", {
+                  auto: stats.autoCount,
                   total: stats.total,
                 })}
               </span>
+              {supportsStandbyMode ? (
+                <>
+                  <span aria-hidden>·</span>
+                  <span
+                    data-testid="skills-stat-standby"
+                    className="inline-flex items-center gap-1.5"
+                  >
+                    <span aria-hidden className="size-1.5 rounded-full bg-info" />
+                    {stats.standbySavedTokens > 0
+                      ? gt("Standby {count} (saves ~{tokens} tok)", {
+                          count: stats.standbyCount,
+                          tokens: stats.standbySavedTokens.toLocaleString(),
+                        })
+                      : gt("Standby {count}", { count: stats.standbyCount })}
+                  </span>
+                </>
+              ) : null}
               <span aria-hidden>·</span>
               <span data-testid="skills-stat-tokens">
-                {gt("~{tokens} tok", {
+                {gt("Catalog ~{tokens} tok", {
                   tokens: stats.enabledCatalogTokens.toLocaleString(),
                 })}
               </span>
@@ -1378,7 +1459,7 @@ export function AgentSkillsSettingsPanel({
             ) : null}
           </div>
 
-          {/* Search & scope view switcher */}
+          {/* Search, view mode switcher & scope selector */}
           <div className="flex flex-wrap items-center gap-2">
             <div className="min-w-52 flex-1">
               <InputGroup>
@@ -1396,6 +1477,47 @@ export function AgentSkillsSettingsPanel({
             </div>
 
             {projects.length > 0 ? (
+              <div
+                role="tablist"
+                aria-label={gt("Skills view mode")}
+                className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-background p-0.5"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === "list"}
+                  data-testid="skills-view-tab-list"
+                  onClick={() => setViewMode("list")}
+                  className={cn(
+                    "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors",
+                    viewMode === "list"
+                      ? "bg-muted text-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <ListIcon aria-hidden className="size-3.5" />
+                  <T>List</T>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === "matrix"}
+                  data-testid="skills-view-tab-matrix"
+                  onClick={() => setViewMode("matrix")}
+                  className={cn(
+                    "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors",
+                    viewMode === "matrix"
+                      ? "bg-muted text-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <LayoutGridIcon aria-hidden className="size-3.5" />
+                  <T>Project matrix</T>
+                </button>
+              </div>
+            ) : null}
+
+            {projects.length > 0 && viewMode === "list" ? (
               <div className="w-52">
                 <Select
                   value={effectiveProjectIdFilter ?? "__all__"}
@@ -1495,7 +1617,7 @@ export function AgentSkillsSettingsPanel({
           ) : null}
 
           {/* Project-view bulk global skill actions */}
-          {effectiveProjectIdFilter !== null && globalSkills.length > 0 ? (
+          {viewMode === "list" && effectiveProjectIdFilter !== null && globalSkills.length > 0 ? (
             <div
               data-testid="skills-project-bulk-bar"
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-xs"
@@ -1503,14 +1625,31 @@ export function AgentSkillsSettingsPanel({
               <span className="text-muted-foreground">
                 {activeProject ? (
                   <T>
-                    Switches below control whether each skill is on in{" "}
-                    <Var>{activeProject.projectTitle}</Var>.
+                    Controls below set each skill’s mode in <Var>{activeProject.projectTitle}</Var>.
                   </T>
                 ) : (
-                  <T>Switches below control whether each skill is on in this project.</T>
+                  <T>Controls below set each skill’s mode in this project.</T>
                 )}
               </span>
               <div className="flex flex-wrap items-center gap-1.5">
+                {supportsStandbyMode ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    data-testid="skills-project-standby-all-global"
+                    disabled={
+                      !canWrite ||
+                      updatingToggleKey !== null ||
+                      listLoading ||
+                      activeGlobalSkillsInProjectCount === 0
+                    }
+                    onClick={() =>
+                      void handleBulkProjectGlobalMode(effectiveProjectIdFilter, "standby")
+                    }
+                  >
+                    <T>All global to Standby (0 tok)</T>
+                  </Button>
+                ) : null}
                 <Button
                   size="xs"
                   variant="outline"
@@ -1519,10 +1658,10 @@ export function AgentSkillsSettingsPanel({
                     !canWrite ||
                     updatingToggleKey !== null ||
                     listLoading ||
-                    activeGlobalSkillsInProjectCount === 0
+                    nonDisabledGlobalSkillsInProjectCount === 0
                   }
                   onClick={() =>
-                    void handleBulkProjectGlobalSkills(effectiveProjectIdFilter, false)
+                    void handleBulkProjectGlobalMode(effectiveProjectIdFilter, "disabled")
                   }
                 >
                   <T>Disable all global skills here</T>
@@ -1535,11 +1674,14 @@ export function AgentSkillsSettingsPanel({
                     !canWrite ||
                     updatingToggleKey !== null ||
                     listLoading ||
-                    blockedGlobalSkillsInProjectCount === 0
+                    overriddenGlobalSkillsInProjectCount === 0
                   }
-                  onClick={() => void handleBulkProjectGlobalSkills(effectiveProjectIdFilter, true)}
+                  onClick={() =>
+                    void handleBulkProjectGlobalMode(effectiveProjectIdFilter, "inherit")
+                  }
                 >
-                  <T>Restore all global skills</T>
+                  <RotateCcwIcon aria-hidden className="size-3" />
+                  <T>Follow global defaults</T>
                 </Button>
               </div>
             </div>
@@ -1567,236 +1709,325 @@ export function AgentSkillsSettingsPanel({
           </div>
         ) : null}
 
-        {/* Single-column auto-grouped compact list */}
-        <div data-testid="skills-list" className="space-y-3">
-          {visibleGroups.length === 0 ? (
-            <div className="rounded-xl border border-border bg-card p-8 text-center text-xs text-muted-foreground">
-              {listLoading ? <T>Loading skills…</T> : <T>No skills match your search.</T>}
-            </div>
-          ) : (
-            visibleGroups.map((group) => {
-              const isOpen = hasActiveFilter || !collapsedGroups[group.scope];
-              return (
-                <section
-                  key={group.scope}
-                  data-testid={`skills-group-${group.scope}`}
-                  className="overflow-hidden rounded-xl border border-border bg-card"
-                >
-                  <Collapsible
-                    open={isOpen}
-                    onOpenChange={(nextOpen) => {
-                      if (hasActiveFilter) return;
-                      setCollapsedGroups((previous) => ({
-                        ...previous,
-                        [group.scope]: !nextOpen,
-                      }));
-                    }}
+        {/* Matrix view OR Single-column auto-grouped compact list */}
+        {viewMode === "matrix" && projects.length > 0 ? (
+          <SkillsProjectMatrix
+            skills={filterManagedSkills(mergedPrimarySkills, {
+              categoryFilter,
+              query,
+            })}
+            allSkillsForStats={mergedPrimarySkills}
+            projects={projects}
+            canWrite={canWrite}
+            supportsStandbyMode={supportsStandbyMode}
+            busyKey={updatingToggleKey}
+            onSelectSkill={(skill) => {
+              if (selectedSkill?.id === skill.id) return;
+              setSettledBySaveNonceByKey({});
+              setSelectedSkillId(skill.id);
+            }}
+            onSetGlobalMode={(skill, mode) => void handleSetGlobalMode(skill, mode)}
+            onSetProjectMode={(skill, projectId, mode) =>
+              void handleSetProjectMode(skill, projectId, mode)
+            }
+            onBulkProjectGlobalMode={(projectId, mode) =>
+              void handleBulkProjectGlobalMode(projectId, mode)
+            }
+            formatCategoryDisplay={formatCategoryDisplay}
+          />
+        ) : (
+          <div data-testid="skills-list" className="space-y-3">
+            {visibleGroups.length === 0 ? (
+              <div className="rounded-xl border border-border bg-card p-8 text-center text-xs text-muted-foreground">
+                {listLoading ? <T>Loading skills…</T> : <T>No skills match your search.</T>}
+              </div>
+            ) : (
+              visibleGroups.map((group) => {
+                const isOpen = hasActiveFilter || !collapsedGroups[group.scope];
+                return (
+                  <section
+                    key={group.scope}
+                    data-testid={`skills-group-${group.scope}`}
+                    className="overflow-hidden rounded-xl border border-border bg-card"
                   >
-                    <CollapsibleTrigger
-                      data-testid={`skills-group-trigger-${group.scope}`}
-                      className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/30 data-panel-open:[&_svg]:rotate-90"
+                    <Collapsible
+                      open={isOpen}
+                      onOpenChange={(nextOpen) => {
+                        if (hasActiveFilter) return;
+                        setCollapsedGroups((previous) => ({
+                          ...previous,
+                          [group.scope]: !nextOpen,
+                        }));
+                      }}
                     >
-                      <span className="flex items-center gap-1.5">
-                        <ChevronRightIcon
-                          aria-hidden
-                          className="size-3.5 shrink-0 transition-transform"
-                        />
-                        <span>{groupHeading(group.scope, group.skills.length)}</span>
-                      </span>
-                    </CollapsibleTrigger>
+                      <CollapsibleTrigger
+                        data-testid={`skills-group-trigger-${group.scope}`}
+                        className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/30 data-panel-open:[&_svg]:rotate-90"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <ChevronRightIcon
+                            aria-hidden
+                            className="size-3.5 shrink-0 transition-transform"
+                          />
+                          <span>{groupHeading(group.scope, group.skills.length)}</span>
+                        </span>
+                      </CollapsibleTrigger>
 
-                    <CollapsiblePanel>
-                      <div className="divide-y divide-border/60 border-t border-border/60">
-                        {group.skills.map((skill) => {
-                          const merged = mergedByPrimaryId.get(skill.id);
-                          const isSelected =
-                            selectedSkill?.id === skill.id ||
-                            (selectedMerged !== null && merged?.key === selectedMerged.key);
-                          const isActive = isSkillActiveInView(skill, effectiveProjectIdFilter);
-                          const isProjectView = effectiveProjectIdFilter !== null;
-                          const isGloballyOffInProjectView = isProjectView && !skill.enabled;
-                          const isEnabledInProject =
-                            effectiveProjectIdFilter !== null &&
-                            !skill.disabledProjectIds.includes(effectiveProjectIdFilter);
-                          const toggleKey = isProjectView
-                            ? `project:${effectiveProjectIdFilter}:${skill.id}`
-                            : `global:${skill.id}`;
-                          const humanTitle = resolveSkillHumanTitle(skill);
-                          const humanSummary = resolveSkillHumanSummary(skill);
-                          const explicitCategory = skill.catalogMeta?.category?.trim() || null;
-                          const isStarred = skill.catalogMeta?.starred === true;
-                          const showSlugSub =
-                            humanTitle.toLowerCase() !== skill.slug.toLowerCase() &&
-                            humanTitle.toLowerCase() !== skill.displayName.toLowerCase();
-                          const companionCount =
-                            merged?.companionFileCount ?? skill.companionFileCount ?? 0;
-                          const isMultiEngineSynced =
-                            merged !== undefined && merged.syncedGlobalLocations.length > 1;
+                      <CollapsiblePanel>
+                        <div className="divide-y divide-border/60 border-t border-border/60">
+                          {group.skills.map((skill) => {
+                            const merged = mergedByPrimaryId.get(skill.id);
+                            const isSelected =
+                              selectedSkill?.id === skill.id ||
+                              (selectedMerged !== null && merged?.key === selectedMerged.key);
+                            const effectiveMode = resolveEffectiveSkillMode(
+                              skill,
+                              effectiveProjectIdFilter,
+                            );
+                            const globalMode = resolveSkillGlobalMode(skill);
+                            const isActive = isSkillActiveInView(skill, effectiveProjectIdFilter);
+                            const isProjectView = effectiveProjectIdFilter !== null;
+                            const isGloballyOffInProjectView =
+                              isProjectView && globalMode === "disabled";
+                            const toggleKey = isProjectView
+                              ? `project:${effectiveProjectIdFilter}:${skill.id}`
+                              : `global:${skill.id}`;
+                            const humanTitle = resolveSkillHumanTitle(skill);
+                            const humanSummary = resolveSkillHumanSummary(skill);
+                            const explicitCategory = skill.catalogMeta?.category?.trim() || null;
+                            const isStarred = skill.catalogMeta?.starred === true;
+                            const showSlugSub =
+                              humanTitle.toLowerCase() !== skill.slug.toLowerCase() &&
+                              humanTitle.toLowerCase() !== skill.displayName.toLowerCase();
+                            const companionCount =
+                              merged?.companionFileCount ?? skill.companionFileCount ?? 0;
+                            const isMultiEngineSynced =
+                              merged !== undefined && merged.syncedGlobalLocations.length > 1;
+                            const projectOverrideCount = new Set([
+                              ...skill.disabledProjectIds,
+                              ...(skill.standbyProjectIds ?? []),
+                              ...(skill.autoProjectIds ?? []),
+                            ]).size;
 
-                          return (
-                            <div
-                              key={skill.id}
-                              data-testid={`skill-row-${skill.slug}`}
-                              data-skill-scope={skill.scope}
-                              data-skill-active={isActive ? "true" : "false"}
-                              className={cn(
-                                "flex items-center justify-between gap-2.5 px-4 py-2.5 transition-colors",
-                                isSelected ? "bg-primary/8" : "hover:bg-muted/30",
-                              )}
-                            >
-                              <button
-                                type="button"
-                                data-testid={`skill-star-button-${skill.slug}`}
-                                disabled={
-                                  !canWrite || !listReady || updatingMetaKey === `star:${skill.id}`
-                                }
-                                aria-label={
-                                  isStarred
-                                    ? gt("Remove {skill} from starred", { skill: humanTitle })
-                                    : gt("Star {skill}", { skill: humanTitle })
-                                }
-                                onClick={() => void handleToggleStar(skill)}
+                            return (
+                              <div
+                                key={skill.id}
+                                data-testid={`skill-row-${skill.slug}`}
+                                data-skill-scope={skill.scope}
+                                data-skill-mode={effectiveMode}
+                                data-skill-active={isActive ? "true" : "false"}
                                 className={cn(
-                                  "flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-40",
-                                  isStarred
-                                    ? "text-warning"
-                                    : "text-muted-foreground/45 hover:text-muted-foreground",
+                                  "flex items-center justify-between gap-2.5 px-4 py-2.5 transition-colors",
+                                  isSelected ? "bg-primary/8" : "hover:bg-muted/30",
                                 )}
                               >
-                                <StarIcon
-                                  aria-hidden
-                                  className={cn("size-3.5", isStarred && "fill-current")}
-                                />
-                              </button>
+                                <button
+                                  type="button"
+                                  data-testid={`skill-star-button-${skill.slug}`}
+                                  disabled={
+                                    !canWrite ||
+                                    !listReady ||
+                                    updatingMetaKey === `star:${skill.id}`
+                                  }
+                                  aria-label={
+                                    isStarred
+                                      ? gt("Remove {skill} from starred", { skill: humanTitle })
+                                      : gt("Star {skill}", { skill: humanTitle })
+                                  }
+                                  onClick={() => void handleToggleStar(skill)}
+                                  className={cn(
+                                    "flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-40",
+                                    isStarred
+                                      ? "text-warning"
+                                      : "text-muted-foreground/45 hover:text-muted-foreground",
+                                  )}
+                                >
+                                  <StarIcon
+                                    aria-hidden
+                                    className={cn("size-3.5", isStarred && "fill-current")}
+                                  />
+                                </button>
 
-                              <button
-                                type="button"
-                                data-testid={`skill-row-button-${skill.slug}`}
-                                className={cn(
-                                  "min-w-0 flex-1 cursor-pointer text-left outline-none",
-                                  !isActive && "opacity-60",
-                                )}
-                                onClick={() => {
-                                  if (selectedSkill?.id === skill.id) return;
-                                  setSettledBySaveNonceByKey({});
-                                  setSelectedSkillId(skill.id);
-                                }}
-                              >
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="truncate text-sm font-medium text-foreground">
-                                    {humanTitle}
-                                  </span>
-                                  {showSlugSub ? (
-                                    <span className="truncate font-mono text-3xs text-muted-foreground">
-                                      {skill.slug}
+                                <button
+                                  type="button"
+                                  data-testid={`skill-row-button-${skill.slug}`}
+                                  className={cn(
+                                    "min-w-0 flex-1 cursor-pointer text-left outline-none",
+                                    effectiveMode === "disabled" && "opacity-60",
+                                  )}
+                                  onClick={() => {
+                                    if (selectedSkill?.id === skill.id) return;
+                                    setSettledBySaveNonceByKey({});
+                                    setSelectedSkillId(skill.id);
+                                  }}
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="truncate text-sm font-medium text-foreground">
+                                      {humanTitle}
                                     </span>
+                                    {showSlugSub ? (
+                                      <span className="truncate font-mono text-3xs text-muted-foreground">
+                                        {skill.slug}
+                                      </span>
+                                    ) : null}
+                                    {explicitCategory ? (
+                                      <Badge variant="secondary" size="sm">
+                                        {formatCategoryDisplay(explicitCategory)}
+                                      </Badge>
+                                    ) : null}
+                                    {!isProjectView &&
+                                    skill.scope === "project" &&
+                                    skill.projectTitle ? (
+                                      <Badge variant="outline" size="sm">
+                                        <FolderIcon aria-hidden />
+                                        {skill.projectTitle}
+                                      </Badge>
+                                    ) : null}
+                                    {companionCount > 0 ? (
+                                      <Badge variant="outline" size="sm">
+                                        {gt("+{count} files", { count: companionCount })}
+                                      </Badge>
+                                    ) : null}
+                                    {isMultiEngineSynced ? (
+                                      <Badge variant="outline" size="sm">
+                                        <LayersIcon aria-hidden />
+                                        {`${merged.syncedGlobalLocations.length}/${ALL_GLOBAL_SKILL_LOCATIONS.length}`}
+                                      </Badge>
+                                    ) : null}
+                                    {!isProjectView && projectOverrideCount > 0 ? (
+                                      <span
+                                        data-testid={`skill-row-project-off-hint-${skill.slug}`}
+                                        className="shrink-0 text-2xs text-muted-foreground"
+                                      >
+                                        {gt(
+                                          "{count, plural, one {Custom in {count} project} other {Custom in {count} projects}}",
+                                          { count: projectOverrideCount },
+                                        )}
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  {humanSummary ? (
+                                    <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                                      {humanSummary}
+                                    </p>
                                   ) : null}
-                                  {explicitCategory ? (
-                                    <Badge variant="secondary" size="sm">
-                                      {formatCategoryDisplay(explicitCategory)}
-                                    </Badge>
+                                  {skill.catalogMeta?.whenToUse ? (
+                                    <p className="mt-0.5 truncate text-3xs text-muted-foreground/80">
+                                      {gt("When to use: {when}", {
+                                        when: skill.catalogMeta.whenToUse,
+                                      })}
+                                    </p>
                                   ) : null}
-                                  {!isProjectView &&
-                                  skill.scope === "project" &&
-                                  skill.projectTitle ? (
-                                    <Badge variant="outline" size="sm">
-                                      <FolderIcon aria-hidden />
-                                      {skill.projectTitle}
-                                    </Badge>
-                                  ) : null}
-                                  {companionCount > 0 ? (
-                                    <Badge variant="outline" size="sm">
-                                      {gt("+{count} files", { count: companionCount })}
-                                    </Badge>
-                                  ) : null}
-                                  {isMultiEngineSynced ? (
-                                    <Badge variant="outline" size="sm">
-                                      <LayersIcon aria-hidden />
-                                      {`${merged.syncedGlobalLocations.length}/${ALL_GLOBAL_SKILL_LOCATIONS.length}`}
-                                    </Badge>
-                                  ) : null}
-                                  {!isProjectView && skill.disabledProjectIds.length > 0 ? (
+                                </button>
+
+                                <div className="flex shrink-0 items-center gap-2">
+                                  {isGloballyOffInProjectView ? (
                                     <span
-                                      data-testid={`skill-row-project-off-hint-${skill.slug}`}
-                                      className="shrink-0 text-2xs text-muted-foreground"
+                                      data-testid={`skill-globally-off-label-${skill.slug}`}
+                                      className="text-2xs text-muted-foreground"
                                     >
-                                      {gt(
-                                        "{count, plural, one {Off in {count} project} other {Off in {count} projects}}",
-                                        { count: skill.disabledProjectIds.length },
-                                      )}
+                                      <T>Globally off</T>
                                     </span>
                                   ) : null}
-                                </div>
-                                {humanSummary ? (
-                                  <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                                    {humanSummary}
-                                  </p>
-                                ) : null}
-                                {skill.catalogMeta?.whenToUse ? (
-                                  <p className="mt-0.5 truncate text-3xs text-muted-foreground/80">
-                                    {gt("When to use: {when}", {
-                                      when: skill.catalogMeta.whenToUse,
-                                    })}
-                                  </p>
-                                ) : null}
-                              </button>
-
-                              <div className="flex shrink-0 items-center gap-2">
-                                {isGloballyOffInProjectView ? (
-                                  <span
-                                    data-testid={`skill-globally-off-label-${skill.slug}`}
-                                    className="text-2xs text-muted-foreground"
+                                  <div
+                                    role="radiogroup"
+                                    data-testid={
+                                      isProjectView
+                                        ? `skill-row-mode-${skill.slug}`
+                                        : `skill-global-mode-${skill.slug}`
+                                    }
+                                    aria-label={
+                                      isProjectView
+                                        ? gt("{skill} mode in {project}", {
+                                            skill: humanTitle,
+                                            project:
+                                              activeProject?.projectTitle ?? gt("this project"),
+                                          })
+                                        : gt("Global mode for {skill}", { skill: humanTitle })
+                                    }
+                                    className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-background/80 p-0.5"
                                   >
-                                    <T>Globally off</T>
-                                  </span>
-                                ) : null}
-                                {isProjectView ? (
-                                  <Switch
-                                    data-testid={`skill-row-toggle-${skill.slug}`}
-                                    checked={!isGloballyOffInProjectView && isEnabledInProject}
-                                    disabled={
-                                      !canWrite ||
-                                      isGloballyOffInProjectView ||
-                                      updatingToggleKey === toggleKey
-                                    }
-                                    aria-label={gt("Enable {skill} in {project}", {
-                                      skill: humanTitle,
-                                      project: activeProject?.projectTitle ?? gt("this project"),
-                                    })}
-                                    onCheckedChange={(checked) => {
-                                      if (effectiveProjectIdFilter === null) return;
-                                      void handleToggleProjectVisibility(
-                                        skill,
-                                        effectiveProjectIdFilter,
-                                        Boolean(checked),
+                                    {modeOptions.map((option) => {
+                                      const selected = effectiveMode === option;
+                                      const isDisabledControl =
+                                        !canWrite ||
+                                        isGloballyOffInProjectView ||
+                                        updatingToggleKey === toggleKey;
+                                      return (
+                                        <button
+                                          key={option}
+                                          type="button"
+                                          role="radio"
+                                          aria-checked={selected}
+                                          disabled={isDisabledControl}
+                                          data-testid={
+                                            isProjectView
+                                              ? `skill-row-mode-${skill.slug}-${option}`
+                                              : `skill-global-mode-${skill.slug}-${option}`
+                                          }
+                                          onClick={() => {
+                                            if (selected) return;
+                                            if (
+                                              isProjectView &&
+                                              effectiveProjectIdFilter !== null
+                                            ) {
+                                              void handleSetProjectMode(
+                                                skill,
+                                                effectiveProjectIdFilter,
+                                                option,
+                                              );
+                                            } else {
+                                              void handleSetGlobalMode(skill, option);
+                                            }
+                                          }}
+                                          className={cn(
+                                            "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-2xs transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                                            selected
+                                              ? option === "auto"
+                                                ? "bg-success/15 font-medium text-foreground"
+                                                : option === "standby"
+                                                  ? "bg-info/15 font-medium text-foreground"
+                                                  : "bg-muted font-medium text-foreground"
+                                              : "text-muted-foreground hover:text-foreground",
+                                          )}
+                                        >
+                                          <span
+                                            aria-hidden
+                                            className={cn(
+                                              "size-1.5 rounded-full",
+                                              option === "auto"
+                                                ? "bg-success"
+                                                : option === "standby"
+                                                  ? "bg-info"
+                                                  : "bg-muted-foreground/50",
+                                            )}
+                                          />
+                                          <span>
+                                            {option === "auto" ? (
+                                              <T>Auto</T>
+                                            ) : option === "standby" ? (
+                                              <T>Standby</T>
+                                            ) : (
+                                              <T>Off</T>
+                                            )}
+                                          </span>
+                                        </button>
                                       );
-                                    }}
-                                  />
-                                ) : (
-                                  <Switch
-                                    data-testid={`skill-global-toggle-${skill.slug}`}
-                                    checked={skill.enabled}
-                                    disabled={!canWrite || updatingToggleKey === toggleKey}
-                                    aria-label={gt("Enable {skill} globally", {
-                                      skill: humanTitle,
                                     })}
-                                    onCheckedChange={(checked) =>
-                                      void handleToggleGlobalEnabled(skill, Boolean(checked))
-                                    }
-                                  />
-                                )}
+                                  </div>
+                                </div>
                               </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </CollapsiblePanel>
-                  </Collapsible>
-                </section>
-              );
-            })
-          )}
-        </div>
+                            );
+                          })}
+                        </div>
+                      </CollapsiblePanel>
+                    </Collapsible>
+                  </section>
+                );
+              })
+            )}
+          </div>
+        )}
       </div>
 
       {/* Right slide-over detail drawer */}
@@ -1836,23 +2067,64 @@ export function AgentSkillsSettingsPanel({
                 </div>
                 <div className="flex items-center justify-between gap-3 pt-1 text-xs">
                   <span className="text-muted-foreground">
-                    <T>Global switch</T>
+                    <T>Global mode</T>
                   </span>
-                  <div className="flex items-center gap-2">
-                    <span className="text-2xs text-muted-foreground">
-                      {selectedSkill.enabled ? <T>On</T> : <T>Off</T>}
-                    </span>
-                    <Switch
-                      data-testid="skill-drawer-global-toggle"
-                      checked={selectedSkill.enabled}
-                      disabled={!canWrite || updatingToggleKey === `global:${selectedSkill.id}`}
-                      aria-label={gt("Enable {skill} globally", {
-                        skill: resolveSkillHumanTitle(selectedSkill),
-                      })}
-                      onCheckedChange={(checked) =>
-                        void handleToggleGlobalEnabled(selectedSkill, Boolean(checked))
-                      }
-                    />
+                  <div
+                    role="radiogroup"
+                    data-testid="skill-drawer-global-mode"
+                    aria-label={gt("Global mode for {skill}", {
+                      skill: resolveSkillHumanTitle(selectedSkill),
+                    })}
+                    className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-background/80 p-0.5"
+                  >
+                    {modeOptions.map((option) => {
+                      const currentGlobalMode = resolveSkillGlobalMode(selectedSkill);
+                      const selected = currentGlobalMode === option;
+                      return (
+                        <button
+                          key={option}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          disabled={!canWrite || updatingToggleKey === `global:${selectedSkill.id}`}
+                          data-testid={`skill-drawer-global-mode-${option}`}
+                          onClick={() => {
+                            if (!selected) void handleSetGlobalMode(selectedSkill, option);
+                          }}
+                          className={cn(
+                            "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-2xs transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                            selected
+                              ? option === "auto"
+                                ? "bg-success/15 font-medium text-foreground"
+                                : option === "standby"
+                                  ? "bg-info/15 font-medium text-foreground"
+                                  : "bg-muted font-medium text-foreground"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          <span
+                            aria-hidden
+                            className={cn(
+                              "size-1.5 rounded-full",
+                              option === "auto"
+                                ? "bg-success"
+                                : option === "standby"
+                                  ? "bg-info"
+                                  : "bg-muted-foreground/50",
+                            )}
+                          />
+                          <span>
+                            {option === "auto" ? (
+                              <T>Auto</T>
+                            ) : option === "standby" ? (
+                              <T>Standby</T>
+                            ) : (
+                              <T>Off</T>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               </SheetHeader>
@@ -2337,14 +2609,14 @@ export function AgentSkillsSettingsPanel({
                     </p>
                   </div>
 
-                  {!selectedSkill.enabled ? (
+                  {resolveSkillGlobalMode(selectedSkill) === "disabled" ? (
                     <p
                       data-testid="skill-drawer-globally-off-notice"
                       className="rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-2xs text-muted-foreground"
                     >
                       <T>
-                        This skill is currently turned off globally. Turn on the global switch above
-                        to use it in projects.
+                        This skill is currently turned off globally. Switch its global mode to Auto
+                        or Standby above to use it in projects.
                       </T>
                     </p>
                   ) : null}
@@ -2356,18 +2628,25 @@ export function AgentSkillsSettingsPanel({
                   ) : (
                     <div className="space-y-1.5">
                       {drawerProjects.map((project) => {
-                        const isBlockedInProject = selectedSkill.disabledProjectIds.includes(
+                        const globalLockedOff =
+                          selectedSkill.scope !== "project" &&
+                          resolveSkillGlobalMode(selectedSkill) === "disabled";
+                        const effectiveProjectMode = resolveEffectiveSkillMode(
+                          selectedSkill,
                           project.projectId,
                         );
-                        const enabledInProject = selectedSkill.enabled && !isBlockedInProject;
+                        const overridden = isSkillModeOverriddenInProject(
+                          selectedSkill,
+                          project.projectId,
+                        );
                         const toggleKey = `project:${project.projectId}:${selectedSkill.id}`;
                         return (
                           <div
                             key={project.projectId}
                             data-testid={`skill-project-toggle-row-${project.projectId}`}
-                            className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-background/60 px-3 py-2"
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2"
                           >
-                            <div className="min-w-0">
+                            <div className="min-w-0 flex-1">
                               <p className="truncate font-medium text-foreground">
                                 {project.projectTitle}
                               </p>
@@ -2375,30 +2654,84 @@ export function AgentSkillsSettingsPanel({
                                 {project.workspaceRoot}
                               </p>
                             </div>
-                            <div className="flex shrink-0 items-center gap-2">
-                              <span className="text-3xs text-muted-foreground">
-                                {enabledInProject ? <T>On</T> : <T>Off</T>}
-                              </span>
-                              <Switch
-                                data-testid={`skill-project-toggle-${project.projectId}`}
-                                checked={enabledInProject}
-                                disabled={
-                                  !canWrite ||
-                                  !selectedSkill.enabled ||
-                                  updatingToggleKey === toggleKey
-                                }
-                                aria-label={gt("Enable {skill} in {project}", {
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {overridden &&
+                              selectedSkill.scope !== "project" &&
+                              !globalLockedOff ? (
+                                <Button
+                                  type="button"
+                                  size="icon-xs"
+                                  variant="ghost"
+                                  disabled={!canWrite || updatingToggleKey === toggleKey}
+                                  data-testid={`skill-project-reset-${project.projectId}`}
+                                  aria-label={gt("Reset {project} to follow global mode", {
+                                    project: project.projectTitle,
+                                  })}
+                                  onClick={() =>
+                                    void handleSetProjectMode(
+                                      selectedSkill,
+                                      project.projectId,
+                                      "inherit",
+                                    )
+                                  }
+                                >
+                                  <RotateCcwIcon aria-hidden className="size-3" />
+                                </Button>
+                              ) : null}
+                              <div
+                                role="radiogroup"
+                                data-testid={`skill-project-mode-${project.projectId}`}
+                                aria-label={gt("{skill} mode in {project}", {
                                   skill: resolveSkillHumanTitle(selectedSkill),
                                   project: project.projectTitle,
                                 })}
-                                onCheckedChange={(checked) =>
-                                  void handleToggleProjectVisibility(
-                                    selectedSkill,
-                                    project.projectId,
-                                    Boolean(checked),
-                                  )
-                                }
-                              />
+                                className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-background p-0.5"
+                              >
+                                {modeOptions.map((option) => {
+                                  const selected = effectiveProjectMode === option;
+                                  return (
+                                    <button
+                                      key={option}
+                                      type="button"
+                                      role="radio"
+                                      aria-checked={selected}
+                                      disabled={
+                                        !canWrite ||
+                                        globalLockedOff ||
+                                        updatingToggleKey === toggleKey
+                                      }
+                                      data-testid={`skill-project-mode-${project.projectId}-${option}`}
+                                      onClick={() => {
+                                        if (!selected) {
+                                          void handleSetProjectMode(
+                                            selectedSkill,
+                                            project.projectId,
+                                            option,
+                                          );
+                                        }
+                                      }}
+                                      className={cn(
+                                        "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-2xs transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                                        selected
+                                          ? option === "auto"
+                                            ? "bg-success/15 font-medium text-foreground"
+                                            : option === "standby"
+                                              ? "bg-info/15 font-medium text-foreground"
+                                              : "bg-muted font-medium text-foreground"
+                                          : "text-muted-foreground hover:text-foreground",
+                                      )}
+                                    >
+                                      {option === "auto" ? (
+                                        <T>Auto</T>
+                                      ) : option === "standby" ? (
+                                        <T>Standby</T>
+                                      ) : (
+                                        <T>Off</T>
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
                             </div>
                           </div>
                         );
@@ -2522,6 +2855,7 @@ export function AgentSkillsSettingsPanel({
         onOpenChange={setImportDialogOpen}
         projects={projects}
         defaultProjectId={effectiveProjectIdFilter}
+        supportsStandbyMode={supportsStandbyMode}
         submitting={importing}
         onSubmit={handleImportSkill}
       />

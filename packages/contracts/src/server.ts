@@ -134,6 +134,8 @@ export const ServerProviderSkill = Schema.Struct({
   userInvocable: Schema.optional(Schema.Boolean),
   /** True only when T3's Skills Panel policy turned a provider-enabled skill off (`true -> false`). */
   disabledByPolicy: Schema.optional(Schema.Boolean),
+  /** True when T3's Skills Panel policy holds a skill in 0-token standby (hidden from auto-load, callable on demand). */
+  standbyByPolicy: Schema.optional(Schema.Boolean),
 });
 export type ServerProviderSkill = typeof ServerProviderSkill.Type;
 

@@ -298,6 +298,7 @@ import {
 import {
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
+  resolveSkillInvokeToken,
 } from "@t3tools/client-runtime/providerSkills";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { Kbd } from "../ui/kbd";
@@ -2304,7 +2305,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return;
     }
     if (item.type === "skill") {
-      const replacement = `$${item.skill.name} `;
+      const replacement = `$${resolveSkillInvokeToken(item.skill)} `;
       const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
         snapshot.value,
         trigger.rangeEnd,
@@ -2885,10 +2886,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     : composerControlsCollapsed
       ? 0
       : expandedControlsIconOnlyBlockCount;
+  const handleInsertPickedSkillStable = useStableCallback((skillName: string) => {
+    const trimmed = skillName.trim();
+    if (!trimmed) return;
+    insertComposerTextStable(`$${trimmed} `, "cursor", {
+      ensureLeadingBoundary: true,
+    });
+  });
+
   const composerControls = (
     <ComposerControlsBar
       environmentId={environmentId}
       workspaceCwd={gitCwd}
+      projectId={activeProjectId ?? activeThread?.projectId ?? null}
+      threadId={routeKind === "server" ? activeThreadId : null}
+      threadToolOverrides={activeThread?.toolOverrides}
+      selectedProviderSkills={selectedProviderSkills}
+      onInsertSkill={handleInsertPickedSkillStable}
       routeKind={routeKind}
       routeThreadRef={routeThreadRef}
       draftId={draftId}

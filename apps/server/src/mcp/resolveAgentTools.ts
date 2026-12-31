@@ -20,6 +20,8 @@ import {
   isSkillMatchedByDisabledList,
   normalizeSkillDisableKey,
   resolveEffectiveDisabledSkills,
+  resolveSkillActivationModeForSkill,
+  type SkillPolicySettings,
 } from "../skills/skillDisableFilter.ts";
 
 export interface ResolveAgentToolsOptions {
@@ -48,14 +50,23 @@ function buildThreadSkillOverrideMap(
 
 function evaluateGroupedSkillAvailability(
   skill: { readonly name: string; readonly nameKey: string; readonly paths: ReadonlyArray<string> },
-  baseDisabledSkills: ReadonlyArray<string>,
+  projectDisabledSkills: ReadonlyArray<string>,
+  settings: SkillPolicySettings,
+  projectId: ProjectId | null,
   threadOverrideByName: ReadonlyMap<string, boolean>,
 ): { readonly settingsEnabled: boolean; readonly enabled: boolean } {
-  const settingsEnabled =
-    !isSkillDisabled(baseDisabledSkills, skill.name) &&
-    !skill.paths.some((path) =>
-      isSkillMatchedByDisabledList({ name: skill.name, path }, baseDisabledSkills),
+  const legacyDisabled =
+    isSkillDisabled(projectDisabledSkills, skill.name) ||
+    skill.paths.some((path) =>
+      isSkillMatchedByDisabledList({ name: skill.name, path }, projectDisabledSkills),
     );
+  const policyMode = resolveSkillActivationModeForSkill({
+    settings,
+    name: skill.name,
+    paths: skill.paths,
+    projectId,
+  });
+  const settingsEnabled = !legacyDisabled && policyMode === "auto";
   const explicitOverride = threadOverrideByName.get(skill.nameKey);
   return {
     settingsEnabled,
@@ -113,7 +124,10 @@ function collectDiscoveredSkills(
 }
 
 function resolveDisabledSkillsWithThreadOverrides(input: {
+  readonly projectDisabledSkills: ReadonlyArray<string>;
   readonly baseDisabledSkills: ReadonlyArray<string>;
+  readonly settings: SkillPolicySettings;
+  readonly projectId: ProjectId | null;
   readonly threadOverrides: ThreadToolOverrides | undefined;
   readonly providers:
     | ReadonlyArray<Pick<ServerProvider, "skills" | "workspaceSnapshots">>
@@ -148,7 +162,9 @@ function resolveDisabledSkillsWithThreadOverrides(input: {
     }
     const availability = evaluateGroupedSkillAvailability(
       skill,
-      input.baseDisabledSkills,
+      input.projectDisabledSkills,
+      input.settings,
+      input.projectId,
       threadOverrideByName,
     );
     if (availability.enabled) {
@@ -219,7 +235,10 @@ export function resolveAgentTools(
   );
   const effective = applyThreadToolOverrides(project, threadOverrides);
   const finalDisabledSkills = resolveDisabledSkillsWithThreadOverrides({
+    projectDisabledSkills: project.disabledSkills,
     baseDisabledSkills,
+    settings,
+    projectId,
     threadOverrides,
     providers: options?.providers,
     cwd: options?.cwd,
@@ -266,11 +285,6 @@ export function listAgentTools(input: {
   readonly cwd?: string | undefined;
 }): AgentToolsList {
   const project = resolveProjectSettings(input.settings, input.projectId).settings;
-  const rawProjectDisabledSkills = resolveEffectiveDisabledSkills(
-    project.disabledSkills,
-    input.settings,
-    input.projectId,
-  );
   const effective = applyThreadToolOverrides(project, input.overrides);
   const threadOverrideByName = buildThreadSkillOverrideMap(input.overrides);
   const projectEntries =
@@ -324,7 +338,9 @@ export function listAgentTools(input: {
       .map((skill): AgentToolsSkill => {
         const { settingsEnabled, enabled } = evaluateGroupedSkillAvailability(
           skill,
-          rawProjectDisabledSkills,
+          project.disabledSkills,
+          input.settings,
+          input.projectId,
           threadOverrideByName,
         );
         return {

@@ -38,14 +38,46 @@ export function dedupeProviderSkillsByName(
   });
 }
 
+const INVOCABLE_SKILL_TOKEN_REGEX =
+  /^(?![0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?$)(?=[a-zA-Z0-9:_-]*[a-zA-Z])[a-zA-Z0-9][a-zA-Z0-9:_-]{0,63}$/;
+
+export function isInvocableSkillToken(value: string): boolean {
+  return INVOCABLE_SKILL_TOKEN_REGEX.test(value);
+}
+
+/**
+ * Resolves a single-token `$skill` identifier that both providers and server-side
+ * standby expansion parse unambiguously. Falls back to the skill's stable folder slug
+ * when the display/YAML name contains spaces or unsupported punctuation.
+ */
+export function resolveSkillInvokeToken(skill: {
+  readonly name: string;
+  readonly slug?: string | null | undefined;
+  readonly path?: string | null | undefined;
+}): string {
+  const trimmedName = skill.name.trim();
+  if (isInvocableSkillToken(trimmedName)) {
+    return trimmedName;
+  }
+  const trimmedSlug = skill.slug?.trim();
+  if (trimmedSlug && isInvocableSkillToken(trimmedSlug)) {
+    return trimmedSlug;
+  }
+  const pathSlug = skill.path ? extractProviderSkillFolderSlug(skill.path) : null;
+  if (pathSlug && isInvocableSkillToken(pathSlug)) {
+    return pathSlug;
+  }
+  return trimmedSlug || trimmedName;
+}
+
 /**
  * Exclude disabled and agent-only skills (Claude Code's `user-invocable: false`).
- * Skills the agent cannot start on its own can still be invoked by users in the provider's native form.
+ * Skills held in 0-token standby (`standbyByPolicy: true`) remain user-invocable on demand.
  */
 export function isProviderSkillUserInvocable(
-  skill: Pick<ServerProviderSkill, "enabled" | "userInvocable">,
+  skill: Pick<ServerProviderSkill, "enabled" | "userInvocable" | "standbyByPolicy">,
 ): boolean {
-  return skill.enabled && skill.userInvocable !== false;
+  return (skill.enabled || skill.standbyByPolicy === true) && skill.userInvocable !== false;
 }
 
 export function getProviderSkillsForSlashMenu(
@@ -132,7 +164,10 @@ export interface ResolveProviderSkillsOptions {
           | "disabledSkills"
           | "projectSettingsOverrides"
           | "disabledGlobalSkillNames"
+          | "standbyGlobalSkillNames"
           | "disabledSkillsByProject"
+          | "standbySkillsByProject"
+          | "autoSkillsByProject"
         >
       >
     | null
@@ -214,32 +249,32 @@ function applySkillDisablePolicy(
   const settings = options?.settings;
   const projectId = resolveProjectIdForSkills(cwd, options);
 
-  const baseDisabledSet = new Set<string>();
-  if (settings) {
-    for (const name of settings.disabledGlobalSkillNames ?? []) {
+  const hardDisabledSet = new Set<string>();
+  const globalStandbySet = new Set<string>();
+  const projectStandbySet = new Set<string>();
+  const projectAutoSet = new Set<string>();
+  const addNormalized = (target: Set<string>, entries: ReadonlyArray<string> | undefined) => {
+    if (!entries) return;
+    for (const name of entries) {
       const normalized = name.trim().toLowerCase();
       if (normalized.length > 0) {
-        baseDisabledSet.add(normalized);
+        target.add(normalized);
       }
     }
+  };
+  if (settings) {
+    addNormalized(hardDisabledSet, settings.disabledGlobalSkillNames);
+    addNormalized(globalStandbySet, settings.standbyGlobalSkillNames);
     if (projectId) {
-      for (const name of settings.disabledSkillsByProject?.[projectId] ?? []) {
-        const normalized = name.trim().toLowerCase();
-        if (normalized.length > 0) {
-          baseDisabledSet.add(normalized);
-        }
-      }
+      addNormalized(hardDisabledSet, settings.disabledSkillsByProject?.[projectId]);
+      addNormalized(projectStandbySet, settings.standbySkillsByProject?.[projectId]);
+      addNormalized(projectAutoSet, settings.autoSkillsByProject?.[projectId]);
     }
     const projectDisabled = mergeProjectDisabledSkills(
       settings.disabledSkills ?? [],
       projectId ? settings.projectSettingsOverrides?.[projectId]?.disabledSkills : undefined,
     );
-    for (const name of projectDisabled) {
-      const normalized = name.trim().toLowerCase();
-      if (normalized.length > 0) {
-        baseDisabledSet.add(normalized);
-      }
-    }
+    addNormalized(hardDisabledSet, projectDisabled);
   }
 
   const threadOverrideByName = new Map<string, boolean>();
@@ -250,8 +285,17 @@ function applySkillDisablePolicy(
     }
   }
 
-  const hasPolicyDisabledSkill = skills.some((skill) => skill.disabledByPolicy === true);
-  if (baseDisabledSet.size === 0 && threadOverrideByName.size === 0 && !hasPolicyDisabledSkill) {
+  const hasPolicyFlaggedSkill = skills.some(
+    (skill) => skill.disabledByPolicy === true || skill.standbyByPolicy === true,
+  );
+  if (
+    hardDisabledSet.size === 0 &&
+    globalStandbySet.size === 0 &&
+    projectStandbySet.size === 0 &&
+    projectAutoSet.size === 0 &&
+    threadOverrideByName.size === 0 &&
+    !hasPolicyFlaggedSkill
+  ) {
     return skills;
   }
 
@@ -288,6 +332,23 @@ function applySkillDisablePolicy(
     }
   }
 
+  const matchesAggregatedSet = (
+    skill: ServerProviderSkill,
+    aggregatedPaths: ReadonlySet<string> | undefined,
+    set: ReadonlySet<string>,
+  ): boolean => {
+    if (set.size === 0) return false;
+    if (isSkillMatchedBySet(skill, set)) return true;
+    if (!aggregatedPaths) return false;
+    for (const pathValue of aggregatedPaths) {
+      const slug = extractProviderSkillFolderSlug(pathValue);
+      if (slug !== null && set.has(slug)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   let changed = false;
   const filtered = skills.map((skill) => {
     // Only skills transitioned true -> false by T3 policy (`disabledByPolicy: true`) can be
@@ -297,23 +358,26 @@ function applySkillDisablePolicy(
     }
     const normalizedName = skill.name.trim().toLowerCase();
     const aggregatedPaths = pathsByNameKey.get(normalizedName);
-    let settingsDisabled = isSkillMatchedBySet(skill, baseDisabledSet);
-    if (!settingsDisabled && aggregatedPaths) {
-      for (const pathValue of aggregatedPaths) {
-        const slug = extractProviderSkillFolderSlug(pathValue);
-        if (slug !== null && baseDisabledSet.has(slug)) {
-          settingsDisabled = true;
-          break;
-        }
-      }
-    }
+    const settingsDisabled = matchesAggregatedSet(skill, aggregatedPaths, hardDisabledSet);
+    const settingsStandby =
+      !settingsDisabled &&
+      (matchesAggregatedSet(skill, aggregatedPaths, projectStandbySet) ||
+        (!matchesAggregatedSet(skill, aggregatedPaths, projectAutoSet) &&
+          matchesAggregatedSet(skill, aggregatedPaths, globalStandbySet)));
     const explicitOverride = threadOverrideByName.get(normalizedName);
-    const finalEnabled = explicitOverride !== undefined ? explicitOverride : !settingsDisabled;
-    if (skill.enabled === finalEnabled) {
+    const finalEnabled =
+      explicitOverride !== undefined ? explicitOverride : !settingsDisabled && !settingsStandby;
+    const finalStandby = explicitOverride === undefined && settingsStandby;
+    const currentStandby = skill.standbyByPolicy === true;
+    if (skill.enabled === finalEnabled && currentStandby === finalStandby) {
       return skill;
     }
     changed = true;
-    return { ...skill, enabled: finalEnabled };
+    if (finalStandby) {
+      return { ...skill, enabled: false, disabledByPolicy: true, standbyByPolicy: true };
+    }
+    const { standbyByPolicy: _removedStandby, ...rest } = skill;
+    return { ...rest, enabled: finalEnabled };
   });
   return changed ? filtered : skills;
 }

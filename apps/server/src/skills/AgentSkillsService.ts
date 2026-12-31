@@ -10,6 +10,7 @@ import {
   AgentSkillError,
   estimateAgentSkillCatalogTokens,
   isValidAgentSkillSlug,
+  type AgentSkillActivationMode,
   type AgentSkillCatalogMeta,
   type AgentSkillProvider,
   type AgentSkillTarget,
@@ -28,18 +29,22 @@ import {
   type ManagedAgentSkillSummary,
   type ProjectAgentSkillLocation,
   type ProjectId,
+  type ProviderDriverKind,
   type ReadAgentSkillInput,
   type ReadAgentSkillResult,
   type ServerSettings,
   type SyncGlobalAgentSkillInput,
   type SyncGlobalAgentSkillResult,
+  type ThreadToolOverrides,
   type UpdateAgentSkillCatalogMetaInput,
   type UpdateAgentSkillCatalogMetaResult,
   type WriteAgentSkillInput,
   type WriteAgentSkillResult,
 } from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import { isSkillDisabled } from "@t3tools/shared/agentTools";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -63,7 +68,16 @@ import {
   sanitizeCatalogMeta,
   skillCatalogKeyForTarget,
 } from "./skillCatalogAnalyzer.ts";
-import { normalizeSkillDisableKey } from "./skillDisableFilter.ts";
+import {
+  normalizeSkillDisableKey,
+  resolveSkillActivationModeForSkill,
+} from "./skillDisableFilter.ts";
+import {
+  ON_DEMAND_SKILL_MAX_COUNT,
+  extractInvokedSkillTokens,
+  formatOnDemandStandbySkillsContext,
+  type OnDemandStandbySkillPayload,
+} from "./standbySkillPrompt.ts";
 import {
   decodeStrictBase64,
   extractSkillFilesFromZipBuffer,
@@ -244,28 +258,32 @@ function formatTargetLabel(target: AgentSkillTarget): string {
   return formatSkillId(target);
 }
 
-function isSkillDisabledGlobally(
-  settings: Pick<ServerSettings, "disabledGlobalSkillNames">,
+function resolveGlobalSkillMode(
+  settings: Pick<ServerSettings, "disabledGlobalSkillNames" | "standbyGlobalSkillNames">,
   name: string,
   slug: string,
-): boolean {
-  const nameKey = normalizeSkillDisableKey(name);
-  const slugKey = normalizeSkillDisableKey(slug);
-  return settings.disabledGlobalSkillNames.some((entry) => {
-    const key = normalizeSkillDisableKey(entry);
-    return key === nameKey || key === slugKey;
+): AgentSkillActivationMode {
+  return resolveSkillActivationModeForSkill({
+    settings: {
+      disabledGlobalSkillNames: settings.disabledGlobalSkillNames,
+      standbyGlobalSkillNames: settings.standbyGlobalSkillNames,
+      disabledSkillsByProject: {},
+    },
+    name,
+    slug,
+    projectId: null,
   });
 }
 
-function disabledProjectIdsForSkill(
-  settings: Pick<ServerSettings, "disabledSkillsByProject">,
+function projectIdsMatchingSkill(
+  record: Readonly<Record<string, ReadonlyArray<string>>>,
   name: string,
   slug: string,
 ): ReadonlyArray<ProjectId> {
   const nameKey = normalizeSkillDisableKey(name);
   const slugKey = normalizeSkillDisableKey(slug);
   const ids: ProjectId[] = [];
-  for (const [projectId, entries] of Object.entries(settings.disabledSkillsByProject)) {
+  for (const [projectId, entries] of Object.entries(record)) {
     const matched = entries.some((entry) => {
       const key = normalizeSkillDisableKey(entry);
       return key === nameKey || key === slugKey;
@@ -304,6 +322,12 @@ export class AgentSkillsService extends Context.Service<
     readonly syncGlobalSkill: (
       input: SyncGlobalAgentSkillInput,
     ) => Effect.Effect<SyncGlobalAgentSkillResult, AgentSkillError>;
+    readonly buildOnDemandStandbySkillContext: (input: {
+      readonly text: string | ReadonlyArray<string>;
+      readonly projectId: ProjectId | null;
+      readonly toolOverrides?: ThreadToolOverrides | undefined;
+      readonly providerDriver?: ProviderDriverKind | undefined;
+    }) => Effect.Effect<string>;
   }
 >()("t3/skills/AgentSkillsService") {}
 
@@ -333,6 +357,11 @@ export interface AgentSkillsServiceOptions {
     readonly content: string;
     readonly locale?: string | undefined;
   }) => Effect.Effect<Partial<AgentSkillCatalogMeta> | null>;
+  /** Optional test hook invoked whenever standby lookup reads a skill header or full body. */
+  readonly onStandbySkillFileAccess?: (input: {
+    readonly kind: "header" | "body";
+    readonly skillFile: string;
+  }) => void;
 }
 
 const isNodeErrorCode = (error: unknown, code: string): boolean =>
@@ -364,6 +393,10 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
 
   const pathLocks = new Map<string, Semaphore.Semaphore>();
   const pathLocksGuard = yield* Semaphore.make(1);
+  const frontmatterNameCache = new Map<
+    string,
+    { readonly mtimeMs: bigint; readonly size: bigint; readonly name: string }
+  >();
   const renameSync = options?.renameSync ?? NodeFS.renameSync;
   let stagingNonce = 0;
 
@@ -1323,13 +1356,19 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
 
     const contentHash = computeContentHashSync(fileInfo.content);
     const meta = parseSkillFrontmatter(fileInfo.content, input.target.skillSlug);
-    const globallyDisabled = isSkillDisabledGlobally(
-      input.settings,
+    const globalMode = resolveGlobalSkillMode(input.settings, meta.name, input.target.skillSlug);
+    const disabledProjectIds = projectIdsMatchingSkill(
+      input.settings.disabledSkillsByProject,
       meta.name,
       input.target.skillSlug,
     );
-    const disabledProjectIds = disabledProjectIdsForSkill(
-      input.settings,
+    const standbyProjectIds = projectIdsMatchingSkill(
+      input.settings.standbySkillsByProject,
+      meta.name,
+      input.target.skillSlug,
+    );
+    const autoProjectIds = projectIdsMatchingSkill(
+      input.settings.autoSkillsByProject,
       meta.name,
       input.target.skillSlug,
     );
@@ -1350,8 +1389,11 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
       ...(input.root.projectId !== undefined ? { projectId: input.root.projectId } : {}),
       ...(input.root.projectTitle !== undefined ? { projectTitle: input.root.projectTitle } : {}),
       writable: input.root.writable,
-      enabled: !globallyDisabled,
+      enabled: globalMode === "auto",
+      globalMode,
       disabledProjectIds,
+      standbyProjectIds,
+      autoProjectIds,
       estimatedCatalogTokens: estimateAgentSkillCatalogTokens(meta.name, meta.description),
       sizeBytes: fileInfo.sizeBytes,
       lineCount: countLines(fileInfo.content),
@@ -1515,9 +1557,12 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
 
     let totalCatalogTokens = 0;
     let enabledCatalogTokens = 0;
+    let standbyCount = 0;
     for (const skill of skills) {
       totalCatalogTokens += skill.estimatedCatalogTokens;
-      if (skill.enabled) {
+      if (skill.globalMode === "standby") {
+        standbyCount += 1;
+      } else if (skill.enabled) {
         enabledCatalogTokens += skill.estimatedCatalogTokens;
       }
     }
@@ -1527,6 +1572,7 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
       projects: projectSummaries,
       totalCatalogTokens,
       enabledCatalogTokens,
+      standbyCount,
     };
   });
 
@@ -2012,13 +2058,23 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
                   });
                 }
                 const meta = parseSkillFrontmatter(input.content, item.plan.target.skillSlug);
-                const globallyDisabled = isSkillDisabledGlobally(
+                const globalMode = resolveGlobalSkillMode(
                   settings,
                   meta.name,
                   item.plan.target.skillSlug,
                 );
-                const disabledProjectIds = disabledProjectIdsForSkill(
-                  settings,
+                const disabledProjectIds = projectIdsMatchingSkill(
+                  settings.disabledSkillsByProject,
+                  meta.name,
+                  item.plan.target.skillSlug,
+                );
+                const standbyProjectIds = projectIdsMatchingSkill(
+                  settings.standbySkillsByProject,
+                  meta.name,
+                  item.plan.target.skillSlug,
+                );
+                const autoProjectIds = projectIdsMatchingSkill(
+                  settings.autoSkillsByProject,
                   meta.name,
                   item.plan.target.skillSlug,
                 );
@@ -2041,8 +2097,11 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
                     ? { projectTitle: item.plan.latestRoot.projectTitle }
                     : {}),
                   writable: item.plan.latestRoot.writable,
-                  enabled: !globallyDisabled,
+                  enabled: globalMode === "auto",
+                  globalMode,
                   disabledProjectIds,
+                  standbyProjectIds,
+                  autoProjectIds,
                   estimatedCatalogTokens: estimateAgentSkillCatalogTokens(
                     meta.name,
                     meta.description,
@@ -2934,7 +2993,7 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
     const nowMs = yield* Clock.currentTimeMillis;
     const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
 
-    const importedSummaries = yield* runWithAllLocks(
+    const { importedSummaries, updatedPolicySettings } = yield* runWithAllLocks(
       sortedTargets.map((target) => formatSkillId(target)),
       Effect.gen(function* () {
         const settings = yield* serverSettings.getSettings.pipe(
@@ -2956,36 +3015,43 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
           resolvedEntries.push({ target, root, targetLabel: label });
         }
 
+        const newlyCreatedTargets: Array<{
+          readonly root: ResolvedSkillRoot;
+          readonly targetLabel: string;
+        }> = [];
+
         // Refuse to overwrite an existing skill with a degraded SKILL.md-only GitHub fallback,
         // which would silently strip companion scripts or references.
-        if (prepared.partialFallback === true) {
-          yield* Effect.try({
-            try: () => {
-              for (const entry of resolvedEntries) {
-                const checked = verifySafeRootAndFilePath({
-                  platform,
-                  rootDir: entry.root.rootDir,
-                  boundaryDir: entry.root.boundaryDir,
-                  slug: prepared.slug,
+        yield* Effect.try({
+          try: () => {
+            for (const entry of resolvedEntries) {
+              const checked = verifySafeRootAndFilePath({
+                platform,
+                rootDir: entry.root.rootDir,
+                boundaryDir: entry.root.boundaryDir,
+                slug: prepared.slug,
+                targetLabel: entry.targetLabel,
+                requireExistingRoot: true,
+              });
+              const existedBefore = checked.rootExists && lstatOrNull(checked.skillDir) !== null;
+              if (prepared.partialFallback === true && existedBefore) {
+                throw new AgentSkillError({
+                  code: "network_error",
                   targetLabel: entry.targetLabel,
-                  requireExistingRoot: true,
+                  detail:
+                    "GitHub repository archive download failed; refused to overwrite an existing skill with SKILL.md-only fallback to preserve companion files.",
                 });
-                if (checked.rootExists && lstatOrNull(checked.skillDir) !== null) {
-                  throw new AgentSkillError({
-                    code: "network_error",
-                    targetLabel: entry.targetLabel,
-                    detail:
-                      "GitHub repository archive download failed; refused to overwrite an existing skill with SKILL.md-only fallback to preserve companion files.",
-                  });
-                }
               }
-            },
-            catch: (error) =>
-              isAgentSkillError(error)
-                ? error
-                : new AgentSkillError({ code: "io_error", cause: error }),
-          });
-        }
+              if (!existedBefore) {
+                newlyCreatedTargets.push({ root: entry.root, targetLabel: entry.targetLabel });
+              }
+            }
+          },
+          catch: (error) =>
+            isAgentSkillError(error)
+              ? error
+              : new AgentSkillError({ code: "io_error", cause: error }),
+        });
 
         yield* Effect.try({
           try: () =>
@@ -3015,7 +3081,135 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
           });
           loaded.push(read.summary);
         }
-        return loaded;
+
+        // Persist initial standby/auto policy and roll back newly created directories inside the
+        // same target locks so a concurrent import for the same slug cannot interleave and be
+        // deleted by a failed rollback.
+        let policySettings: ServerSettings | undefined;
+        const lockedPrimarySummary = loaded[0]!;
+        if (input.initialMode === "standby" || input.initialMode === "auto") {
+          const aliasKeys = new Set<string>([
+            normalizeSkillDisableKey(lockedPrimarySummary.slug),
+            normalizeSkillDisableKey(lockedPrimarySummary.name),
+          ]);
+          const aliases = [
+            lockedPrimarySummary.slug,
+            ...(normalizeSkillDisableKey(lockedPrimarySummary.name) !==
+            normalizeSkillDisableKey(lockedPrimarySummary.slug)
+              ? [lockedPrimarySummary.name]
+              : []),
+          ];
+          const computeInitialModePatch = (current: ServerSettings) => {
+            const removeAliases = (list: ReadonlyArray<string> | undefined) =>
+              (list ?? []).filter((entry) => !aliasKeys.has(normalizeSkillDisableKey(entry)));
+            const addAliases = (list: ReadonlyArray<string> | undefined) => [
+              ...removeAliases(list),
+              ...aliases,
+            ];
+            if (input.initialMode === "standby") {
+              return input.scope === "project" && input.projectId
+                ? {
+                    standbySkillsByProject: {
+                      ...current.standbySkillsByProject,
+                      [input.projectId]: addAliases(
+                        current.standbySkillsByProject[input.projectId],
+                      ),
+                    },
+                    disabledSkillsByProject: {
+                      ...current.disabledSkillsByProject,
+                      [input.projectId]: removeAliases(
+                        current.disabledSkillsByProject[input.projectId],
+                      ),
+                    },
+                    autoSkillsByProject: {
+                      ...current.autoSkillsByProject,
+                      [input.projectId]: removeAliases(
+                        current.autoSkillsByProject[input.projectId],
+                      ),
+                    },
+                  }
+                : {
+                    standbyGlobalSkillNames: addAliases(current.standbyGlobalSkillNames),
+                    disabledGlobalSkillNames: removeAliases(current.disabledGlobalSkillNames),
+                  };
+            }
+            return input.scope === "project" && input.projectId
+              ? {
+                  standbySkillsByProject: {
+                    ...current.standbySkillsByProject,
+                    [input.projectId]: removeAliases(
+                      current.standbySkillsByProject[input.projectId],
+                    ),
+                  },
+                  disabledSkillsByProject: {
+                    ...current.disabledSkillsByProject,
+                    [input.projectId]: removeAliases(
+                      current.disabledSkillsByProject[input.projectId],
+                    ),
+                  },
+                  ...(current.standbyGlobalSkillNames.some((entry) =>
+                    aliasKeys.has(normalizeSkillDisableKey(entry)),
+                  )
+                    ? {
+                        autoSkillsByProject: {
+                          ...current.autoSkillsByProject,
+                          [input.projectId]: addAliases(
+                            current.autoSkillsByProject[input.projectId],
+                          ),
+                        },
+                      }
+                    : {}),
+                }
+              : {
+                  standbyGlobalSkillNames: removeAliases(current.standbyGlobalSkillNames),
+                  disabledGlobalSkillNames: removeAliases(current.disabledGlobalSkillNames),
+                };
+          };
+
+          const applyPolicyEffect =
+            typeof serverSettings.updateSettingsFromLatest === "function"
+              ? serverSettings.updateSettingsFromLatest(computeInitialModePatch)
+              : withPathLock(
+                  "skills-policy",
+                  serverSettings.getSettings.pipe(
+                    Effect.flatMap((current) =>
+                      serverSettings.updateSettings(computeInitialModePatch(current)),
+                    ),
+                  ),
+                );
+
+          const policyResult = yield* Effect.result(applyPolicyEffect);
+          if (policyResult._tag === "Failure") {
+            yield* Effect.sync(() => {
+              for (const created of newlyCreatedTargets) {
+                try {
+                  const checked = verifySafeRootAndFilePath({
+                    platform,
+                    rootDir: created.root.rootDir,
+                    boundaryDir: created.root.boundaryDir,
+                    slug: prepared.slug,
+                    targetLabel: created.targetLabel,
+                    requireExistingRoot: true,
+                  });
+                  if (checked.rootExists && lstatOrNull(checked.skillDir) !== null) {
+                    NodeFS.rmSync(checked.skillDir, { recursive: true, force: true });
+                  }
+                } catch {
+                  // Best-effort cleanup of newly created directories.
+                }
+              }
+            });
+            return yield* new AgentSkillError({
+              code: "io_error",
+              targetLabel: "settings.json",
+              detail: "Failed to persist initial skill activation mode policy.",
+              cause: policyResult.failure,
+            });
+          }
+          policySettings = policyResult.success;
+        }
+
+        return { importedSummaries: loaded, updatedPolicySettings: policySettings };
       }),
     );
 
@@ -3088,10 +3282,36 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
     }
 
     yield* Effect.forkDetach(triggerProviderRefreshBestEffort);
-    const enrichedSummaries =
-      finalCatalogMeta !== undefined
-        ? importedSummaries.map((summary) => ({ ...summary, catalogMeta: finalCatalogMeta }))
-        : importedSummaries;
+    const enrichedSummaries = importedSummaries.map((summary) => {
+      const withMeta =
+        finalCatalogMeta !== undefined ? { ...summary, catalogMeta: finalCatalogMeta } : summary;
+      if (!updatedPolicySettings) return withMeta;
+      const nextGlobalMode = resolveGlobalSkillMode(
+        updatedPolicySettings,
+        withMeta.name,
+        withMeta.slug,
+      );
+      return {
+        ...withMeta,
+        enabled: nextGlobalMode === "auto",
+        globalMode: nextGlobalMode,
+        disabledProjectIds: projectIdsMatchingSkill(
+          updatedPolicySettings.disabledSkillsByProject,
+          withMeta.name,
+          withMeta.slug,
+        ),
+        standbyProjectIds: projectIdsMatchingSkill(
+          updatedPolicySettings.standbySkillsByProject,
+          withMeta.name,
+          withMeta.slug,
+        ),
+        autoProjectIds: projectIdsMatchingSkill(
+          updatedPolicySettings.autoSkillsByProject,
+          withMeta.name,
+          withMeta.slug,
+        ),
+      };
+    });
 
     return {
       slug: prepared.slug,
@@ -3263,6 +3483,433 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
     };
   });
 
+  const PROVIDERS_CONSUMING_DISABLED_SKILLS = new Set<string>(["codex", "claudeAgent", "opencode"]);
+  const FRONTMATTER_HEAD_MAX_BYTES = 4096;
+  const FRONTMATTER_CACHE_MAX_ENTRIES = 2000;
+
+  const buildOnDemandStandbySkillContext = Effect.fn(
+    "AgentSkillsService.buildOnDemandStandbySkillContext",
+  )(function* (input: {
+    readonly text: string | ReadonlyArray<string>;
+    readonly projectId: ProjectId | null;
+    readonly toolOverrides?: ThreadToolOverrides | undefined;
+    readonly providerDriver?: ProviderDriverKind | undefined;
+  }): Effect.fn.Return<string> {
+    const rawTexts = typeof input.text === "string" ? [input.text] : input.text;
+    const tokens: string[] = [];
+    const seenRawTokens = new Set<string>();
+    for (const part of rawTexts) {
+      for (const token of extractInvokedSkillTokens(part)) {
+        const key = token.toLowerCase();
+        if (seenRawTokens.has(key)) continue;
+        seenRawTokens.add(key);
+        tokens.push(token);
+      }
+    }
+    if (tokens.length === 0) {
+      return "";
+    }
+
+    return yield* Effect.gen(function* () {
+      const settings = yield* serverSettings.getSettings;
+      const possibleStandbyKeys = new Set<string>();
+      for (const name of settings.standbyGlobalSkillNames) {
+        const key = normalizeSkillDisableKey(name);
+        if (key.length > 0) possibleStandbyKeys.add(key);
+      }
+      if (input.projectId !== null) {
+        for (const name of settings.standbySkillsByProject[input.projectId] ?? []) {
+          const key = normalizeSkillDisableKey(name);
+          if (key.length > 0) possibleStandbyKeys.add(key);
+        }
+      }
+      if (possibleStandbyKeys.size === 0) {
+        return "";
+      }
+      const possibleStandbySlugs = [...possibleStandbyKeys].filter((key) =>
+        isValidAgentSkillSlug(key),
+      );
+
+      const projectDisabledSkills = resolveProjectSettings(settings, input.projectId).settings
+        .disabledSkills;
+      const threadOverrideByKey = new Map<string, boolean>();
+      for (const [name, on] of Object.entries(input.toolOverrides?.skills ?? {})) {
+        const key = normalizeSkillDisableKey(name);
+        if (key.length > 0) {
+          threadOverrideByKey.set(key, on);
+        }
+      }
+
+      interface CandidateRoot {
+        readonly root: ResolvedSkillRoot;
+        readonly visibleProviders: ReadonlyArray<AgentSkillProvider>;
+        readonly makeTarget: (slug: string) => AgentSkillTarget;
+      }
+
+      const orderTierForProvider = (
+        tier: ReadonlyArray<CandidateRoot>,
+      ): ReadonlyArray<CandidateRoot> => {
+        const driver = input.providerDriver;
+        if (!driver) return tier;
+        const preferred: CandidateRoot[] = [];
+        const rest: CandidateRoot[] = [];
+        for (const entry of tier) {
+          if (entry.visibleProviders.includes(driver as AgentSkillProvider)) {
+            preferred.push(entry);
+          } else {
+            rest.push(entry);
+          }
+        }
+        return [...preferred, ...rest];
+      };
+
+      const projectRoots: CandidateRoot[] = [];
+      if (input.projectId !== null) {
+        const project = yield* projectStore.get(input.projectId);
+        if (Option.isSome(project) && project.value.deletedAt === null) {
+          for (const location of ["agents", "claudeAgent"] as const) {
+            const subDir =
+              location === "agents"
+                ? path.join(".agents", "skills")
+                : path.join(".claude", "skills");
+            const makeTarget = (skillSlug: string): AgentSkillTarget => ({
+              scope: "project",
+              projectId: project.value.projectId,
+              location,
+              skillSlug,
+            });
+            projectRoots.push({
+              root: {
+                rootDir: path.join(project.value.workspaceRoot, subDir),
+                boundaryDir: project.value.workspaceRoot,
+                displayPrefix: `${project.value.workspaceRoot}/${location === "agents" ? ".agents/skills" : ".claude/skills"}`,
+                writable: project.value.archivedAt === null,
+                projectId: project.value.projectId,
+                projectTitle: project.value.title,
+              },
+              visibleProviders: visibleProvidersForTarget(makeTarget("probe")),
+              makeTarget,
+            });
+          }
+        }
+      }
+
+      const globalRoots: CandidateRoot[] = ALL_GLOBAL_LOCATIONS.map((location) => {
+        const makeTarget = (skillSlug: string): AgentSkillTarget => ({
+          scope: "global",
+          location,
+          skillSlug,
+        });
+        return {
+          root: resolveGlobalSkillRoot(location),
+          visibleProviders: visibleProvidersForTarget(makeTarget("probe")),
+          makeTarget,
+        };
+      });
+
+      const builtinRoots: CandidateRoot[] = [];
+      for (const location of ["antigravity", "codex", "claudeAgent"] as const) {
+        const makeTarget = (skillSlug: string): AgentSkillTarget => ({
+          scope: "builtin",
+          location,
+          skillSlug,
+        });
+        for (const root of resolveBuiltinRoots(location)) {
+          builtinRoots.push({
+            root,
+            visibleProviders: visibleProvidersForTarget(makeTarget("probe")),
+            makeTarget,
+          });
+        }
+      }
+
+      // Strictly resolve project -> global -> builtin so a project skill matching by YAML
+      // `name` always wins over a global skill matching by folder `slug`.
+      const scopeTiers: ReadonlyArray<ReadonlyArray<CandidateRoot>> = [
+        orderTierForProvider(projectRoots),
+        orderTierForProvider(globalRoots),
+        orderTierForProvider(builtinRoots),
+      ].filter((tier) => tier.length > 0);
+
+      interface IndexedSkillHeader {
+        readonly candidate: CandidateRoot;
+        readonly slug: string;
+        readonly name: string;
+        readonly displayPath: string;
+      }
+
+      const readHeaderSync = (
+        candidate: CandidateRoot,
+        slug: string,
+      ): IndexedSkillHeader | null => {
+        if (!isValidAgentSkillSlug(slug)) return null;
+        try {
+          const targetLabel = formatTargetLabel(candidate.makeTarget(slug));
+          const checked = verifySafeRootAndFilePath({
+            platform,
+            rootDir: candidate.root.rootDir,
+            boundaryDir: candidate.root.boundaryDir,
+            slug,
+            targetLabel,
+            requireExistingRoot: true,
+          });
+          if (!checked.rootExists) return null;
+          const stat = lstatOrNull(checked.skillFile);
+          if (
+            stat === null ||
+            stat.isSymbolicLink() ||
+            !stat.isFile() ||
+            Number(stat.size) > AGENT_SKILL_MAX_BYTES
+          ) {
+            return null;
+          }
+          const cached = frontmatterNameCache.get(checked.skillFile);
+          let resolvedName: string;
+          if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+            resolvedName = cached.name;
+          } else {
+            options?.onStandbySkillFileAccess?.({ kind: "header", skillFile: checked.skillFile });
+            const bytesToRead = Math.min(Number(stat.size), FRONTMATTER_HEAD_MAX_BYTES);
+            let head = "";
+            if (bytesToRead > 0) {
+              const fd = NodeFS.openSync(checked.skillFile, "r");
+              try {
+                const buffer = Buffer.allocUnsafe(bytesToRead);
+                const bytesRead = NodeFS.readSync(fd, buffer, 0, bytesToRead, 0);
+                head = buffer.subarray(0, bytesRead).toString("utf8");
+              } finally {
+                NodeFS.closeSync(fd);
+              }
+            }
+            resolvedName = parseSkillFrontmatter(head, slug).name;
+            if (frontmatterNameCache.size >= FRONTMATTER_CACHE_MAX_ENTRIES) {
+              const oldest = frontmatterNameCache.keys().next().value;
+              if (oldest !== undefined) frontmatterNameCache.delete(oldest);
+            }
+            frontmatterNameCache.set(checked.skillFile, {
+              mtimeMs: stat.mtimeMs,
+              size: stat.size,
+              name: resolvedName,
+            });
+          }
+          return {
+            candidate,
+            slug,
+            name: resolvedName,
+            displayPath: `${candidate.root.displayPrefix}/${slug}/SKILL.md`,
+          };
+        } catch {
+          return null;
+        }
+      };
+
+      const readFullBodySync = (header: IndexedSkillHeader): string | null => {
+        try {
+          const targetLabel = formatTargetLabel(header.candidate.makeTarget(header.slug));
+          const checked = verifySafeRootAndFilePath({
+            platform,
+            rootDir: header.candidate.root.rootDir,
+            boundaryDir: header.candidate.root.boundaryDir,
+            slug: header.slug,
+            targetLabel,
+            requireExistingRoot: true,
+          });
+          if (!checked.rootExists) return null;
+          const stat = lstatOrNull(checked.skillFile);
+          if (
+            stat === null ||
+            stat.isSymbolicLink() ||
+            !stat.isFile() ||
+            Number(stat.size) > AGENT_SKILL_MAX_BYTES
+          ) {
+            return null;
+          }
+          options?.onStandbySkillFileAccess?.({ kind: "body", skillFile: checked.skillFile });
+          return NodeFS.readFileSync(checked.skillFile, "utf8");
+        } catch {
+          return null;
+        }
+      };
+
+      const tierIndexCache = new Map<
+        ReadonlyArray<CandidateRoot>,
+        ReadonlyArray<IndexedSkillHeader>
+      >();
+      const scanTierHeadersSync = (
+        tier: ReadonlyArray<CandidateRoot>,
+      ): ReadonlyArray<IndexedSkillHeader> => {
+        const cached = tierIndexCache.get(tier);
+        if (cached !== undefined) return cached;
+        const headers: IndexedSkillHeader[] = [];
+        for (const candidate of tier) {
+          let safeRoot: string | null = null;
+          try {
+            const checked = verifyRootWithinBoundarySync({
+              platform,
+              rootDir: candidate.root.rootDir,
+              boundaryDir: candidate.root.boundaryDir,
+              targetLabel: candidate.root.displayPrefix,
+              requireExistingRoot: true,
+            });
+            safeRoot = checked.rootExists ? checked.realRoot : null;
+          } catch {
+            safeRoot = null;
+          }
+          if (safeRoot === null) continue;
+          let slugs: string[] = [];
+          try {
+            slugs = NodeFS.readdirSync(safeRoot, { withFileTypes: true })
+              .filter((entry) => entry.isDirectory() && isValidAgentSkillSlug(entry.name))
+              .map((entry) => entry.name)
+              .sort((a, b) => a.localeCompare(b));
+          } catch {
+            slugs = [];
+          }
+          for (const slug of slugs) {
+            const header = readHeaderSync(candidate, slug);
+            if (header !== null) headers.push(header);
+          }
+        }
+        tierIndexCache.set(tier, headers);
+        return headers;
+      };
+
+      const findInTierSync = (
+        tier: ReadonlyArray<CandidateRoot>,
+        tokenKey: string,
+      ): {
+        readonly match: IndexedSkillHeader;
+        readonly visibleToActiveProvider: boolean;
+      } | null => {
+        const matches: IndexedSkillHeader[] = [];
+        const addIfNew = (header: IndexedSkillHeader | null) => {
+          if (header === null) return;
+          if (
+            !matches.some(
+              (existing) =>
+                existing.candidate === header.candidate && existing.slug === header.slug,
+            )
+          ) {
+            matches.push(header);
+          }
+        };
+
+        // 1. Direct slug match inside this tier.
+        if (isValidAgentSkillSlug(tokenKey)) {
+          for (const candidate of tier) {
+            addIfNew(readHeaderSync(candidate, tokenKey));
+          }
+        }
+
+        // 2. Narrow YAML name check across standby slugs only (O(|standby|), never full library).
+        if (matches.length === 0) {
+          for (const candidate of tier) {
+            for (const standbySlug of possibleStandbySlugs) {
+              const header = readHeaderSync(candidate, standbySlug);
+              if (header !== null && normalizeSkillDisableKey(header.name) === tokenKey) {
+                addIfNew(header);
+              }
+            }
+          }
+        }
+
+        // 3. Only if the invoked token itself is listed in standby policy, scan this tier's
+        // cached frontmatter index for a non-matching folder slug with YAML `name === tokenKey`.
+        if (matches.length === 0 && possibleStandbyKeys.has(tokenKey)) {
+          for (const header of scanTierHeadersSync(tier)) {
+            if (
+              normalizeSkillDisableKey(header.name) === tokenKey ||
+              normalizeSkillDisableKey(header.slug) === tokenKey
+            ) {
+              addIfNew(header);
+            }
+          }
+        }
+
+        if (matches.length === 0) return null;
+        const driver = input.providerDriver as AgentSkillProvider | undefined;
+        const visibleToActiveProvider =
+          driver !== undefined &&
+          matches.some((entry) => entry.candidate.visibleProviders.includes(driver));
+        return { match: matches[0]!, visibleToActiveProvider };
+      };
+
+      const resolvedPayloads: OnDemandStandbySkillPayload[] = [];
+      const seenSkillKeys = new Set<string>();
+
+      for (const token of tokens) {
+        if (resolvedPayloads.length >= ON_DEMAND_SKILL_MAX_COUNT) break;
+        const tokenKey = normalizeSkillDisableKey(token);
+        const found = yield* Effect.sync(() => {
+          for (const tier of scopeTiers) {
+            const tierMatch = findInTierSync(tier, tokenKey);
+            if (tierMatch !== null) return tierMatch;
+          }
+          return null;
+        });
+
+        if (found === null) continue;
+
+        const { match, visibleToActiveProvider } = found;
+        const nameKey = normalizeSkillDisableKey(match.name);
+        const slugKey = normalizeSkillDisableKey(match.slug);
+        if (seenSkillKeys.has(nameKey) || seenSkillKeys.has(slugKey)) continue;
+
+        // Strictly expand ONLY skills whose effective policy mode is `standby`.
+        const effectiveMode = resolveSkillActivationModeForSkill({
+          settings,
+          name: match.name,
+          slug: match.slug,
+          projectId: input.projectId,
+        });
+        if (effectiveMode !== "standby") continue;
+
+        // Never bypass legacy project/env disabledSkills or explicit thread mutes.
+        if (
+          isSkillDisabled(projectDisabledSkills, match.name) ||
+          isSkillDisabled(projectDisabledSkills, match.slug)
+        ) {
+          continue;
+        }
+        const threadOverride = threadOverrideByKey.get(nameKey) ?? threadOverrideByKey.get(slugKey);
+        if (threadOverride === false) {
+          continue;
+        }
+        // When a thread explicitly pins a standby skill on, skip redundant expansion only when
+        // the active provider both discovers that skill and consumes `disabledSkills` natively.
+        if (
+          threadOverride === true &&
+          (input.providerDriver === undefined ||
+            (PROVIDERS_CONSUMING_DISABLED_SKILLS.has(input.providerDriver) &&
+              visibleToActiveProvider))
+        ) {
+          continue;
+        }
+
+        const content = yield* Effect.sync(() => readFullBodySync(match));
+        if (content === null) continue;
+
+        seenSkillKeys.add(nameKey);
+        seenSkillKeys.add(slugKey);
+        resolvedPayloads.push({
+          name: match.name,
+          slug: match.slug,
+          displayPath: match.displayPath,
+          content,
+        });
+      }
+
+      return formatOnDemandStandbySkillsContext(resolvedPayloads);
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("on-demand standby skill expansion skipped", {
+          projectId: input.projectId,
+          cause,
+        }).pipe(Effect.as("")),
+      ),
+    );
+  });
+
   return {
     listSkills,
     readSkill,
@@ -3272,6 +3919,7 @@ const make = Effect.fn("AgentSkillsService.make")(function* (options?: AgentSkil
     autoDescribeSkills,
     importSkill,
     syncGlobalSkill,
+    buildOnDemandStandbySkillContext,
   };
 });
 

@@ -66,6 +66,7 @@ export interface SkillImportDialogProps {
   readonly onOpenChange: (open: boolean) => void;
   readonly projects: ReadonlyArray<ManagedAgentSkillProjectSummary>;
   readonly defaultProjectId: ProjectId | null;
+  readonly supportsStandbyMode?: boolean;
   readonly submitting: boolean;
   readonly onSubmit: (input: ImportAgentSkillInput) => Promise<boolean>;
 }
@@ -97,6 +98,7 @@ export function SkillImportDialog({
   onOpenChange,
   projects,
   defaultProjectId,
+  supportsStandbyMode = true,
   submitting,
   onSubmit,
 }: SkillImportDialogProps) {
@@ -112,6 +114,7 @@ export function SkillImportDialog({
         <SkillImportDialogBody
           projects={projects}
           defaultProjectId={defaultProjectId}
+          supportsStandbyMode={supportsStandbyMode}
           submitting={submitting}
           onClose={() => onOpenChange(false)}
           onSubmit={onSubmit}
@@ -124,6 +127,7 @@ export function SkillImportDialog({
 interface SkillImportDialogBodyProps {
   readonly projects: ReadonlyArray<ManagedAgentSkillProjectSummary>;
   readonly defaultProjectId: ProjectId | null;
+  readonly supportsStandbyMode: boolean;
   readonly submitting: boolean;
   readonly onClose: () => void;
   readonly onSubmit: (input: ImportAgentSkillInput) => Promise<boolean>;
@@ -132,6 +136,7 @@ interface SkillImportDialogBodyProps {
 function SkillImportDialogBody({
   projects,
   defaultProjectId,
+  supportsStandbyMode,
   submitting,
   onClose,
   onSubmit,
@@ -166,6 +171,7 @@ function SkillImportDialogBody({
   const [humanTitle, setHumanTitle] = useState("");
   const [humanCategory, setHumanCategory] = useState<string>("__auto__");
   const [autoDescribe, setAutoDescribe] = useState(true);
+  const [initialMode, setInitialMode] = useState<"standby" | "auto">("standby");
   const [overwriteExisting, setOverwriteExisting] = useState(false);
 
   const stageSeqRef = useRef(0);
@@ -328,6 +334,7 @@ function SkillImportDialogBody({
         : {}),
       overwriteExisting,
       autoDescribe,
+      ...(supportsStandbyMode ? { initialMode } : {}),
       locale,
       ...(catalogMeta ? { catalogMeta } : {}),
     });
@@ -704,6 +711,55 @@ function SkillImportDialogBody({
                 />
               </div>
             </div>
+
+            {/* Initial activation mode (default Standby = 0 tokens when idle) */}
+            {supportsStandbyMode ? (
+              <div className="space-y-1.5 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-3xs font-medium text-muted-foreground">
+                    <T>Initial mode after import</T>
+                  </span>
+                  <div
+                    role="radiogroup"
+                    aria-label={gt("Initial mode after import")}
+                    className="inline-flex items-center gap-1 rounded-lg border border-border/80 bg-background p-0.5"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={initialMode === "standby"}
+                      data-testid="import-skill-mode-standby"
+                      onClick={() => setInitialMode("standby")}
+                      className={cn(
+                        "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
+                        initialMode === "standby"
+                          ? "bg-info/15 text-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <span aria-hidden className="size-1.5 rounded-full bg-info" />
+                      <T>Standby (0 tok, recommended)</T>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={initialMode === "auto"}
+                      data-testid="import-skill-mode-auto"
+                      onClick={() => setInitialMode("auto")}
+                      className={cn(
+                        "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
+                        initialMode === "auto"
+                          ? "bg-success/15 text-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <span aria-hidden className="size-1.5 rounded-full bg-success" />
+                      <T>Auto (always loaded)</T>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <label className="inline-flex cursor-pointer items-center gap-2 text-2xs text-foreground">

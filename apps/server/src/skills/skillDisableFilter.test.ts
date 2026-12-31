@@ -331,4 +331,102 @@ describe("skillDisableFilter", () => {
     expect(filtered.skills[0]?.disabledByPolicy).toBeUndefined();
     expect(filtered.skills[2]?.disabledByPolicy).toBeUndefined();
   });
+
+  it("resolves 3-state auto/standby/disabled precedence and marks standby skills with standbyByPolicy", () => {
+    const projectWriting = ProjectId.make("project-writing");
+    const projectCode = ProjectId.make("project-code");
+    const projects = [
+      { projectId: projectWriting, workspaceRoot: "/work/writing", deletedAt: null },
+      { projectId: projectCode, workspaceRoot: "/work/code", deletedAt: null },
+    ];
+    const settings = {
+      disabledGlobalSkillNames: ["hard-off"],
+      standbyGlobalSkillNames: ["writer-skill", "research-skill"],
+      disabledSkillsByProject: { [projectCode]: ["research-skill"] },
+      standbySkillsByProject: { [projectWriting]: ["code-skill"] },
+      autoSkillsByProject: { [projectWriting]: ["writer-skill", "hard-off"] },
+    };
+
+    const rawProvider = makeProvider(
+      "codex",
+      [
+        makeSkill("hard-off", "/home/user/.codex/skills/hard-off/SKILL.md", true),
+        makeSkill("writer-skill", "/home/user/.codex/skills/writer-skill/SKILL.md", true),
+        makeSkill("research-skill", "/home/user/.codex/skills/research-skill/SKILL.md", true),
+        makeSkill("code-skill", "/home/user/.codex/skills/code-skill/SKILL.md", true),
+      ],
+      [
+        {
+          cwd: "/work/writing",
+          checkedAt: IsoDateTime.make("2026-12-01T00:00:00.000Z"),
+          slashCommands: [],
+          skills: [
+            makeSkill("hard-off", "/home/user/.codex/skills/hard-off/SKILL.md", true),
+            makeSkill("writer-skill", "/home/user/.codex/skills/writer-skill/SKILL.md", true),
+            makeSkill("research-skill", "/home/user/.codex/skills/research-skill/SKILL.md", true),
+            makeSkill("code-skill", "/home/user/.codex/skills/code-skill/SKILL.md", true),
+          ],
+        },
+        {
+          cwd: "/work/code",
+          checkedAt: IsoDateTime.make("2026-12-01T00:00:00.000Z"),
+          slashCommands: [],
+          skills: [
+            makeSkill("writer-skill", "/home/user/.codex/skills/writer-skill/SKILL.md", true),
+            makeSkill("research-skill", "/home/user/.codex/skills/research-skill/SKILL.md", true),
+            makeSkill("code-skill", "/home/user/.codex/skills/code-skill/SKILL.md", true),
+          ],
+        },
+      ],
+    );
+
+    const filtered = applySkillDisablePolicyToProviderSnapshot({
+      provider: rawProvider,
+      settings,
+      projects,
+    });
+
+    // Global snapshot: writer-skill & research-skill are standby; hard-off is disabled; code-skill is auto.
+    expect(filtered.skills.find((s) => s.name === "writer-skill")).toMatchObject({
+      enabled: false,
+      disabledByPolicy: true,
+      standbyByPolicy: true,
+    });
+    expect(filtered.skills.find((s) => s.name === "hard-off")?.standbyByPolicy).toBeUndefined();
+    expect(filtered.skills.find((s) => s.name === "code-skill")?.enabled).toBe(true);
+
+    // Writing project: writer-skill promoted to auto; hard-off STILL disabled (global hard-off wins);
+    // code-skill demoted to standby; research-skill inherits global standby.
+    const writingSkills = filtered.workspaceSnapshots?.[0]?.skills ?? [];
+    expect(writingSkills.find((s) => s.name === "writer-skill")).toMatchObject({ enabled: true });
+    expect(writingSkills.find((s) => s.name === "writer-skill")?.standbyByPolicy).toBeUndefined();
+    expect(writingSkills.find((s) => s.name === "hard-off")).toMatchObject({
+      enabled: false,
+      disabledByPolicy: true,
+    });
+    expect(writingSkills.find((s) => s.name === "hard-off")?.standbyByPolicy).toBeUndefined();
+    expect(writingSkills.find((s) => s.name === "code-skill")).toMatchObject({
+      enabled: false,
+      disabledByPolicy: true,
+      standbyByPolicy: true,
+    });
+    expect(writingSkills.find((s) => s.name === "research-skill")).toMatchObject({
+      enabled: false,
+      disabledByPolicy: true,
+      standbyByPolicy: true,
+    });
+
+    // Code project: research-skill explicitly disabled (not standby); writer-skill inherits standby.
+    const codeSkills = filtered.workspaceSnapshots?.[1]?.skills ?? [];
+    expect(codeSkills.find((s) => s.name === "research-skill")).toMatchObject({
+      enabled: false,
+      disabledByPolicy: true,
+    });
+    expect(codeSkills.find((s) => s.name === "research-skill")?.standbyByPolicy).toBeUndefined();
+    expect(codeSkills.find((s) => s.name === "writer-skill")).toMatchObject({
+      enabled: false,
+      disabledByPolicy: true,
+      standbyByPolicy: true,
+    });
+  });
 });

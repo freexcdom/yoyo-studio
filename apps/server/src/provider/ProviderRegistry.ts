@@ -38,7 +38,9 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import {
   applySkillDisablePolicyToProviderSnapshot,
+  hasAnySkillPolicySettings,
   sameSkillDisableSettings,
+  type SkillPolicySettings,
 } from "../skills/skillDisableFilter.ts";
 import { refreshPathFromLoginShell, refreshWindowsPath } from "../os-jank.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
@@ -1936,10 +1938,7 @@ export const layer = Layer.effect(
       if (Option.isNone(settings)) {
         return nonNullProviders;
       }
-      const hasAnyDisabled =
-        settings.value.disabledGlobalSkillNames.length > 0 ||
-        Object.keys(settings.value.disabledSkillsByProject).length > 0;
-      if (!hasAnyDisabled) {
+      if (!hasAnySkillPolicySettings(settings.value)) {
         return nonNullProviders;
       }
       const projects = Option.isSome(projectStoreOption)
@@ -1962,14 +1961,20 @@ export const layer = Layer.effect(
       const settingsService = serverSettingsOption.value;
       const changesStream = yield* settingsService.subscribeChanges;
       const initialSettings = yield* settingsService.getSettings.pipe(Effect.option);
-      let lastSkillDisablePolicy = Option.isSome(initialSettings)
+      let lastSkillDisablePolicy: SkillPolicySettings = Option.isSome(initialSettings)
         ? {
             disabledGlobalSkillNames: initialSettings.value.disabledGlobalSkillNames,
+            standbyGlobalSkillNames: initialSettings.value.standbyGlobalSkillNames,
             disabledSkillsByProject: initialSettings.value.disabledSkillsByProject,
+            standbySkillsByProject: initialSettings.value.standbySkillsByProject,
+            autoSkillsByProject: initialSettings.value.autoSkillsByProject,
           }
         : {
             disabledGlobalSkillNames: [] as ReadonlyArray<string>,
+            standbyGlobalSkillNames: [] as ReadonlyArray<string>,
             disabledSkillsByProject: {} as Record<string, ReadonlyArray<string>>,
+            standbySkillsByProject: {} as Record<string, ReadonlyArray<string>>,
+            autoSkillsByProject: {} as Record<string, ReadonlyArray<string>>,
           };
       yield* Stream.runForEach(changesStream, (nextSettings) =>
         Effect.gen(function* () {
@@ -1978,7 +1983,10 @@ export const layer = Layer.effect(
           }
           lastSkillDisablePolicy = {
             disabledGlobalSkillNames: nextSettings.disabledGlobalSkillNames,
+            standbyGlobalSkillNames: nextSettings.standbyGlobalSkillNames,
             disabledSkillsByProject: nextSettings.disabledSkillsByProject,
+            standbySkillsByProject: nextSettings.standbySkillsByProject,
+            autoSkillsByProject: nextSettings.autoSkillsByProject,
           };
           const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
           const updated = yield* Ref.updateAndGet(providersRef, (current) => {

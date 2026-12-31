@@ -26,6 +26,7 @@ import * as Stream from "effect/Stream";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as AgentSkillsService from "../skills/AgentSkillsService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -466,4 +467,202 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
       { key: "mcp_app_turn-item_call-1", text: "Pressed: blue" },
     ]);
   }),
+);
+
+it.effect(
+  "steers a running turn with on-demand standby skill instructions when $skill is invoked",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:steer-standby-skill");
+      const sessionId = ProviderSessionId.make("provider-session:steer-standby-skill");
+      const providerTurnId = ProviderTurnId.make("provider-turn:steer-standby-skill");
+      const attemptId = RunAttemptId.make("run-attempt:steer-standby-skill");
+      const providerThread = {
+        id: ProviderThreadId.make("provider-thread:steer-standby-skill"),
+        driver,
+        providerInstanceId,
+        providerSessionId: sessionId,
+      } as OrchestrationV2ProviderThread;
+      const projection = makeProjection({
+        now,
+        threadId,
+        providerThread,
+        providerTurnId,
+        attemptId,
+      });
+      const steered: Array<ProviderAdapter.ProviderAdapterV2SteerInput> = [];
+      const seenSkillCalls: Array<{
+        readonly text: string | ReadonlyArray<string>;
+        readonly projectId: ProjectId | null;
+      }> = [];
+      const runtime = {
+        instanceId: providerInstanceId,
+        driver,
+        providerSessionId: sessionId,
+        steerTurn: (input: ProviderAdapter.ProviderAdapterV2SteerInput) =>
+          Effect.sync(() => void steered.push(input)),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      const layerControl = ProviderTurnControlService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getProviderControlContext: () =>
+                Effect.succeed({
+                  providerThread,
+                  providerTurn: projection.providerTurns[0],
+                  attempt: projection.attempts[0],
+                  message: {
+                    id: MessageId.make("message:steer-standby-skill"),
+                    text: "Use $human-writing to polish this draft.",
+                    attachments: [],
+                    createdBy: "user",
+                    creationSource: "web",
+                  } as unknown as NonNullable<
+                    ProjectionStore.ProjectionProviderControlContext["message"]
+                  >,
+                  run: {
+                    id: RunId.make("run:steer-standby-skill"),
+                    status: "running",
+                    activeAttemptId: attemptId,
+                  } as OrchestrationV2Run,
+                }),
+              findThread: () => Effect.succeed(projection.thread),
+            }),
+            layerSessions(sessionId, runtime),
+            Layer.mock(EventSink.EventSinkV2)({}),
+            Layer.mock(McpAppModelContext.McpAppModelContext)({
+              forThread: () => Effect.succeed([]),
+            }),
+            Layer.mock(AgentSkillsService.AgentSkillsService)({
+              buildOnDemandStandbySkillContext: (input) =>
+                Effect.sync(() => {
+                  seenSkillCalls.push({ text: input.text, projectId: input.projectId });
+                  return '<on_demand_skills>\n<skill name="human-writing">\nWrite naturally.\n</skill>\n</on_demand_skills>';
+                }),
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+        yield* control.steer({
+          threadId,
+          providerSessionId: sessionId,
+          providerThreadId: providerThread.id,
+          providerTurnId,
+          messageId: MessageId.make("message:steer-standby-skill"),
+        });
+      }).pipe(Effect.provide(layerControl));
+
+      assert.equal(seenSkillCalls.length, 1);
+      assert.equal(seenSkillCalls[0]!.projectId, projection.thread.projectId);
+      assert.equal(steered.length, 1);
+      assert.equal(
+        steered[0]!.message.text,
+        '<on_demand_skills>\n<skill name="human-writing">\nWrite naturally.\n</skill>\n</on_demand_skills>\n\nUse $human-writing to polish this draft.',
+      );
+    }),
+);
+
+it.effect(
+  "does not trigger standby skill expansion from quoted composer context during steer",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:steer-quoted-no-skill");
+      const sessionId = ProviderSessionId.make("provider-session:steer-quoted-no-skill");
+      const providerTurnId = ProviderTurnId.make("provider-turn:steer-quoted-no-skill");
+      const attemptId = RunAttemptId.make("run-attempt:steer-quoted-no-skill");
+      const providerThread = {
+        id: ProviderThreadId.make("provider-thread:steer-quoted-no-skill"),
+        driver,
+        providerInstanceId,
+        providerSessionId: sessionId,
+      } as OrchestrationV2ProviderThread;
+      const projection = makeProjection({
+        now,
+        threadId,
+        providerThread,
+        providerTurnId,
+        attemptId,
+      });
+      const steered: Array<ProviderAdapter.ProviderAdapterV2SteerInput> = [];
+      let skillCalls = 0;
+      const runtime = {
+        instanceId: providerInstanceId,
+        driver,
+        providerSessionId: sessionId,
+        steerTurn: (input: ProviderAdapter.ProviderAdapterV2SteerInput) =>
+          Effect.sync(() => void steered.push(input)),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      const layerControl = ProviderTurnControlService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getProviderControlContext: () =>
+                Effect.succeed({
+                  providerThread,
+                  providerTurn: projection.providerTurns[0],
+                  attempt: projection.attempts[0],
+                  message: {
+                    id: MessageId.make("message:steer-quoted-no-skill"),
+                    text: "Explain this terminal log",
+                    context: {
+                      version: 1,
+                      records: [
+                        {
+                          contextId: "ctx-1",
+                          kind: "terminal",
+                          label: "terminal",
+                          text: "echo $human-writing",
+                        },
+                      ],
+                    },
+                    attachments: [],
+                    createdBy: "user",
+                    creationSource: "web",
+                  } as unknown as NonNullable<
+                    ProjectionStore.ProjectionProviderControlContext["message"]
+                  >,
+                  run: {
+                    id: RunId.make("run:steer-quoted-no-skill"),
+                    status: "running",
+                    activeAttemptId: attemptId,
+                  } as OrchestrationV2Run,
+                }),
+              findThread: () => Effect.succeed(projection.thread),
+            }),
+            layerSessions(sessionId, runtime),
+            Layer.mock(EventSink.EventSinkV2)({}),
+            Layer.mock(McpAppModelContext.McpAppModelContext)({
+              forThread: () => Effect.succeed([]),
+            }),
+            Layer.mock(AgentSkillsService.AgentSkillsService)({
+              buildOnDemandStandbySkillContext: () =>
+                Effect.sync(() => {
+                  skillCalls += 1;
+                  return "<on_demand_skills>SHOULD_NOT_HAPPEN</on_demand_skills>";
+                }),
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+        yield* control.steer({
+          threadId,
+          providerSessionId: sessionId,
+          providerThreadId: providerThread.id,
+          providerTurnId,
+          messageId: MessageId.make("message:steer-quoted-no-skill"),
+        });
+      }).pipe(Effect.provide(layerControl));
+
+      assert.equal(skillCalls, 0);
+      assert.equal(steered.length, 1);
+      assert.isFalse(steered[0]!.message.text.includes("<on_demand_skills>"));
+    }),
 );

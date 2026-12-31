@@ -86,6 +86,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as RoleProfileService from "../roles/RoleProfileService.ts";
+import * as AgentSkillsService from "../skills/AgentSkillsService.ts";
 import * as WorkflowGraphService from "../workflows/WorkflowGraphService.ts";
 import { makeAutoLightenMessageId } from "./ThreadLighten.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -496,6 +497,8 @@ function makeLocalCommandHarness(input: {
   readonly roleProfileBlock?: string;
   readonly roleProfileService?: RoleProfileService.RoleProfileService["Service"];
   readonly workflowSummaryBlock?: string;
+  readonly onDemandStandbySkillBlock?: string;
+  readonly messageContext?: OrchestrationV2ThreadProjection["messages"][number]["context"];
   readonly autoLightenRun?: boolean;
   readonly distillRoleMemory?: boolean;
   readonly handlePromptCommand?: boolean;
@@ -590,6 +593,7 @@ function makeLocalCommandHarness(input: {
     nodeId: rootNodeId,
     role: "user",
     text: input.text,
+    ...(input.messageContext === undefined ? {} : { context: input.messageContext }),
     attachments: [],
     streaming: false,
     createdBy: input.createdBy ?? "user",
@@ -1252,7 +1256,8 @@ function makeLocalCommandHarness(input: {
                       input.previousTurn !== undefined ||
                       input.roleProfileBlock !== undefined ||
                       input.roleProfileService !== undefined ||
-                      input.workflowSummaryBlock !== undefined
+                      input.workflowSummaryBlock !== undefined ||
+                      input.onDemandStandbySkillBlock !== undefined
                     ? Effect.succeed({
                         driver: providerThread.driver,
                         providerSession,
@@ -1278,7 +1283,8 @@ function makeLocalCommandHarness(input: {
     input.sideChat !== undefined ||
     input.roleProfileBlock !== undefined ||
     input.roleProfileService !== undefined ||
-    input.workflowSummaryBlock !== undefined
+    input.workflowSummaryBlock !== undefined ||
+    input.onDemandStandbySkillBlock !== undefined
       ? (runInput.resume
           ? runInput.session.resumeTurn!({
               ...runInput,
@@ -1399,6 +1405,10 @@ function makeLocalCommandHarness(input: {
       projection.runs.find((candidate) => candidate.id === id),
     ),
   );
+  const onDemandStandbySkillCalls: Array<{
+    readonly text: string | ReadonlyArray<string>;
+    readonly providerDriver?: string | undefined;
+  }> = [];
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -1493,11 +1503,26 @@ function makeLocalCommandHarness(input: {
                 buildFreshSessionWorkflowSummary: () => Effect.succeed(input.workflowSummaryBlock!),
               }),
             ]),
+        ...(input.onDemandStandbySkillBlock === undefined
+          ? []
+          : [
+              Layer.mock(AgentSkillsService.AgentSkillsService)({
+                buildOnDemandStandbySkillContext: (req) =>
+                  Effect.sync(() => {
+                    onDemandStandbySkillCalls.push({
+                      text: req.text,
+                      providerDriver: req.providerDriver,
+                    });
+                    return input.onDemandStandbySkillBlock!;
+                  }),
+              }),
+            ]),
       ),
     ),
   );
   return {
     layer,
+    onDemandStandbySkillCalls,
     interruptRun,
     settledRuns,
     getThreadRecords,
@@ -3915,5 +3940,64 @@ effectIt.effect(
       yield* freshUnconfigured.start;
       expect(freshUnconfigured.startTurn).toHaveBeenCalledOnce();
       expect(freshUnconfigured.startTurn.mock.calls[0]?.[0]?.message.text).toBe("Plain request");
+    }),
+);
+
+effectIt.effect(
+  "injects on-demand standby skill instructions on both fresh and warm turns when invoked",
+  () =>
+    Effect.gen(function* () {
+      const standbyBlock =
+        '<on_demand_skills>\n<skill name="human-writing">\nWrite naturally.\n</skill>\n</on_demand_skills>';
+
+      const warmTurn = makeLocalCommandHarness({
+        text: "Rewrite this with $human-writing",
+        onDemandStandbySkillBlock: standbyBlock,
+        previousTurn: {
+          runStatus: "completed",
+          turnStatus: "completed",
+          userText: "Earlier turn",
+          nativeThreadId: "existing-native-conversation",
+        },
+      });
+      yield* warmTurn.start;
+      expect(warmTurn.startTurn).toHaveBeenCalledOnce();
+      expect(warmTurn.startTurn.mock.calls[0]?.[0]?.message.text).toBe(
+        withInlineContext(standbyBlock, "Rewrite this with $human-writing"),
+      );
+
+      const noStandbyMatch = makeLocalCommandHarness({
+        text: "Explain this terminal log",
+        messageContext: {
+          version: 1,
+          records: [
+            {
+              contextId: "ctx-quoted-1",
+              kind: "terminal",
+              label: "terminal",
+              text: "echo $human-writing",
+            },
+          ],
+        } as unknown as OrchestrationV2ThreadProjection["messages"][number]["context"],
+        onDemandStandbySkillBlock: "",
+        previousTurn: {
+          runStatus: "completed",
+          turnStatus: "completed",
+          userText: "Earlier turn",
+          nativeThreadId: "existing-native-conversation",
+        },
+      });
+      yield* noStandbyMatch.start;
+      expect(noStandbyMatch.startTurn).toHaveBeenCalledOnce();
+      // Quoted context records containing `$human-writing` must NOT be passed for skill parsing.
+      expect(noStandbyMatch.onDemandStandbySkillCalls).toEqual([
+        {
+          text: ["Explain this terminal log"],
+          providerDriver: "codex",
+        },
+      ]);
+      expect(noStandbyMatch.startTurn.mock.calls[0]?.[0]?.message.text).not.toContain(
+        "<on_demand_skills>",
+      );
     }),
 );

@@ -20,6 +20,8 @@ import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as AgentSkillsService from "../skills/AgentSkillsService.ts";
+import { extractInvokedSkillTokens } from "../skills/standbySkillPrompt.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -125,6 +127,7 @@ export const layer: Layer.Layer<
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
+    const agentSkillsService = yield* Effect.serviceOption(AgentSkillsService.AgentSkillsService);
 
     const load = Effect.fn("ProviderTurnControlService.load")(function* (input: {
       readonly threadId: ThreadId;
@@ -452,6 +455,33 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
+          const projectedSteerText = projectComposerContextForProvider({
+            text: message.text,
+            records: message.context?.records ?? [],
+          });
+          let steerOnDemandSkills = "";
+          if (
+            Option.isSome(agentSkillsService) &&
+            typeof agentSkillsService.value.buildOnDemandStandbySkillContext === "function" &&
+            extractInvokedSkillTokens(message.text).length > 0
+          ) {
+            const threadRecord = yield* projections
+              .findThread(input.threadId)
+              .pipe(Effect.orElseSucceed(() => null));
+            if (threadRecord !== null) {
+              steerOnDemandSkills =
+                yield* agentSkillsService.value.buildOnDemandStandbySkillContext({
+                  text: message.text,
+                  projectId: threadRecord.projectId,
+                  toolOverrides: threadRecord.toolOverrides,
+                  providerDriver: loaded.providerThread.driver,
+                });
+            }
+          }
+          const finalSteerText =
+            steerOnDemandSkills.length > 0
+              ? `${steerOnDemandSkills}\n\n${projectedSteerText}`
+              : projectedSteerText;
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -464,13 +494,7 @@ export const layer: Layer.Layer<
               ...(appContext.length === 0 ? {} : { appContext }),
               message: {
                 messageId: message.id,
-                text: withMessageSenderNote(
-                  message,
-                  projectComposerContextForProvider({
-                    text: message.text,
-                    records: message.context?.records ?? [],
-                  }),
-                ),
+                text: withMessageSenderNote(message, finalSteerText),
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,

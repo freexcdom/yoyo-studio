@@ -12,14 +12,20 @@ import {
   groupManagedSkillsForView,
   isSkillActiveInView,
   isSkillMissingHumanCard,
+  isSkillModeOverriddenInProject,
   isSkillSlugValidForCreate,
   mergeManagedSkillsForDisplay,
   normalizeSkillSlugInput,
   parseAgentSkillError,
+  resolveEffectiveSkillMode,
   resolveSkillCategory,
+  resolveSkillGlobalMode,
   resolveSkillHumanSummary,
   resolveSkillHumanTitle,
+  setGlobalSkillMode,
   setProjectGlobalSkillsDisabled,
+  setProjectGlobalSkillsMode,
+  setProjectSkillMode,
   toggleGlobalSkillDisabled,
   toggleProjectSkillDisabled,
 } from "./agentSkillsLogic";
@@ -143,6 +149,10 @@ describe("agentSkillsLogic", () => {
       projectCount: 1,
       builtinCount: 1,
       enabledCount: 2,
+      autoCount: 2,
+      standbyCount: 0,
+      disabledCount: 1,
+      standbySavedTokens: 0,
       totalCatalogTokens: 2_000,
       enabledCatalogTokens: 1_600,
       isTokenBudgetHigh: 1_600 >= CATALOG_TOKEN_WARNING_THRESHOLD,
@@ -156,6 +166,10 @@ describe("agentSkillsLogic", () => {
       projectCount: 1,
       builtinCount: 1,
       enabledCount: 1,
+      autoCount: 1,
+      standbyCount: 0,
+      disabledCount: 2,
+      standbySavedTokens: 0,
       totalCatalogTokens: 2_000,
       enabledCatalogTokens: 700,
       isTokenBudgetHigh: false,
@@ -169,6 +183,10 @@ describe("agentSkillsLogic", () => {
       projectCount: 0,
       builtinCount: 1,
       enabledCount: 1,
+      autoCount: 1,
+      standbyCount: 0,
+      disabledCount: 1,
+      standbySavedTokens: 0,
       totalCatalogTokens: 1_300,
       enabledCatalogTokens: 900,
       isTokenBudgetHigh: false,
@@ -538,5 +556,131 @@ describe("agentSkillsLogic", () => {
     expect(codexItem?.syncedGlobalLocations).toEqual(["codex"]);
     expect(codexItem?.divergedGlobalLocations).toEqual(["antigravity"]);
     expect(codexItem?.missingGlobalLocations).toEqual(["claudeAgent"]);
+  });
+
+  it("supports 3-state auto/standby/disabled mode transitions, project promotions, and standby token accounting", () => {
+    const standbyGlobalSkill: ManagedAgentSkillSummary = {
+      ...sampleSkills[0]!,
+      id: "global:antigravity:writer-pro",
+      slug: "writer-pro",
+      name: "Writer Pro",
+      enabled: false,
+      globalMode: "standby",
+      disabledProjectIds: [],
+      standbyProjectIds: [],
+      autoProjectIds: [projWriting],
+      estimatedCatalogTokens: 420,
+    };
+
+    expect(resolveSkillGlobalMode(standbyGlobalSkill)).toBe("standby");
+    expect(resolveEffectiveSkillMode(standbyGlobalSkill, null)).toBe("standby");
+    expect(resolveEffectiveSkillMode(standbyGlobalSkill, projEng)).toBe("standby");
+    expect(resolveEffectiveSkillMode(standbyGlobalSkill, projWriting)).toBe("auto");
+    expect(isSkillModeOverriddenInProject(standbyGlobalSkill, projWriting)).toBe(true);
+    expect(isSkillModeOverriddenInProject(standbyGlobalSkill, projEng)).toBe(false);
+
+    const globalStats = computeSkillCatalogStats([standbyGlobalSkill], { projectIdFilter: null });
+    expect(globalStats.autoCount).toBe(0);
+    expect(globalStats.standbyCount).toBe(1);
+    expect(globalStats.enabledCatalogTokens).toBe(0);
+    expect(globalStats.standbySavedTokens).toBe(420);
+
+    const writingStats = computeSkillCatalogStats([standbyGlobalSkill], {
+      projectIdFilter: projWriting,
+    });
+    expect(writingStats.autoCount).toBe(1);
+    expect(writingStats.standbyCount).toBe(0);
+    expect(writingStats.enabledCatalogTokens).toBe(420);
+    expect(writingStats.standbySavedTokens).toBe(0);
+
+    const toStandby = setGlobalSkillMode(
+      { disabledGlobal: ["writer-pro", "Writer Pro"], standbyGlobal: [] },
+      standbyGlobalSkill,
+      "standby",
+    );
+    expect(toStandby.nextDisabledGlobal).toEqual([]);
+    expect(toStandby.nextStandbyGlobal).toEqual(["writer-pro", "Writer Pro"]);
+
+    const promoted = setProjectSkillMode(
+      {
+        disabledGlobal: [],
+        standbyGlobal: ["writer-pro", "Writer Pro"],
+        disabledByProject: {},
+        standbyByProject: {},
+        autoByProject: {},
+      },
+      projWriting,
+      standbyGlobalSkill,
+      "auto",
+    );
+    expect(promoted.nextAutoByProject).toEqual({
+      [projWriting]: ["writer-pro", "Writer Pro"],
+    });
+
+    const backToStandby = setProjectSkillMode(
+      {
+        disabledGlobal: [],
+        standbyGlobal: ["writer-pro", "Writer Pro"],
+        disabledByProject: promoted.nextDisabledByProject,
+        standbyByProject: promoted.nextStandbyByProject,
+        autoByProject: promoted.nextAutoByProject,
+      },
+      projWriting,
+      standbyGlobalSkill,
+      "standby",
+    );
+    expect(backToStandby.nextAutoByProject).toEqual({});
+    expect(backToStandby.nextStandbyByProject).toEqual({});
+
+    const collidingGlobal: ManagedAgentSkillSummary = {
+      ...sampleSkills[0]!,
+      id: "global:antigravity:test-t3-app",
+      slug: "test-t3-app",
+      name: "test-t3-app",
+      enabled: true,
+      globalMode: "auto",
+    };
+    const bulkStandby = setProjectGlobalSkillsMode(
+      {
+        disabledGlobal: [],
+        standbyGlobal: [],
+        disabledByProject: {},
+        standbyByProject: {},
+        autoByProject: {},
+      },
+      projEng,
+      [sampleSkills[0]!, collidingGlobal, sampleSkills[1]!],
+      "standby",
+    );
+    expect(bulkStandby.skippedConflictingCount).toBe(1);
+    expect(bulkStandby.nextStandbyByProject[projEng]).toContain("human-writing");
+    expect(bulkStandby.nextStandbyByProject[projEng]).not.toContain("test-t3-app");
+
+    // Project-exclusive skill shadowed by standbyGlobalSkillNames can still be promoted to auto.
+    const projectOnlyWriter: ManagedAgentSkillSummary = {
+      ...sampleSkills[1]!,
+      id: "project:proj-eng:agents:writer",
+      scope: "project",
+      projectId: projEng,
+      slug: "writer",
+      name: "writer",
+      enabled: false,
+      globalMode: "standby",
+    };
+    const promotedProjectOnly = setProjectSkillMode(
+      {
+        disabledGlobal: [],
+        standbyGlobal: ["writer"],
+        disabledByProject: {},
+        standbyByProject: {},
+        autoByProject: {},
+      },
+      projEng,
+      projectOnlyWriter,
+      "auto",
+    );
+    expect(promotedProjectOnly.nextAutoByProject).toEqual({
+      [projEng]: ["writer"],
+    });
   });
 });

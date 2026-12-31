@@ -29,8 +29,12 @@ const PROJ_WRITING = ProjectId.make("proj-writing");
 const state = vi.hoisted(() => ({
   canWriteSettings: true,
   agentSkillsPanelCapability: true as boolean | undefined,
+  agentSkillsStandbyCapability: true as boolean | undefined,
   disabledGlobalSkillNames: [] as string[],
+  standbyGlobalSkillNames: [] as string[],
   disabledSkillsByProject: {} as Record<string, string[]>,
+  standbySkillsByProject: {} as Record<string, string[]>,
+  autoSkillsByProject: {} as Record<string, string[]>,
   listSkills: vi.fn(),
   readSkill: vi.fn(),
   writeSkill: vi.fn(),
@@ -53,15 +57,22 @@ vi.mock(import("../../state/entities"), async (original) => {
           ENV_ID,
           {
             environment: {
-              capabilities:
-                state.agentSkillsPanelCapability === undefined
+              capabilities: {
+                ...(state.agentSkillsPanelCapability === undefined
                   ? {}
-                  : { agentSkillsPanel: state.agentSkillsPanelCapability },
+                  : { agentSkillsPanel: state.agentSkillsPanelCapability }),
+                ...(state.agentSkillsStandbyCapability === undefined
+                  ? {}
+                  : { agentSkillsStandby: state.agentSkillsStandbyCapability }),
+              },
             },
             settings: {
               ...DEFAULT_SERVER_SETTINGS,
               disabledGlobalSkillNames: state.disabledGlobalSkillNames,
+              standbyGlobalSkillNames: state.standbyGlobalSkillNames,
               disabledSkillsByProject: state.disabledSkillsByProject,
+              standbySkillsByProject: state.standbySkillsByProject,
+              autoSkillsByProject: state.autoSkillsByProject,
             },
           },
         ],
@@ -214,19 +225,30 @@ const makeListResult = (skills = makeFixtureSkills()): ListAgentSkillsResult => 
 const resetMocks = (overrides?: {
   readonly canWriteSettings?: boolean;
   readonly agentSkillsPanelCapability?: boolean | undefined;
+  readonly agentSkillsStandbyCapability?: boolean | undefined;
   readonly skills?: ReadonlyArray<ManagedAgentSkillSummary>;
   readonly disabledGlobalSkillNames?: string[];
+  readonly standbyGlobalSkillNames?: string[];
   readonly disabledSkillsByProject?: Record<string, string[]>;
+  readonly standbySkillsByProject?: Record<string, string[]>;
+  readonly autoSkillsByProject?: Record<string, string[]>;
 }) => {
   state.canWriteSettings = overrides?.canWriteSettings ?? true;
   state.agentSkillsPanelCapability =
     overrides && "agentSkillsPanelCapability" in overrides
       ? overrides.agentSkillsPanelCapability
       : true;
+  state.agentSkillsStandbyCapability =
+    overrides && "agentSkillsStandbyCapability" in overrides
+      ? overrides.agentSkillsStandbyCapability
+      : true;
   state.disabledGlobalSkillNames = overrides?.disabledGlobalSkillNames ?? [];
+  state.standbyGlobalSkillNames = overrides?.standbyGlobalSkillNames ?? [];
   state.disabledSkillsByProject = overrides?.disabledSkillsByProject ?? {
     [PROJ_ENG]: ["human-writing"],
   };
+  state.standbySkillsByProject = overrides?.standbySkillsByProject ?? {};
+  state.autoSkillsByProject = overrides?.autoSkillsByProject ?? {};
 
   const listResult = makeListResult(overrides?.skills);
   const contentBySlug: Record<string, string> = {
@@ -300,15 +322,27 @@ const resetMocks = (overrides?: {
       input: {
         patch: {
           disabledGlobalSkillNames?: string[];
+          standbyGlobalSkillNames?: string[];
           disabledSkillsByProject?: Record<string, string[]>;
+          standbySkillsByProject?: Record<string, string[]>;
+          autoSkillsByProject?: Record<string, string[]>;
         };
       };
     }) => {
       if (input.patch.disabledGlobalSkillNames !== undefined) {
         state.disabledGlobalSkillNames = [...input.patch.disabledGlobalSkillNames];
       }
+      if (input.patch.standbyGlobalSkillNames !== undefined) {
+        state.standbyGlobalSkillNames = [...input.patch.standbyGlobalSkillNames];
+      }
       if (input.patch.disabledSkillsByProject !== undefined) {
         state.disabledSkillsByProject = { ...input.patch.disabledSkillsByProject };
+      }
+      if (input.patch.standbySkillsByProject !== undefined) {
+        state.standbySkillsByProject = { ...input.patch.standbySkillsByProject };
+      }
+      if (input.patch.autoSkillsByProject !== undefined) {
+        state.autoSkillsByProject = { ...input.patch.autoSkillsByProject };
       }
       return AsyncResult.success(undefined);
     },
@@ -398,10 +432,10 @@ describe("AgentSkillsSettingsPanel", () => {
     await using screen = await render(<AgentSkillsSettingsPanel environmentId={ENV_ID} />);
 
     // Compact 1-line status bar
+    await expect.element(screen.getByTestId("skills-stat-enabled")).toHaveTextContent("Auto 3 / 3");
     await expect
-      .element(screen.getByTestId("skills-stat-enabled"))
-      .toHaveTextContent("Enabled 3 / 3");
-    await expect.element(screen.getByTestId("skills-stat-tokens")).toHaveTextContent("~1,800 tok");
+      .element(screen.getByTestId("skills-stat-tokens"))
+      .toHaveTextContent("Catalog ~1,800 tok");
     await expect.element(screen.getByTestId("skills-token-warning-badge")).toBeVisible();
 
     // Drawer is closed by default on page load
@@ -413,10 +447,10 @@ describe("AgentSkillsSettingsPanel", () => {
     await expect.element(screen.getByTestId("skills-group-trigger-builtin")).toBeVisible();
     await expect.element(screen.getByTestId("skill-row-run-workflow")).not.toBeInTheDocument();
 
-    // Minimalist list row: no provider tags or ~tok pills, only off-in-N-projects hint
+    // Minimalist list row: no provider tags or ~tok pills, only custom-in-N-projects hint
     await expect
       .element(screen.getByTestId("skill-row-project-off-hint-human-writing"))
-      .toHaveTextContent("Off in 1 project");
+      .toHaveTextContent("Custom in 1 project");
     expect(screen.getByTestId("skill-row-human-writing").element().textContent).not.toContain(
       "tok",
     );
@@ -434,15 +468,20 @@ describe("AgentSkillsSettingsPanel", () => {
     await expect.element(screen.getByTestId("skill-row-human-writing")).toBeVisible();
     await expect.element(screen.getByTestId("skill-row-run-workflow")).not.toBeInTheDocument();
 
-    // Toggling global switch on a list row does NOT open the drawer
-    await userEvent.click(screen.getByTestId("skill-global-toggle-human-writing"));
+    // Switching global mode to Off on a list row does NOT open the drawer
+    await userEvent.click(screen.getByTestId("skill-global-mode-human-writing-disabled"));
     expect(state.updateSettings).toHaveBeenCalledWith({
       environmentId: ENV_ID,
-      input: { patch: { disabledGlobalSkillNames: ["human-writing"] } },
+      input: {
+        patch: {
+          disabledGlobalSkillNames: ["human-writing"],
+          standbyGlobalSkillNames: [],
+        },
+      },
     });
     await expect.element(page.getByTestId("skill-detail-drawer")).not.toBeInTheDocument();
 
-    // Clicking the row opens the slide-over detail drawer with technical details & project toggles
+    // Clicking the row opens the slide-over detail drawer with technical details & project mode controls
     await userEvent.click(screen.getByTestId("skill-row-button-human-writing"));
     await expect.element(page.getByTestId("skill-detail-drawer")).toBeVisible();
     await expect
@@ -452,8 +491,8 @@ describe("AgentSkillsSettingsPanel", () => {
       .element(page.getByTestId("skill-technical-details").getByText(/~900 tok/))
       .toBeVisible();
 
-    // Toggle per-project visibility switch for Blog Studio inside drawer
-    await userEvent.click(page.getByTestId(`skill-project-toggle-${PROJ_WRITING}`));
+    // Switch per-project mode to Off for Blog Studio inside drawer
+    await userEvent.click(page.getByTestId(`skill-project-mode-${PROJ_WRITING}-disabled`));
     expect(state.updateSettings).toHaveBeenCalledWith({
       environmentId: ENV_ID,
       input: {
@@ -462,6 +501,8 @@ describe("AgentSkillsSettingsPanel", () => {
             [PROJ_ENG]: ["human-writing"],
             [PROJ_WRITING]: ["human-writing"],
           },
+          standbySkillsByProject: {},
+          autoSkillsByProject: {},
         },
       },
     });
@@ -525,11 +566,11 @@ describe("AgentSkillsSettingsPanel", () => {
     // Project view bulk bar is visible
     await expect.element(screen.getByTestId("skills-project-bulk-bar")).toBeVisible();
 
-    // Globally disabled skill shows "Globally off" and its per-project switch is disabled
+    // Globally disabled skill shows "Globally off" and its per-project mode buttons are disabled
     await expect
       .element(screen.getByTestId("skill-globally-off-label-paused-global"))
       .toBeVisible();
-    await expect.element(screen.getByTestId("skill-row-toggle-paused-global")).toBeDisabled();
+    await expect.element(screen.getByTestId("skill-row-mode-paused-global-auto")).toBeDisabled();
 
     // Active global skill (pelican-writer) is sorted above inactive ones (human-writing, paused-global)
     const globalRows = screen
@@ -540,14 +581,14 @@ describe("AgentSkillsSettingsPanel", () => {
       .filter(
         (el) =>
           !el.dataset.testid?.startsWith("skill-row-button-") &&
-          !el.dataset.testid?.startsWith("skill-row-toggle-") &&
+          !el.dataset.testid?.startsWith("skill-row-mode-") &&
           !el.dataset.testid?.startsWith("skill-row-project-off-hint-"),
       )
       .map((el) => el.dataset.testid);
     expect(rowIds[0]).toBe("skill-row-pelican-writer");
 
-    // Project-scoped skill row switch toggles disabledSkillsByProject[PROJ_ENG]
-    await userEvent.click(screen.getByTestId("skill-row-toggle-test-t3-app"));
+    // Project-scoped skill row mode sets disabledSkillsByProject[PROJ_ENG]
+    await userEvent.click(screen.getByTestId("skill-row-mode-test-t3-app-disabled"));
     expect(state.updateSettings).toHaveBeenLastCalledWith({
       environmentId: ENV_ID,
       input: {
@@ -556,6 +597,8 @@ describe("AgentSkillsSettingsPanel", () => {
             [PROJ_WRITING]: ["pelican-writer"],
             [PROJ_ENG]: ["human-writing", "test-t3-app"],
           },
+          standbySkillsByProject: {},
+          autoSkillsByProject: {},
         },
       },
     });
@@ -570,6 +613,8 @@ describe("AgentSkillsSettingsPanel", () => {
             [PROJ_WRITING]: ["pelican-writer"],
             [PROJ_ENG]: ["test-t3-app", "human-writing", "pelican-writer"],
           },
+          standbySkillsByProject: {},
+          autoSkillsByProject: {},
         },
       },
     });
@@ -584,6 +629,8 @@ describe("AgentSkillsSettingsPanel", () => {
             [PROJ_WRITING]: ["pelican-writer"],
             [PROJ_ENG]: ["test-t3-app"],
           },
+          standbySkillsByProject: {},
+          autoSkillsByProject: {},
         },
       },
     });
@@ -683,12 +730,12 @@ describe("AgentSkillsSettingsPanel", () => {
     await expect.element(screen.getByTestId("skills-new-button")).toBeDisabled();
     await expect.element(screen.getByTestId("skills-project-disable-all-global")).toBeDisabled();
     await expect.element(screen.getByTestId("skills-project-restore-all-global")).toBeDisabled();
-    await expect.element(screen.getByTestId("skill-row-toggle-human-writing")).toBeDisabled();
+    await expect.element(screen.getByTestId("skill-row-mode-human-writing-auto")).toBeDisabled();
 
     await userEvent.click(screen.getByTestId("skill-row-button-human-writing"));
     await expect.element(page.getByTestId("skill-mode-edit")).toBeDisabled();
     await expect.element(page.getByTestId("skill-delete-button")).toBeDisabled();
-    await expect.element(page.getByTestId("skill-drawer-global-toggle")).toBeDisabled();
+    await expect.element(page.getByTestId("skill-drawer-global-mode-disabled")).toBeDisabled();
   });
 
   it("shows unsupported notice and avoids RPC calls on legacy servers without agentSkillsPanel capability", async () => {
@@ -717,9 +764,9 @@ describe("AgentSkillsSettingsPanel", () => {
     await userEvent.click(page.getByTestId("skill-mode-edit"));
     await userEvent.fill(page.getByTestId("skill-editor-textarea"), "# Draft V1\n");
 
-    // Close drawer, toggle another skill's switch, reopen human-writing: draft must survive!
+    // Close drawer, switch another skill's mode, reopen human-writing: draft must survive!
     await closeDrawer();
-    await userEvent.click(screen.getByTestId("skill-global-toggle-test-t3-app"));
+    await userEvent.click(screen.getByTestId("skill-global-mode-test-t3-app-standby"));
     await userEvent.click(screen.getByTestId("skill-row-button-human-writing"));
     await expect.element(page.getByTestId("skill-editor-textarea")).toHaveValue("# Draft V1\n");
 
@@ -765,7 +812,9 @@ describe("AgentSkillsSettingsPanel", () => {
     );
 
     // In initialProjectId=PROJ_ENG view, human-writing is blocked -> active tokens = 700 + 200 = 900 (< 1500)
-    await expect.element(screen.getByTestId("skills-stat-tokens")).toHaveTextContent("~900 tok");
+    await expect
+      .element(screen.getByTestId("skills-stat-tokens"))
+      .toHaveTextContent("Catalog ~900 tok");
     await expect.element(screen.getByTestId("skills-token-warning-badge")).not.toBeInTheDocument();
 
     // Open human-writing drawer while read is pending: Delete button must be disabled
@@ -791,8 +840,8 @@ describe("AgentSkillsSettingsPanel", () => {
     );
     state.updateSettings.mockResolvedValueOnce(AsyncResult.success(undefined));
 
-    await userEvent.click(page.getByTestId(`skill-project-toggle-${PROJ_ENG}`));
-    await userEvent.click(page.getByTestId(`skill-project-toggle-${PROJ_WRITING}`));
+    await userEvent.click(page.getByTestId(`skill-project-mode-${PROJ_ENG}-auto`));
+    await userEvent.click(page.getByTestId(`skill-project-mode-${PROJ_WRITING}-disabled`));
 
     resolveFirstUpdate(AsyncResult.success(undefined));
 
@@ -801,11 +850,23 @@ describe("AgentSkillsSettingsPanel", () => {
     });
     expect(state.updateSettings).toHaveBeenNthCalledWith(1, {
       environmentId: ENV_ID,
-      input: { patch: { disabledSkillsByProject: {} } },
+      input: {
+        patch: {
+          disabledSkillsByProject: {},
+          standbySkillsByProject: {},
+          autoSkillsByProject: {},
+        },
+      },
     });
     expect(state.updateSettings).toHaveBeenNthCalledWith(2, {
       environmentId: ENV_ID,
-      input: { patch: { disabledSkillsByProject: { [PROJ_WRITING]: ["human-writing"] } } },
+      input: {
+        patch: {
+          disabledSkillsByProject: { [PROJ_WRITING]: ["human-writing"] },
+          standbySkillsByProject: {},
+          autoSkillsByProject: {},
+        },
+      },
     });
   });
 
@@ -1230,7 +1291,7 @@ describe("AgentSkillsSettingsPanel", () => {
     );
 
     await userEvent.click(screen.getByTestId("skill-row-button-paused-global"));
-    await userEvent.click(page.getByTestId("skill-drawer-global-toggle"));
+    await userEvent.click(page.getByTestId("skill-drawer-global-mode-auto"));
     await closeDrawer();
 
     // While list reload is still in flight, bulk button must stay locked.
@@ -1249,6 +1310,8 @@ describe("AgentSkillsSettingsPanel", () => {
           disabledSkillsByProject: {
             [PROJ_ENG]: ["human-writing", "pelican-writer", "paused-global"],
           },
+          standbySkillsByProject: {},
+          autoSkillsByProject: {},
         },
       },
     });
@@ -1304,6 +1367,8 @@ describe("AgentSkillsSettingsPanel", () => {
           disabledSkillsByProject: {
             [PROJ_ENG]: ["human-writing"],
           },
+          standbySkillsByProject: {},
+          autoSkillsByProject: {},
         },
       },
     });
@@ -1339,6 +1404,8 @@ describe("AgentSkillsSettingsPanel", () => {
           disabledSkillsByProject: {
             [PROJ_ENG]: ["review"],
           },
+          standbySkillsByProject: {},
+          autoSkillsByProject: {},
         },
       },
     });
@@ -1366,11 +1433,16 @@ describe("AgentSkillsSettingsPanel", () => {
     await expect.element(screen.getByTestId("skills-project-bulk-bar")).not.toBeInTheDocument();
     await expect.element(screen.getByTestId("skill-row-test-t3-app")).toBeVisible();
 
-    // Row switch must operate as a global toggle, never writing to disabledSkillsByProject["proj-removed"].
-    await userEvent.click(screen.getByTestId("skill-global-toggle-human-writing"));
+    // Row mode switch must operate as a global toggle, never writing to disabledSkillsByProject["proj-removed"].
+    await userEvent.click(screen.getByTestId("skill-global-mode-human-writing-disabled"));
     expect(state.updateSettings).toHaveBeenCalledWith({
       environmentId: ENV_ID,
-      input: { patch: { disabledGlobalSkillNames: ["human-writing"] } },
+      input: {
+        patch: {
+          disabledGlobalSkillNames: ["human-writing"],
+          standbyGlobalSkillNames: [],
+        },
+      },
     });
   });
 
@@ -1537,6 +1609,7 @@ describe("AgentSkillsSettingsPanel", () => {
           },
           scope: "global",
           globalLocations: ["antigravity", "codex", "claudeAgent"],
+          initialMode: "standby",
           catalogMeta: { title: "Daily Helper" },
         }),
       }),
@@ -1554,5 +1627,133 @@ describe("AgentSkillsSettingsPanel", () => {
     await expect.element(page.getByTestId("import-skill-overwrite-switch")).not.toBeChecked();
     await userEvent.click(page.getByTestId("import-skill-tab-paste"));
     await expect.element(page.getByTestId("import-skill-paste-textarea")).toHaveValue("");
+  });
+
+  it("supports 3-state Standby mode and Global x Project overview matrix with cell overrides and column bulk actions", async () => {
+    const skills: ReadonlyArray<ManagedAgentSkillSummary> = [
+      {
+        ...makeFixtureSkills()[0]!,
+        enabled: false,
+        globalMode: "standby",
+        disabledProjectIds: [],
+        standbyProjectIds: [],
+        autoProjectIds: [PROJ_WRITING],
+      },
+      makeFixtureSkills()[1]!,
+      makeFixtureSkills()[2]!,
+    ];
+    resetMocks({
+      skills,
+      standbyGlobalSkillNames: ["human-writing"],
+      disabledSkillsByProject: {},
+      autoSkillsByProject: { [PROJ_WRITING]: ["human-writing"] },
+    });
+
+    await using screen = await render(
+      <AgentSkillsSettingsPanel environmentId={ENV_ID} embeddedInHub />,
+    );
+
+    // Stats bar reflects standby count and token savings
+    await expect
+      .element(screen.getByTestId("skills-stat-standby"))
+      .toHaveTextContent("Standby 1 (saves ~900 tok)");
+
+    // Switch to Project Matrix view
+    await userEvent.click(screen.getByTestId("skills-view-tab-matrix"));
+    await expect.element(screen.getByTestId("skills-project-matrix")).toBeVisible();
+    await expect
+      .element(screen.getByTestId(`skills-matrix-cell-human-writing-${PROJ_WRITING}`))
+      .toHaveAttribute("data-mode", "auto");
+    await expect
+      .element(screen.getByTestId(`skills-matrix-cell-human-writing-${PROJ_WRITING}`))
+      .toHaveAttribute("data-overridden", "true");
+    await expect
+      .element(screen.getByTestId(`skills-matrix-cell-human-writing-${PROJ_ENG}`))
+      .toHaveAttribute("data-mode", "standby");
+
+    // Promote human-writing to Auto in PROJ_ENG via matrix cell menu
+    await userEvent.click(screen.getByTestId(`skills-matrix-cell-human-writing-${PROJ_ENG}`));
+    await userEvent.click(
+      page.getByTestId(`skills-matrix-cell-option-human-writing-${PROJ_ENG}-auto`),
+    );
+    expect(state.updateSettings).toHaveBeenLastCalledWith({
+      environmentId: ENV_ID,
+      input: {
+        patch: {
+          disabledSkillsByProject: {},
+          standbySkillsByProject: {},
+          autoSkillsByProject: {
+            [PROJ_WRITING]: ["human-writing"],
+            [PROJ_ENG]: ["human-writing"],
+          },
+        },
+      },
+    });
+
+    // Reset PROJ_WRITING cell to follow global default (standby)
+    await userEvent.click(screen.getByTestId(`skills-matrix-cell-human-writing-${PROJ_WRITING}`));
+    await userEvent.click(
+      page.getByTestId(`skills-matrix-cell-inherit-human-writing-${PROJ_WRITING}`),
+    );
+    expect(state.updateSettings).toHaveBeenLastCalledWith({
+      environmentId: ENV_ID,
+      input: {
+        patch: {
+          disabledSkillsByProject: {},
+          standbySkillsByProject: {},
+          autoSkillsByProject: {
+            [PROJ_ENG]: ["human-writing"],
+          },
+        },
+      },
+    });
+  });
+
+  it("degrades to 2-state controls and omits standby/auto patch fields on legacy servers without agentSkillsStandby", async () => {
+    const disabledSkill: ManagedAgentSkillSummary = {
+      ...makeFixtureSkills()[0]!,
+      enabled: false,
+      globalMode: "disabled",
+    };
+    resetMocks({
+      agentSkillsPanelCapability: true,
+      agentSkillsStandbyCapability: undefined,
+      skills: [disabledSkill, makeFixtureSkills()[1]!],
+      disabledGlobalSkillNames: ["human-writing"],
+      disabledSkillsByProject: {},
+    });
+
+    await using screen = await render(<AgentSkillsSettingsPanel environmentId={ENV_ID} />);
+
+    await expect.element(screen.getByTestId("skills-stat-standby")).not.toBeInTheDocument();
+    await expect
+      .element(screen.getByTestId("skill-global-mode-human-writing-standby"))
+      .not.toBeInTheDocument();
+    await expect.element(screen.getByTestId("skill-global-mode-human-writing-auto")).toBeVisible();
+
+    // Enabling a disabled skill on a legacy server only sends disabledGlobalSkillNames.
+    await userEvent.click(screen.getByTestId("skill-global-mode-human-writing-auto"));
+    expect(state.updateSettings).toHaveBeenLastCalledWith({
+      environmentId: ENV_ID,
+      input: {
+        patch: {
+          disabledGlobalSkillNames: [],
+        },
+      },
+    });
+
+    // Import dialog hides initial mode toggle and omits initialMode on legacy servers.
+    await userEvent.click(screen.getByTestId("skills-import-button"));
+    await expect.element(page.getByTestId("import-skill-mode-standby")).not.toBeInTheDocument();
+    await userEvent.click(page.getByTestId("import-skill-tab-paste"));
+    await userEvent.fill(
+      page.getByTestId("import-skill-paste-textarea"),
+      "---\nname: legacy-import\ndescription: Works on older server\n---\nBody\n",
+    );
+    await userEvent.click(page.getByTestId("import-skill-submit"));
+    const importCall = state.importSkill.mock.calls.at(-1)?.[0] as {
+      readonly input: Record<string, unknown>;
+    };
+    expect(importCall?.input).not.toHaveProperty("initialMode");
   });
 });

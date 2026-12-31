@@ -865,31 +865,50 @@ export function resolveServerConfigValue(
 }
 
 type SkillDisablePolicySettings = Partial<
-  Pick<ServerSettings, "disabledGlobalSkillNames" | "disabledSkillsByProject">
+  Pick<
+    ServerSettings,
+    | "disabledGlobalSkillNames"
+    | "standbyGlobalSkillNames"
+    | "disabledSkillsByProject"
+    | "standbySkillsByProject"
+    | "autoSkillsByProject"
+  >
 >;
 
-const skillDisablePolicyKey = (settings: SkillDisablePolicySettings | undefined): string => {
-  if (!settings) return "";
-  const globalKeys = (settings.disabledGlobalSkillNames ?? [])
+const normalizeSkillNameList = (list: ReadonlyArray<string> | undefined): string[] =>
+  (list ?? [])
     .map((name) => name.trim().toLowerCase())
     .filter((name) => name.length > 0)
     .sort();
-  const projectEntries = Object.entries(settings.disabledSkillsByProject ?? {})
-    .map(
-      ([projectId, list]) =>
-        [
-          projectId,
-          list
-            .map((name) => name.trim().toLowerCase())
-            .filter((name) => name.length > 0)
-            .sort(),
-        ] as const,
-    )
+
+const normalizeProjectSkillMap = (
+  map: Readonly<Record<string, ReadonlyArray<string>>> | undefined,
+): Array<readonly [string, string[]]> =>
+  Object.entries(map ?? {})
+    .map(([projectId, list]) => [projectId, normalizeSkillNameList(list)] as const)
     .filter(([, list]) => list.length > 0)
     .sort(([left], [right]) => left.localeCompare(right));
-  return globalKeys.length === 0 && projectEntries.length === 0
+
+const skillDisablePolicyKey = (settings: SkillDisablePolicySettings | undefined): string => {
+  if (!settings) return "";
+  const disabledGlobal = normalizeSkillNameList(settings.disabledGlobalSkillNames);
+  const standbyGlobal = normalizeSkillNameList(settings.standbyGlobalSkillNames);
+  const disabledByProject = normalizeProjectSkillMap(settings.disabledSkillsByProject);
+  const standbyByProject = normalizeProjectSkillMap(settings.standbySkillsByProject);
+  const autoByProject = normalizeProjectSkillMap(settings.autoSkillsByProject);
+  return disabledGlobal.length === 0 &&
+    standbyGlobal.length === 0 &&
+    disabledByProject.length === 0 &&
+    standbyByProject.length === 0 &&
+    autoByProject.length === 0
     ? ""
-    : JSON.stringify([globalKeys, projectEntries]);
+    : JSON.stringify([
+        disabledGlobal,
+        standbyGlobal,
+        disabledByProject,
+        standbyByProject,
+        autoByProject,
+      ]);
 };
 
 /**
